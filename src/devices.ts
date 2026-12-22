@@ -44,11 +44,13 @@ export class DeviceRegistry {
     this.now = opts.now ?? Date.now;
   }
 
-  async register(d: { id: string; name: string; publicJwk: JsonWebKey; approveJwk?: JsonWebKey | null }): Promise<DeviceRecord> {
+  /** Adds a device. A revoked id stays revoked unless you pass replaceRevoked: true, which gives it new keys (do this
+   *  only after you have checked the person, for example after a kill switch, never from an open enrolment form). */
+  async register(d: { id: string; name: string; publicJwk: JsonWebKey; approveJwk?: JsonWebKey | null }, opts: { replaceRevoked?: boolean } = {}): Promise<DeviceRecord> {
     if (!/^[\w.-]{3,64}$/.test(d.id)) throw new Error("device id must be 3 to 64 letters, digits, dots, dashes or underscores");
     for (const k of [d.publicJwk, d.approveJwk]) if (k && typeof k === "object" && "d" in k) throw new Error("that key includes private key material; send only the public key");
     const rec: DeviceRecord = { id: d.id, name: String(d.name).slice(0, 80), publicJwk: d.publicJwk, approveJwk: d.approveJwk ?? null, createdAt: this.now(), revokedAt: null };
-    if (!(await this.store.insert(rec))) throw new Error("a device with this id already exists (revoke it first to replace its keys)");
+    if (!(await this.store.insert(rec, opts.replaceRevoked === true))) throw new Error("a device with this id already exists (to give a revoked device new keys, pass replaceRevoked: true)");
     return rec;
   }
 

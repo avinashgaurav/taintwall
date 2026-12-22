@@ -8,7 +8,11 @@
 import { createHmac, createPublicKey, sign as cryptoSign, verify as cryptoVerify, type KeyObject } from "node:crypto";
 import type { ApprovalRecord, ApprovalStore } from "./stores/types.js";
 import type { AuditSink, InjectionScore, Level, Run, ToolCall } from "./types.js";
-import { redactDeep, redactSecrets, redactText } from "./redact.js";
+import { redactDeep, redactText } from "./redact.js";
+
+/** Longest approval card text. Anything longer is cut with a visible marker. */
+export const MAX_SUMMARY = 2000;
+const cutSummary = (t: string) => (t.length <= MAX_SUMMARY ? t : `${t.slice(0, MAX_SUMMARY)} [+${t.length - MAX_SUMMARY} more characters not shown: open the full request before approving]`);
 import { callHash, MINUTE, randomId, safeEqual } from "./util.js";
 
 /** What the approval screen sends back. */
@@ -205,9 +209,10 @@ export class Approvals {
       if ((await this.store.countPending(since)) >= (this.opts.maxPendingTotal ?? 50)) return { ok: false, reason: "too many approvals are waiting across all users; try again later" };
       const rec: ApprovalRecord = {
         id: randomId(), runId: run.id, requester: run.requester, agent: run.agent, tool: call.tool, args: call.args, callHash: hash,
-        // The person must see who gets the money, so account numbers and UPI ids stay on the card. Only secrets (keys,
-        // tokens, passwords) are hidden. The args stay exact, to run.
-        summary: redactSecrets(summary).text, level, tainted: run.taint.tainted, injection, status: "pending", createdAt: now, decidedAt: null, decidedBy: null, result: null, error: null,
+        // The person must see who gets the money, so account numbers, UPI ids and IFSC codes stay on the card; secrets,
+        // card numbers, Aadhaar, PAN and one-time codes are hidden. Redacted before it is cut, so a cut can never leave
+        // half a secret. The args stay exact, to run.
+        summary: cutSummary(redactText(summary, { keep: ["account", "upi", "ifsc"] }).text), level, tainted: run.taint.tainted, injection, status: "pending", createdAt: now, decidedAt: null, decidedBy: null, result: null, error: null,
       };
       if (await this.store.insert(rec)) return { ok: true, id: rec.id, callHash: hash, reused: false };
       // Another server inserted the same request a moment ago: reuse it.

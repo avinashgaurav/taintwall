@@ -21,10 +21,10 @@ create table if not exists taintwall_approvals (
   error text
 );
 create index if not exists taintwall_approvals_pending on taintwall_approvals (status, call_hash, created_at);
--- Before the unique index: an older version could leave two pending rows for one call and requester. Keep the oldest.
+-- Before the unique index: an older version could leave two pending rows for one call and requester. Keep the newest.
 update taintwall_approvals a set status = 'expired' where a.status = 'pending' and exists (
   select 1 from taintwall_approvals b where b.status = 'pending' and b.call_hash = a.call_hash and b.requester = a.requester
-    and (b.created_at < a.created_at or (b.created_at = a.created_at and b.id < a.id)));
+    and (b.created_at > a.created_at or (b.created_at = a.created_at and b.id > a.id)));
 create unique index if not exists taintwall_approvals_one_pending on taintwall_approvals (call_hash, requester) where status = 'pending';
 
 create table if not exists taintwall_rate_events (

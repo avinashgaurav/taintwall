@@ -90,9 +90,9 @@ export class MemoryKillStore implements KillStore {
 export class MemoryDeviceStore implements DeviceStore {
   private devices = new Map<string, DeviceRecord>();
   private seen = new Map<string, number>();
-  async insert(d: DeviceRecord) {
+  async insert(d: DeviceRecord, replaceRevoked = false) {
     const cur = this.devices.get(d.id);
-    if (cur && cur.revokedAt === null) return false;
+    if (cur && (cur.revokedAt === null || !replaceRevoked)) return false;
     this.devices.set(d.id, clone(d));
     return true;
   }

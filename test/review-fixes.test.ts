@@ -247,7 +247,7 @@ describe("second review (commit d96fcd6)", () => {
       await db.query(`insert into taintwall_approvals (id, run_id, requester, agent, tool, call_hash, summary, level, status, created_at) values ($1,'r','u','x','t','h','s','critical','pending',$2)`, [id, at]);
     await migrate(db);
     const rows = (await db.query<{ id: string; status: string }>(`select id, status from taintwall_approvals order by id`)).rows;
-    expect(rows).toEqual([{ id: "a", status: "pending" }, { id: "b", status: "expired" }]);
+    expect(rows).toEqual([{ id: "a", status: "expired" }, { id: "b", status: "pending" }]);
   });
   it("M3: a global cap protects the approver even with endless new requester ids", async () => {
     const guard = createGuard({ approvals: { maxPendingTotal: 3 }, rateLimits: { globalApprovals: null }, tools: [defineTool({ name: "s", level: "critical", run: async () => 1 })] });
@@ -275,7 +275,8 @@ describe("second review (commit d96fcd6)", () => {
     const k = generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }) as JsonWebKey;
     await guard.devices.register({ id: "d-1", name: "x", publicJwk: k });
     await guard.devices.revoke("d-1");
-    await guard.devices.register({ id: "d-1", name: "new", publicJwk: k });
+    await expect(guard.devices.register({ id: "d-1", name: "new", publicJwk: k })).rejects.toThrow(/replaceRevoked/);
+    await guard.devices.register({ id: "d-1", name: "new", publicJwk: k }, { replaceRevoked: true });
     expect((await guard.devices.get("d-1"))!.name).toBe("new");
   });
   it("m5: calls queued behind a hung call are released by the kill switch", async () => {
@@ -292,5 +293,58 @@ describe("second review (commit d96fcd6)", () => {
     const run = guard.startRun({ requester: "u1", agent: "a" });
     expect(await guard.call(run, { tool: "x", args: { n: 10n } }, () => 1)).toMatchObject({ code: "policy" });
     expect(() => createGuard({ paths: { deny: ["**/a/**/b/**/c/**"] } })).toThrow(/three/);
+  });
+});
+
+describe("third review (PR #2)", () => {
+  it("hides private keys in every common form, however long", () => {
+    const body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+    const json = JSON.stringify({ private_key: `-----BEGIN PRIVATE KEY-----\n${body}\n-----END PRIVATE KEY-----\n`, client_email: "x@y.iam" });
+    const r = redactText(json).text;
+    expect(r).not.toContain(body);
+    expect(r).toContain("client_email");
+    const legacy = `-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,ABCDEF\n\n${body}\n-----END RSA PRIVATE KEY-----\nafter`;
+    expect(redactText(legacy).text).toBe("[PRIVATE KEY]\nafter");
+    const huge = `-----BEGIN PRIVATE KEY-----\n${"A".repeat(25_000)}\n-----END PRIVATE KEY----- tail`;
+    expect(redactText(huge).text).toBe("[PRIVATE KEY] tail");
+    expect(redactText(`x -----BEGIN PRIVATE KEY-----\n${body}`).text).toBe("x [PRIVATE KEY]");
+    const t = Date.now();
+    redactText("-----BEGIN PRIVATE KEY-----\n-----END X-----\n".repeat(2000));
+    expect(Date.now() - t).toBeLessThan(150);
+  });
+  it("hides prefixed key names, passwords in web addresses and JWTs", () => {
+    expect(redactText("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY").text).toBe("AWS_SECRET_ACCESS_KEY=[SECRET]");
+    expect(redactText("postgres://app:s3cretpass@db.example.com:5432/x").text).toBe("postgres://app:[SECRET]@db.example.com:5432/x");
+    expect(redactText("token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U").text).not.toContain("eyJhbGci");
+  });
+  it("the card hides cards, Aadhaar and codes but keeps who gets paid", async () => {
+    const guard = createGuard({ tools: [defineTool({ name: "pay", level: "critical",
+      summarize: (a: any) => `Pay to A/c no. 50100123456789 IFSC HDFC0001234 or ${a.upi}; note: OTP 482913, card 4111 1111 1111 1111`, run: async () => 1 })] });
+    const run = guard.startRun({ requester: "u1", agent: "a" });
+    await guard.run(run, "pay", { upi: "rahul@okaxis" });
+    const s = (await guard.pending())[0]!.summary;
+    expect(s).toContain("50100123456789");
+    expect(s).toContain("HDFC0001234");
+    expect(s).toContain("rahul@okaxis");
+    expect(s).not.toContain("482913");
+    expect(s).not.toContain("4111");
+  });
+  it("turning off the per-user approval limit keeps the overall cap", async () => {
+    const guard = createGuard({ rateLimits: { approvals: null, globalApprovals: { n: 1, per: "hour" } }, tools: [defineTool({ name: "s", level: "critical", run: async () => 1 })] });
+    expect((await guard.run(guard.startRun({ requester: "a", agent: "x" }), "s", { n: 1 })).status).toBe("needs_approval");
+    expect((await guard.run(guard.startRun({ requester: "b", agent: "x" }), "s", { n: 2 })).status).toBe("blocked");
+  });
+  it("store errors never reach the model; very long arrays are capped", async () => {
+    const guard = createGuard({ stores: { approvals: { ...(createGuard().stores.approvals as any), insert: async () => { throw new Error("connect ECONNREFUSED 10.0.0.5:5432"); }, findPending: async () => null, countPending: async () => 0, expire: async () => 0 } as any },
+      tools: [defineTool({ name: "s", level: "critical", run: async () => 1 })] });
+    const r = await guard.run(guard.startRun({ requester: "a", agent: "x" }), "s", {});
+    expect(r).toMatchObject({ status: "blocked", code: "policy" });
+    expect(JSON.stringify(r)).not.toContain("10.0.0.5");
+    const big = redactDeep(new Array(200_000).fill("x")) as string[];
+    expect(big.length).toBeLessThan(60_000);
+    expect(big.at(-1)).toBe("[truncated]");
+  });
+  it("globs with too many wildcards fail at setup", () => {
+    expect(() => createGuard({ paths: { deny: ["*a*a*a*a*a*a*a*"] } })).toThrow(/six/);
   });
 });

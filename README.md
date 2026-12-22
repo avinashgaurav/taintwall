@@ -101,7 +101,7 @@ const result = await guard.decide({ ...answer, proof });
 
 Requests are never shared between requesters. Each requester has their own limit of waiting requests (`maxPending`, default 10), and there's an overall cap across everyone (`maxPendingTotal`, default 50). **Use an authenticated user id as `requester`.** If ids are cheap to make (anonymous sessions), the overall caps are what protect the person approving.
 
-The approval card text (`summary`) is never cut silently, and it keeps what the person needs to decide: account numbers and UPI ids stay visible, only secrets (keys, tokens, passwords) are hidden. Without a `summarize` function it shows every argument. Text over 2,000 characters ends with a visible "[+N more characters not shown]" marker. **Escape it when you show it** (it can contain text from outside), and offer the full `args`.
+The approval card text (`summary`) is never cut silently, and it keeps what the person needs to decide: account numbers, UPI ids and IFSC codes stay visible. Secrets, card numbers, Aadhaar, PAN and one-time codes are hidden. Without a `summarize` function it shows every argument. Text over 2,000 characters ends with a visible "[+N more characters not shown]" marker. **Escape it when you show it** (it can contain text from outside), and offer the full `args`.
 
 What `decide` checks:
 
@@ -211,7 +211,7 @@ createGuard({
 });
 ```
 
-Limits are per requester by default, so one user (or one looping agent) can't use up everyone's. There's also an overall cap on approval requests (`globalApprovals`, default 100 per hour; `null` turns it off). Set `scope: "global"` for one shared set of counters. A refused call is not counted. An approval request that matches one already waiting reuses it and isn't counted again.
+Limits are per requester by default, so one user (or one looping agent) can't use up everyone's. There's also an overall cap on approval requests (`globalApprovals`, default 100 per hour; `null` turns it off). The overall caps are shared by everyone: they protect the person approving, but one busy user can use them up for the others. Raise them, or turn them off, if your requester ids are authenticated and you have many users. Set `scope: "global"` for one shared set of counters. A refused call is not counted. An approval request that matches one already waiting reuses it and isn't counted again.
 
 ## Redaction
 
@@ -278,7 +278,7 @@ Use a shared store whenever you run more than one server. The kill switch, appro
 ```ts
 guard.onKill(() => queue.pause());
 await guard.kill();   // { expiredApprovals, abortedRuns, revokedDevices, handlersFailed, storeErrors }
-await guard.revive(); // revoked devices stay revoked
+await guard.revive(); // revoked devices stay revoked (re-register them with { replaceRevoked: true })
 ```
 
 ## Field encryption and device keys
@@ -303,6 +303,7 @@ const device = await guard.devices.verify({ deviceId, timestamp, method, path, b
 - **It is not a classifier.** The injection score is a set of patterns that warn the approver. The protection comes from taint gating and approvals, not from detecting attacks.
 - **It doesn't build your approval screen.** You show `guard.pending()` to a person on your phone app, Slack or web page, and send back a signed answer.
 - **It doesn't make a "read" tool safe.** If a read tool can send data out (a search query to a third party), mark it `sensitiveWhenTainted` or make it `write`.
+- **Arguments must be plain JSON.** `NaN`, `Infinity`, `BigInt`, `Map` and class instances are blocked, so the approval hash always covers exactly what will run.
 - **It trusts your tool levels.** A tool marked "read" that actually sends email will run freely.
 - **It stores the exact arguments of waiting requests**, because those are what run. Use the Postgres store with care, or seal the args yourself.
 - **A tool that hangs holds its run.** Calls in one run go one at a time; pass `run.signal` to your tools and set your own timeouts.

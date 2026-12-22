@@ -241,7 +241,9 @@ export class Guard {
       req = await this.approvals.request(run, call, "critical", this.policy.summarize(call.tool, call.args), injection);
     } catch (e) {
       // A store that rejects the arguments (a character Postgres refuses, say) blocks the call; it never throws past us.
-      return this.block(run, call, "policy", `the approval request could not be saved: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+      // The store's own message can name hosts or SQL: keep it out of what the model sees.
+      void e;
+      return this.block(run, call, "policy", "the approval request could not be saved; try again later");
     }
     if (!req.ok) return this.block(run, call, "approvals_full", req.reason);
     await this.audit(run, { tool: call.tool, level, outcome: "needs_approval", reason, approvalId: req.id }, call.args);
@@ -281,6 +283,7 @@ export class Guard {
     if (stopped) {
       release();
       if (this.locks.get(run.id) === tail) this.locks.delete(run.id);
+      await this.block(run, call, "killed", "this run was stopped");
       return { status: "blocked", code: "killed", reason: "this run was stopped" };
     }
     try {

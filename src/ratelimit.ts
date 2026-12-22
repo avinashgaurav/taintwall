@@ -67,7 +67,7 @@ export class RateLimiter {
     const perRequester = (this.cfg.scope ?? "requester") === "requester";
     const buckets = own.map((b) => ({ ...b, key: perRequester ? JSON.stringify(["r", requester, b.name]) : b.name }));
     const globalCap = this.cfg.globalApprovals === undefined ? { n: 100, per: "hour" as const } : this.cfg.globalApprovals;
-    if (perRequester && level === "critical" && globalCap && this.cfg.approvals !== null) buckets.push({ name: "approvals", limit: globalCap, key: "approvals" });
+    if (perRequester && level === "critical" && globalCap) buckets.push({ name: "approvals", limit: globalCap, key: "approvals" });
     if (!buckets.length) return null;
     const full = await this.store.take(buckets.map((b) => ({ name: b.key, limit: b.limit.n, windowMs: windowMs(b.limit) })), this.now());
     if (!full) return null;
