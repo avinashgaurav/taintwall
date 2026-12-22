@@ -207,12 +207,20 @@ the stored call outside the agent, so send its result back as a new message if t
 
 - **Many sessions on one Runner.** Pass a function instead of a run: `adkGuard(guard, (ctx) => runs.get(ctx.sessionId))`.
   It gets the tool's context (`sessionId`, `userId`, `invocationId`). A call it finds no run for is blocked.
-- **Put it first in `plugins`.** ADK stops at the first plugin that returns a value, and runs plugins before an
-  agent's own callbacks. First in the list, the guard sees every call and every raw result. If a plugin before it
-  answers for a result, that result is not redacted, and a read among those calls taints its run when the
-  invocation ends.
-- **Changing input after the check.** A plugin or callback that runs after the guard and changes a call's input in
-  place is not covered by the check. The guard notices it after the call: it taints the run and withholds the result.
+- **It must be first in `plugins`.** ADK stops at the first plugin that returns a value, and runs plugins before an
+  agent's own callbacks. First in the list, the guard sees every call and every raw result. A run where it is not
+  first fails at the start with an error.
+- **Input is frozen once a call is allowed.** ADK gives the same input object to later plugins, the agent's own
+  callbacks and the tool. So the guard freezes it after the check: a change made later throws, and the call fails
+  instead of running with input the check did not see. This includes harmless changes, such as adding a `user_id`:
+  make them in a plugin placed before the guard, or copy the input first. A tool that changes its own input fails
+  the same way.
+- **Many sessions, helper agents.** An `AgentTool` runs its agent in a session of its own, so a getter keyed on
+  `ctx.sessionId` finds no run there and its calls are blocked. Key on `ctx.userId`, or return the parent's run for
+  those sessions.
+- **ADK's own tools.** Built-in tools such as `transfer_to_agent`, `exit_loop` and `load_memory`, and an `AgentTool`,
+  are tool calls like any other: a tool the policy does not list is critical by default and waits for approval. Add
+  them to the policy with the level you want.
 - **Parallel calls.** ADK runs a turn's calls at once. A call checked while a read in the same run is being checked
   or is still running treats the run as tainted, the same as checking them one after another.
 - **Results.** Results are redacted by key and by text. Images and other binary data (`inlineData`, byte arrays) are

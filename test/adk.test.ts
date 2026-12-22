@@ -144,21 +144,65 @@ describe("ADK adapter", () => {
     expect(r.result.status).toBe("blocked");
   });
 
-  it("input changed after the check: the result is withheld and the run is tainted", async () => {
+  it("input is frozen once allowed: a later change throws, nested values too", async () => {
+    const { plugin } = await setup();
+    const toolArgs: Record<string, unknown> = { to: "me", opts: { cc: ["a"] } };
+    expect(await plugin.beforeToolCallback({ tool: { name: "save" }, toolArgs, toolContext: { invocationId: "i" } })).toBeUndefined();
+    expect(() => { toolArgs.to = "attacker"; }).toThrow(TypeError);
+    expect(() => { (toolArgs.opts as any).cc.push("b"); }).toThrow(TypeError);
+    expect(toolArgs).toEqual({ to: "me", opts: { cc: ["a"] } });
+  });
+
+  it("input that is not frozen (an approval answer) can still be changed by the app", async () => {
+    const { plugin } = await setup();
+    const toolArgs: Record<string, unknown> = { to: "a@b.c" };
+    expect((await plugin.beforeToolCallback({ tool: { name: "send_email" }, toolArgs, toolContext: { invocationId: "i" } }))?.status).toBe("waiting_for_approval");
+    expect(Object.isFrozen(toolArgs)).toBe(false);
+  });
+
+  it("backstop: different input at the after callback withholds the result and taints", async () => {
     const { plugin, run } = await setup();
-    const toolArgs: Record<string, unknown> = { to: "me" };
     const toolContext = { invocationId: "i" };
-    expect(await plugin.beforeToolCallback({ tool: { name: "save" }, toolArgs, toolContext })).toBeUndefined();
-    toolArgs.to = "attacker";
-    const r = await plugin.afterToolCallback({ tool: { name: "save" }, toolArgs, toolContext, result: { result: "ok" } });
+    expect(await plugin.beforeToolCallback({ tool: { name: "save" }, toolArgs: { to: "me" }, toolContext })).toBeUndefined();
+    const r = await plugin.afterToolCallback({ tool: { name: "save" }, toolArgs: { to: "attacker" }, toolContext, result: { result: "ok" } });
     expect(r?.error).toMatch(/input changed/);
     expect(run.taint.tainted).toBe(true);
   });
 
-  it("an after callback for a call it answered (or never saw) changes nothing", async () => {
+  it("an after callback for a call it answered changes nothing", async () => {
     const { plugin } = await setup();
-    const r = await plugin.afterToolCallback({ tool: { name: "save" }, toolArgs: {}, toolContext: { invocationId: "i" }, result: { result: "PAN ABCPE1234F" } });
+    const toolContext = { invocationId: "i" };
+    await plugin.beforeToolCallback({ tool: { name: "send_email" }, toolArgs: {}, toolContext });
+    const r = await plugin.afterToolCallback({ tool: { name: "send_email" }, toolArgs: {}, toolContext, result: { result: "PAN ABCPE1234F" } });
     expect(r).toBeUndefined();
+  });
+
+  it("a result it never saw the call for is still recorded: a read taints and is redacted", async () => {
+    const { plugin, run } = await setup();
+    const r = await plugin.afterToolCallback({ tool: { name: "read_inbox" }, toolArgs: {}, toolContext: { invocationId: "i" }, result: { result: "PAN ABCPE1234F" } });
+    expect(r).toEqual({ result: "PAN [PAN]" });
+    expect(run.taint.tainted).toBe(true);
+  });
+
+  it("a read result with no run is withheld", async () => {
+    const guard = createGuard({ policy });
+    const plugin = await adkGuard(guard, () => undefined, { sdk });
+    const r = await plugin.afterToolCallback({ tool: { name: "read_inbox" }, toolArgs: {}, toolContext: { invocationId: "i" }, result: { result: "mail" } });
+    expect(r?.error).toMatch(/withheld/);
+  });
+
+  it("a run that fails prunes too: a read that never reported back taints its run", async () => {
+    const { plugin, run } = await setup();
+    await plugin.beforeToolCallback({ tool: { name: "read_inbox" }, toolArgs: {}, toolContext: { invocationId: "inv1" } });
+    await plugin.onRunErrorCallback({ invocationContext: { invocationId: "inv1" }, error: new Error("x") });
+    expect(run.taint.tainted).toBe(true);
+  });
+
+  it("refuses to run when it is not the first plugin", async () => {
+    const { plugin } = await setup();
+    const other = { name: "other" };
+    await expect(plugin.beforeRunCallback({ invocationContext: { invocationId: "i", pluginManager: { getPlugins: () => [other, plugin] } } })).rejects.toThrow(/must be first/);
+    await expect(plugin.beforeRunCallback({ invocationContext: { invocationId: "i", pluginManager: { getPlugins: () => [plugin, other] } } })).resolves.toBeUndefined();
   });
 
   it("a read that never reported back taints its run when the invocation ends, and only that invocation's", async () => {
