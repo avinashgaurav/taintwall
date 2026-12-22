@@ -1,6 +1,6 @@
-// Every name the README imports must be exported, so the examples work as written.
+// Every name the README and docs/ import must be exported, so the examples work as written.
 import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import * as main from "../src/index.js";
 import * as postgres from "../src/stores/postgres.js";
 import * as fetchMod from "../src/netguard.js";
@@ -14,9 +14,11 @@ const modules: Record<string, Record<string, unknown>> = {
   "taintwall/adapters/vercel-ai": vercel, "taintwall/adapters/claude": claude, "taintwall/adapters/gemini": gemini, "taintwall/adapters/strands": strands,
 };
 
-describe("README imports", () => {
+describe("README and docs imports", () => {
   it("every imported name exists", () => {
-    const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+    const docs = readdirSync(new URL("../docs/", import.meta.url)).filter((f) => f.endsWith(".md"));
+    const readme = [new URL("../README.md", import.meta.url), ...docs.map((f) => new URL(`../docs/${f}`, import.meta.url))]
+      .map((u) => readFileSync(u, "utf8")).join("\n");
     const imports = [...readme.matchAll(/import \{([^}]+)\} from "(taintwall[^"]*)"/g)];
     expect(imports.length).toBeGreaterThan(5);
     for (const [, names, from] of imports) {
