@@ -16,7 +16,7 @@ import { redactDeep, type RedactionCounts } from "./redact.js";
 import { memoryStores } from "./stores/memory.js";
 import type { ApprovalRecord, Stores } from "./stores/types.js";
 import type { AuditEvent, AuditSink, BudgetLimits, Decision, InjectionScore, Run, TaintState, ToolCall } from "./types.js";
-import { randomId } from "./util.js";
+import { randomId, ToolTimeoutError, withTimeout } from "./util.js";
 
 export interface ToolContext {
   run: Run | null;
@@ -60,6 +60,10 @@ export interface GuardOptions {
   auditArgs?: boolean;
   /** Time zone for the egress log's days. Default "UTC". */
   egressTimeZone?: string;
+  /** Stop waiting for a tool after this long, so a hung tool cannot hold its run forever. Default 2 minutes. A tool's
+   *  own timeoutMs wins. The tool gets an AbortSignal (ctx.signal, or the second argument of an exec function): listen
+   *  to it to really stop the work. */
+  toolTimeoutMs?: number;
   /** Called when a run hits its budget (raise an alarm here). */
   onBudgetExceeded?: (run: Run, reason: string) => void;
   /** Revoke every device when the kill switch is pulled. Default true. */
@@ -71,7 +75,7 @@ export type GuardedResult<R = unknown> =
   | { status: "ok"; output: R; tainted: boolean }
   | { status: "needs_approval"; approvalId: string; reason: string; injection: InjectionScore | null }
   | { status: "blocked"; code: string; reason: string }
-  | { status: "error"; error: string };
+  | { status: "error"; error: string; timedOut?: boolean };
 
 /** What to hand back to the model for a result that is not "ok". */
 export function toModel(r: GuardedResult): unknown {
@@ -267,7 +271,7 @@ export class Guard {
    *  Calls in the same run go one at a time, even when the model asks for several at once: otherwise a write could be
    *  checked before a parallel read's outside text had tainted the run. (Helper runs have their own queue, so a tool
    *  that starts a helper does not deadlock; they still share taint.) */
-  async call<R>(run: Run, call: ToolCall, exec: (args: any) => Promise<R> | R): Promise<GuardedResult<R>> {
+  async call<R>(run: Run, call: ToolCall, exec: (args: any, signal: AbortSignal) => Promise<R> | R): Promise<GuardedResult<R>> {
     const held = this.inCall.getStore();
     // A tool calling back into its own run would wait for itself forever: refuse, and point to childRun.
     if (held?.has(run.id)) return { status: "blocked", code: "policy", reason: "a tool cannot call another tool in its own run; start a helper with childRun" };
@@ -294,14 +298,24 @@ export class Guard {
     }
   }
 
-  private async callNow<R>(run: Run, call: ToolCall, exec: (args: any) => Promise<R> | R): Promise<GuardedResult<R>> {
+  private timeoutFor(tool: string): number {
+    const own = this.policy.tool(tool)?.timeoutMs;
+    const t = own ?? this.opts.toolTimeoutMs ?? 120_000;
+    return Number.isFinite(t) && t > 0 ? t : 120_000;
+  }
+
+  private async callNow<R>(run: Run, call: ToolCall, exec: (args: any, signal: AbortSignal) => Promise<R> | R): Promise<GuardedResult<R>> {
     const d = await this.check(run, call);
     if (d.action === "block") return { status: "blocked", code: d.code, reason: d.reason };
     if (d.action === "approve") return { status: "needs_approval", approvalId: d.approvalId, reason: d.reason, injection: d.injection };
     let raw: unknown;
     try {
-      raw = await drain(await exec(call.args));
+      raw = await withTimeout(this.timeoutFor(call.tool), run.signal, async (signal) => drain(await exec(call.args, signal)));
     } catch (e) {
+      if (e instanceof ToolTimeoutError) {
+        await this.audit(run, { tool: call.tool, outcome: "failed", reason: "timed out" });
+        return { status: "error", error: e.message, timedOut: true };
+      }
       const msg = String((e as Error)?.message ?? e).slice(0, 2000);
       // An error from an outside-data tool can quote outside text, so it taints like a result would.
       await this.observe(run, call, this.policy.isTaintSource(call.tool) ? msg : null).catch(() => this.failSafe(run, call));
@@ -328,7 +342,7 @@ export class Guard {
   async run<R = unknown>(run: Run, tool: string, args: unknown): Promise<GuardedResult<R>> {
     const def = this.defs.get(tool);
     if (!def) return { status: "blocked", code: "policy", reason: `unknown tool ${tool}` };
-    return this.call<R>(run, { tool, args }, (a) => def.run(a, { run, requester: run.requester, agent: run.agent, signal: run.signal }) as Promise<R>);
+    return this.call<R>(run, { tool, args }, (a, signal) => def.run(a, { run, requester: run.requester, agent: run.agent, signal }) as Promise<R>);
   }
 
   /** Hooks shaped like an agent framework's before/after tool events, for writing adapters. */
@@ -360,7 +374,7 @@ export class Guard {
       tool = rec.tool;
       const ex = (typeof executors === "function" ? executors(rec.tool) : Object.prototype.hasOwnProperty.call(executors, rec.tool) ? executors[rec.tool] : undefined) ?? this.defs.get(rec.tool)?.run;
       if (!ex) throw new Error(`no executor for ${rec.tool}`);
-      return drain(await ex(rec.args, { run: null, requester: rec.requester, agent: rec.agent, approvalId: rec.id }));
+      return withTimeout(this.timeoutFor(rec.tool), undefined, async (signal) => drain(await ex(rec.args, { run: null, requester: rec.requester, agent: rec.agent, approvalId: rec.id, signal })));
     });
     if (!(r.ok && r.status === "executed")) return r;
     const tainted = this.policy.taints(tool, r.result);

@@ -35,7 +35,7 @@ taintwall came out of [Nat](#where-it-comes-from), a personal voice agent with a
 npm install taintwall
 ```
 
-Node 20 or later.
+Node 20.3 or later.
 
 ## Quick start
 
@@ -187,6 +187,16 @@ run.ledger;                                       // { steps, hops, inputTokens,
 
 The numbers above are the defaults.
 
+## Time limits
+
+A tool that hangs would hold its run, because calls in one run go one at a time. So the guard stops waiting after 2 minutes by default:
+
+```ts
+createGuard({ toolTimeoutMs: 30_000, tools: [defineTool({ name: "crawl", level: "read", timeoutMs: 120_000, run: crawl })] });
+```
+
+The tool gets an `AbortSignal` (`ctx.signal` in `defineTool`, the second argument of an `exec` function). It fires on the time limit, the kill switch, or the end of the run. Listen to it to really stop the work. A call that times out returns `{ status: "error", timedOut: true }` and says it may or may not have finished. An approved call that times out is marked "unknown", never "failed", so nobody retries it blindly.
+
 ## Path rules
 
 ```ts
@@ -306,7 +316,6 @@ const device = await guard.devices.verify({ deviceId, timestamp, method, path, b
 - **Arguments must be plain JSON.** `NaN`, `Infinity`, `BigInt`, `Map` and class instances are blocked, so the approval hash always covers exactly what will run.
 - **It trusts your tool levels.** A tool marked "read" that actually sends email will run freely.
 - **It stores the exact arguments of waiting requests**, because those are what run. Use the Postgres store with care, or seal the args yourself.
-- **A tool that hangs holds its run.** Calls in one run go one at a time; pass `run.signal` to your tools and set your own timeouts.
 
 ## Security review
 

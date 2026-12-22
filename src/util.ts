@@ -56,6 +56,34 @@ export const toText = (v: unknown): string => {
   try { return JSON.stringify(v) ?? ""; } catch { return String(v); }
 };
 
+/** Thrown when a tool runs past its time limit. The tool may or may not have finished its work. */
+export class ToolTimeoutError extends Error {
+  readonly timedOut = true;
+  constructor(readonly ms: number) {
+    super(`timed out after ${Math.round(ms / 1000)} seconds; it may or may not have finished, so check before trying again`);
+  }
+}
+
+/** Runs fn with a signal that aborts when `parent` aborts or after `ms`, and stops waiting at that point. The work
+ *  itself keeps going unless fn listens to the signal. */
+export async function withTimeout<T>(ms: number, parent: AbortSignal | undefined, fn: (signal: AbortSignal) => Promise<T> | T): Promise<T> {
+  const ctrl = new AbortController();
+  const onParent = () => ctrl.abort(parent!.reason);
+  if (parent?.aborted) ctrl.abort(parent.reason); else parent?.addEventListener("abort", onParent, { once: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stop = new Promise<never>((_, reject) => {
+    if (Number.isFinite(ms) && ms > 0) timer = setTimeout(() => { const e = new ToolTimeoutError(ms); ctrl.abort(e); reject(e); }, ms);
+    ctrl.signal.addEventListener("abort", () => reject(ctrl.signal.reason instanceof Error ? ctrl.signal.reason : new Error("stopped")), { once: true });
+  });
+  stop.catch(() => {});
+  try {
+    return await Promise.race([Promise.resolve().then(() => fn(ctrl.signal)), stop]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    parent?.removeEventListener("abort", onParent);
+  }
+}
+
 export const MINUTE = 60_000;
 export const HOUR = 60 * MINUTE;
 export const DAY = 24 * HOUR;

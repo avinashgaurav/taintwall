@@ -17,7 +17,11 @@ export function guardVercelTools<T extends Record<string, AnyTool>>(guard: Guard
     const execute = t.execute.bind(t);
     out[name] = {
       ...t,
-      execute: async (input: unknown, options?: unknown) => toModel(await guard.call(run, { tool: name, args: input }, (a) => execute(a, options))),
+      execute: async (input: unknown, options?: unknown) => toModel(await guard.call(run, { tool: name, args: input }, (a, signal) => {
+        // Abort when either the SDK's own signal or the guard's (time limit, kill switch) fires.
+        const own = (options as { abortSignal?: AbortSignal } | undefined)?.abortSignal;
+        return execute(a, { ...(options as object), abortSignal: own ? AbortSignal.any([own, signal]) : signal });
+      })),
     };
   }
   return out as T;

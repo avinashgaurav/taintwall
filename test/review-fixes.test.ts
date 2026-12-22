@@ -293,6 +293,36 @@ describe("second review (commit d96fcd6)", () => {
     const run = guard.startRun({ requester: "u1", agent: "a" });
     expect(await guard.call(run, { tool: "x", args: { n: 10n } }, () => 1)).toMatchObject({ code: "policy" });
     expect(() => createGuard({ paths: { deny: ["**/a/**/b/**/c/**"] } })).toThrow(/three/);
+describe("tool time limits", () => {
+  it("stops waiting for a hung tool, frees the run, and tells the tool to stop", async () => {
+    let aborted = false;
+    const guard = createGuard({ toolTimeoutMs: 50, tools: [
+      defineTool({ name: "hang", level: "read", taints: false, run: (_a, ctx) => new Promise((resolve) => { ctx.signal!.addEventListener("abort", () => { aborted = true; resolve("late"); }); }) }),
+      defineTool({ name: "quick", level: "read", taints: false, timeoutMs: 1000, run: async () => "ok" }),
+    ] });
+    const run = guard.startRun({ requester: "u1", agent: "a" });
+    const r = await guard.run(run, "hang", {});
+    expect(r).toMatchObject({ status: "error", timedOut: true });
+    expect(r.status === "error" && r.error).toMatch(/may or may not have finished/);
+    expect(aborted).toBe(true);
+    expect(await guard.run(run, "quick", {})).toMatchObject({ status: "ok", output: "ok" });
+  });
+  it("an approved call that times out is marked unknown, never failed", async () => {
+    const guard = createGuard({ toolTimeoutMs: 50, approvals: { approver: hmacApprover(SECRET) },
+      tools: [defineTool({ name: "pay", level: "critical", run: () => new Promise(() => {}) })] });
+    const run = guard.startRun({ requester: "u1", agent: "a" });
+    await guard.run(run, "pay", {});
+    const [p] = await guard.pending();
+    expect(await guard.decide(sign(p!))).toMatchObject({ ok: false, status: "unknown" });
+    expect((await guard.approvals.store.get(p!.id))!.status).toBe("unknown");
+  });
+  it("the kill switch stops a running tool", async () => {
+    const guard = createGuard({ tools: [defineTool({ name: "slow", level: "read", taints: false, run: () => new Promise(() => {}) })] });
+    const run = guard.startRun({ requester: "u1", agent: "a" });
+    const p = guard.run(run, "slow", {});
+    await new Promise((r) => setTimeout(r, 10));
+    await guard.kill();
+    expect(await p).toMatchObject({ status: "error" });
   });
 });
 
