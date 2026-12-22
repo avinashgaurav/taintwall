@@ -36,6 +36,8 @@ interface StrandsAgent { addHook(event: EventClass, callback: (e: any) => void |
 
 /** The parts of `@strands-agents/sdk` the plugin uses. Pass it yourself to skip the dynamic import (or in tests). */
 export interface StrandsSdk {
+  /** Used to check that the agent comes from this same copy of the SDK (see initAgent). */
+  Agent?: EventClass;
   BeforeToolCallEvent: EventClass;
   AfterToolCallEvent: EventClass;
   BeforeInvocationEvent?: EventClass;
@@ -73,6 +75,12 @@ export function strandsGuard(guard: Guard, runOrGet: Run | (() => Run), o: Stran
     name: "taintwall",
     async initAgent(agent: StrandsAgent) {
       const sdk = o.sdk ?? ((await import("@strands-agents/sdk")) as unknown as StrandsSdk);
+      // Hooks are keyed by event class. If the agent comes from another copy of the SDK (two installs, a bundler
+      // duplicate), it never emits these classes: the hooks would not run and every tool would run unguarded. Only
+      // the SDK's Agent (or a subclass) hands itself to plugins, so this check does not trip on a normal install.
+      if (sdk.Agent && !(agent instanceof sdk.Agent)) {
+        throw new Error("taintwall: this agent comes from a different copy of @strands-agents/sdk than the one the guard loaded, so its hooks would never run. Pass your own import: strandsGuard(guard, run, { sdk: await import(\"@strands-agents/sdk\") }).");
+      }
 
       // Rebuilds a result's blocks: text and JSON blocks from `values`, every other block as it was.
       const rebuild = (blocks: Block[], values: unknown[]) => blocks.map((b, i) =>
@@ -119,8 +127,8 @@ export function strandsGuard(guard: Guard, runOrGet: Run | (() => Run), o: Stran
           // carry text too) counts as outside content. Errors are recorded the same way: an error from a tool that
           // reads outside text can quote it. Other tools never taint.
           const values = blocks.map((b) => (isText(b) ? b.text : isJson(b) ? b.json : NON_TEXT));
-          // A result with nothing in it (no blocks, or only empty text) is recorded as empty, so it does not taint.
-          const empty = values.every((v) => v === "");
+          // A result with nothing in it (no blocks, or only blank text) is recorded as empty, so it does not taint.
+          const empty = values.every((v) => typeof v === "string" && v.trim() === "");
           const seen = await guard.observe(run, call, empty ? "" : values);
           const out = seen.output;
           if (Array.isArray(out) && blocks.some((b, i) => (isText(b) || isJson(b)) && JSON.stringify(out[i]) !== JSON.stringify(values[i]))) {

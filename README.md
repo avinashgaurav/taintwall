@@ -290,7 +290,10 @@ if (result.ok && result.status === "executed") await agent.invoke(`The approved 
 
 Text and JSON results are redacted block by block; images and other blocks are passed through, but they taint the run
 when they come from a tool that reads outside text. The guard's hooks run last (order 1000): a hook of yours that
-changes a call's tool or input must run before it.
+changes a call's tool or input must run before it. If your app ends up with two copies of `@strands-agents/sdk` (two
+installs, or a bundler duplicate), the plugin refuses to attach instead of silently never running: pass your own
+import with `strandsGuard(guard, run, { sdk: await import("@strands-agents/sdk") })`. A read that returns only blank
+text does not taint, like a blank string from any other tool.
 
 For any other framework, use `guard.check(run, call)` before the tool and `guard.observe(run, call, output)` after, or `guard.hooks(run)`.
 

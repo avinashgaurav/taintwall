@@ -178,4 +178,18 @@ describe("Strands adapter", () => {
     expect(w.ran).toBe(false);
     expect(JSON.parse(w.result.content[0]!.text!)).toMatchObject({ status: "waiting_for_approval" });
   });
+
+  it("refuses to attach to an agent from a different copy of the SDK (its hooks would never run)", async () => {
+    class OtherCopyAgent {}
+    const guard = createGuard({ policy });
+    const run = guard.startRun({ requester: "u1", agent: "main" });
+    await expect(strandsGuard(guard, run, { sdk: { ...sdk, Agent: OtherCopyAgent } }).initAgent(fakeAgent())).rejects.toThrow(/different copy/);
+  });
+
+  it("blank text from a read does not taint, like the guard's rule for blank strings", async () => {
+    const { agent, run } = await setup();
+    await agent.call("read_inbox", {}, () => new Result("success", [{ text: "  \n " }]));
+    expect(run.taint.tainted).toBe(false);
+  });
 });
+

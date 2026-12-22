@@ -1,5 +1,6 @@
 // The Strands adapter against the real @strands-agents/sdk Agent, with a scripted model (no API calls).
 import { describe, it, expect } from "vitest";
+import * as Strands from "@strands-agents/sdk";
 import { Agent, Model, FunctionTool, ImageBlock, AfterToolCallEvent } from "@strands-agents/sdk";
 import { createGuard } from "../src/guard.js";
 import { strandsGuard } from "../src/adapters/strands.js";
@@ -83,4 +84,25 @@ describe("Strands adapter with the real SDK", () => {
     const json = content.find((c: any) => c.type === "jsonBlock");
     expect(json?.json).toEqual({ card_number: "[CARD]", note: "hi" });
   });
+
+  it("a normal single copy attaches, with the guard's own import or with { sdk } passed in", async () => {
+    for (const o of [{}, { sdk: Strands as any }]) {
+      const guard = createGuard({ policy });
+      const run = guard.startRun({ requester: "u1", agent: "main" });
+      const agent = new Agent({ model: new Scripted([[{ text: "hi" }]]), plugins: [strandsGuard(guard, run, o)], printer: false });
+      await expect(agent.invoke("hello")).resolves.toBeDefined();
+    }
+  });
+
+  it("an agent from another SDK copy fails closed: the agent refuses to start", async () => {
+    class OtherCopyAgent {}
+    const guard = createGuard({ policy });
+    const run = guard.startRun({ requester: "u1", agent: "main" });
+    let ran = false;
+    const tool = new FunctionTool({ name: "save", description: "save", callback: async () => { ran = true; return "ok"; } });
+    const agent = new Agent({ model: new Scripted([[{ name: "save", id: "1" }]]), tools: [tool], plugins: [strandsGuard(guard, run, { sdk: { ...(Strands as any), Agent: OtherCopyAgent } })], printer: false });
+    await expect(agent.invoke("go")).rejects.toThrow(/different copy/);
+    expect(ran).toBe(false);
+  });
 });
+
