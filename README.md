@@ -10,7 +10,7 @@ For every tool call, taintwall decides one of three things: **allow it**, **ask 
 
 The core idea is **taint gating**. Once your agent reads text written by someone else (an email, a web page, a ticket), that run is marked "tainted". From then on, anything that could send data out or change something lasting needs a person's approval, whatever the model says. A hidden instruction in an email can still fool the model, but it can no longer act on its own.
 
-taintwall came out of [Nat](#where-it-comes-from), a personal voice agent with access to mail, calendar and money. It is plain TypeScript with one runtime dependency (`undici`, for safe fetch).
+taintwall came out of [Nat](https://github.com/avinashgaurav/taintwall#where-it-comes-from), a personal voice agent with access to mail, calendar and money. It is plain TypeScript with one runtime dependency (`undici`, for safe fetch).
 
 ## What's in it
 
