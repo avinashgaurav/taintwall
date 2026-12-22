@@ -321,9 +321,13 @@ const device = await guard.devices.verify({ deviceId, timestamp, method, path, b
 
 Version 0.1 had an independent review before release: no way was found to run a critical call without a valid approval. Its findings (taint gaps, card truncation, per-user scoping, a Postgres bug, redaction limits, a slow path pattern) are fixed, with a regression test each in `test/review-fixes.test.ts`.
 
+## Benchmark
+
+On [AgentDojo](https://github.com/ethz-spylab/agentdojo), with a scripted agent that obeys every attack as soon as it reads one, **the attacker's action ran in 609 of 609 runs with no defense and in 0 of 609 with taintwall**. (The other 340 of AgentDojo's 949 runs are attacks a script can't carry out, mostly ones judged on the reply text.) The cost is approvals: about one per task with a person approving, while with no one approving 57 of 97 tasks can't finish. Details, caveats and how to rerun: [bench/agentdojo](bench/agentdojo/README.md). A run with a real model is not done yet.
+
 ## Status
 
-Version 0.1. Every module has tests (`npm test`). An [AgentDojo](https://github.com/ethz-spylab/agentdojo) benchmark run is planned, so the protection can be measured against a standard set of attacks.
+Version 0.1. Every module has tests (`npm test`).
 
 ## Where it comes from
 
