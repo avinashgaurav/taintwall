@@ -107,7 +107,7 @@ export function anySignal(signals: AbortSignal[]): AbortSignal {
   const cleanups: (() => void)[] = [];
   const done = () => { for (const c of cleanups) c(); };
   for (const s of signals) {
-    if (s.aborted) { ctrl.abort(s.reason); break; }
+    if (s.aborted) { ctrl.abort(s.reason); done(); break; }
     const on = () => { ctrl.abort(s.reason); done(); };
     s.addEventListener("abort", on, { once: true });
     cleanups.push(() => s.removeEventListener("abort", on));

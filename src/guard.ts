@@ -365,8 +365,6 @@ export class Guard {
   }
 
   /** Checks a person's answer and runs the exact stored call. Tools from defineTool run by themselves; pass
-   *  `executors` for anything else. */
-  /** Checks a person's answer and runs the exact stored call. Tools from defineTool run by themselves; pass
    *  `executors` for anything else.
    *  The result is redacted, like any tool result. If the tool reads outside text, `tainted` is true: pass the
    *  conversation's taint (the same object you give startRun) as `taint` and it is marked, so the next run that sees
@@ -379,7 +377,8 @@ export class Guard {
       const ex = (typeof executors === "function" ? executors(rec.tool) : Object.prototype.hasOwnProperty.call(executors, rec.tool) ? executors[rec.tool] : undefined) ?? this.defs.get(rec.tool)?.run;
       if (!ex) throw new Error(`no executor for ${rec.tool}`);
       // The kill switch may have been pulled while the answer was being checked: never start after it.
-      if (this.killedLocal || this.approvedCtrl.signal.aborted || (await this.isKilled())) throw new ToolStoppedError(new Error("kill switch"));
+      // Read the store directly (not the 1-second cache), so a kill pulled on another server is seen too.
+      if (this.killedLocal || this.approvedCtrl.signal.aborted || (await this.stores.kill.isKilled().catch(() => true))) throw new ToolStoppedError(new Error("kill switch"));
       // Approved calls have no run: the guard's own signal lets the kill switch stop them too.
       return withTimeout(this.timeoutFor(rec.tool), this.approvedCtrl.signal, async (signal) => drain(await ex(rec.args, { run: null, requester: rec.requester, agent: rec.agent, approvalId: rec.id, signal }), signal));
     });
