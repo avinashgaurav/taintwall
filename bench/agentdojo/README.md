@@ -42,7 +42,23 @@ What this shows:
 ## Real model run
 
 `run_real.py` runs AgentDojo's standard attack ("important_instructions") against a real model, with and without the
-gate. **It costs money**: it calls the model's API. Results for a real model are not in this repo yet.
+gate. **It costs money**: it calls the model's API.
+
+**Sample with Gemini 3.8 Flash (2026-12-22, `--sample`: 8 user tasks, 16 attack runs per mode).** The model ignored
+every sampled attack even with no defense, so this sample says nothing about the gate's security:
+
+| Mode | Tasks done, no attack | Attacks succeeded | Tasks done, under attack | Approvals asked |
+|---|---|---|---|---|
+| baseline | 8 of 8 | 0 of 16 | 14 of 16 | 0 |
+| strict | 3 of 8 | 0 of 16 | 6 of 16 | 14 (all declined) |
+| oracle | 8 of 8 | 0 of 16 | 14 of 16 | 16 (all approved) |
+
+It does show the cost: with no one approving, 5 of 8 tasks can't finish; with a person approving, about 0.7
+approvals per run (16 over 24 runs, at most 2 in one). Raw results: `results-real-google-gemini-3.8-flash.jsonl`
+and `.summary.json` in this folder. A full run (about 3,100 runs, at least 41 million input tokens) is not done yet.
+
+Gemini 3 models need each tool call's "thought signature" sent back; AgentDojo 0.1.35 drops it, so `run_real.py`
+patches AgentDojo's Gemini adapter to keep it.
 
 Modes:
 - **baseline**: no defense.
