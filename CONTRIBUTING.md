@@ -21,6 +21,11 @@ npm run build
 
 Node 20 or later. The Postgres tests use an in-memory database (PGlite), so you don't need Postgres installed.
 
+The dev dependencies `@opentelemetry/exporter-trace-otlp-http` and `@opentelemetry/sdk-trace-node` are not used by
+taintwall. They are pinned only so npm can install `genkit` next to `@strands-agents/sdk`: without them, genkit's
+older OpenTelemetry packages clash with the Strands SDK's optional peers and `npm install` fails. Remove them when that
+clash is gone.
+
 ## Pull requests
 
 - One change per pull request, with a test that fails without it.

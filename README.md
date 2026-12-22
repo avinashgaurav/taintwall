@@ -31,7 +31,7 @@ taintwall came out of [Nat](https://github.com/avinashgaurav/taintwall#where-it-
 | **Field encryption** | AES-256-GCM sealing for database columns, key rotation and blind indexes. You bring the keys. |
 | **Device keys** | Only signed, registered devices can send requests or approvals. Stops replays. |
 | **Stores** | In memory (default) or Postgres (`taintwall/postgres`). Or write your own. |
-| **Adapters** | Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini, Strands Agents, LangChain.js and LangGraph.js. |
+| **Adapters** | Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini, Strands Agents, LangChain.js and LangGraph.js, Firebase Genkit. |
 
 ## Install
 
@@ -95,19 +95,19 @@ A tool that isn't in your policy is treated as **critical**. You can change that
 | [Budgets, time limits and rate limits](https://github.com/avinashgaurav/taintwall/blob/main/docs/limits.md) | Run budgets, per-tool time limits, rate limits per requester |
 | [Path rules](https://github.com/avinashgaurav/taintwall/blob/main/docs/path-rules.md) | Keeping coding agents out of protected files |
 | [Redaction and safe fetch](https://github.com/avinashgaurav/taintwall/blob/main/docs/redaction-and-fetch.md) | What gets hidden, and fetching without reaching private networks |
-| [Adapters](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md) | Vercel AI SDK, Claude, Gemini, Strands Agents, LangChain.js |
+| [Adapters](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md) | Vercel AI SDK, Claude, Gemini, Strands Agents, LangChain.js, Firebase Genkit |
 | [Running in production](https://github.com/avinashgaurav/taintwall/blob/main/docs/production.md) | Postgres store, kill switch, field encryption, device keys |
 
 ## Adapters
 
-Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini, Strands Agents, and LangChain.js and LangGraph.js. For example, with the Vercel AI SDK:
+Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini, Strands Agents, LangChain.js and LangGraph.js, and Firebase Genkit. For example, with the Vercel AI SDK:
 
 ```ts
 import { guardVercelTools } from "taintwall/adapters/vercel-ai";
 await generateText({ model, tools: guardVercelTools(guard, run, tools), prompt });
 ```
 
-Each adapter, the Strands plugin and the approval flow for it: [docs/adapters.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md). For any
+Each adapter, the Strands plugin, the Genkit middleware (it covers only `generate()` calls that include it), what each one does not cover, and the approval flow: [docs/adapters.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md). For any
 other framework, use `guard.check(run, call)` before the tool and `guard.observe(run, call, output)` after.
 
 ## What taintwall does not do
