@@ -7,10 +7,11 @@ import * as fetchMod from "../src/netguard.js";
 import * as vercel from "../src/adapters/vercel-ai.js";
 import * as claude from "../src/adapters/claude.js";
 import * as gemini from "../src/adapters/gemini.js";
+import * as strands from "../src/adapters/strands.js";
 
 const modules: Record<string, Record<string, unknown>> = {
   taintwall: main, "taintwall/postgres": postgres, "taintwall/fetch": fetchMod,
-  "taintwall/adapters/vercel-ai": vercel, "taintwall/adapters/claude": claude, "taintwall/adapters/gemini": gemini,
+  "taintwall/adapters/vercel-ai": vercel, "taintwall/adapters/claude": claude, "taintwall/adapters/gemini": gemini, "taintwall/adapters/strands": strands,
 };
 
 describe("README imports", () => {

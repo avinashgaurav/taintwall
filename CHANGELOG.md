@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.1
+
+- **Strands Agents adapter** (`taintwall/adapters/strands`): a plugin on the SDK's before and after tool-call hooks.
+  A call checked while a read is still running in the same run treats the run as tainted (fail closed). Text and JSON
+  results are redacted block by block; other blocks from a read taint the run. `@strands-agents/sdk` (^1.29.0) is an
+  optional peer.
+- README: CI, npm and license badges.
+- Source comments no longer name private file paths.
+
 ## 0.1.0 (2026-12-22)
 
 First release.

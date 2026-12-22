@@ -1,6 +1,6 @@
 {
   "name": "taintwall",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A safety layer between an AI agent and its tools: taint gating, approvals bound to the exact action, injection scoring, rate limits, run budgets, India-first redaction and safe fetch.",
   "type": "module",
   "license": "MIT",
@@ -15,7 +15,8 @@
     "./fetch": { "types": "./dist/netguard.d.ts", "import": "./dist/netguard.js" },
     "./adapters/vercel-ai": { "types": "./dist/adapters/vercel-ai.d.ts", "import": "./dist/adapters/vercel-ai.js" },
     "./adapters/claude": { "types": "./dist/adapters/claude.d.ts", "import": "./dist/adapters/claude.js" },
-    "./adapters/gemini": { "types": "./dist/adapters/gemini.d.ts", "import": "./dist/adapters/gemini.js" }
+    "./adapters/gemini": { "types": "./dist/adapters/gemini.d.ts", "import": "./dist/adapters/gemini.js" },
+    "./adapters/strands": { "types": "./dist/adapters/strands.d.ts", "import": "./dist/adapters/strands.js" }
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -28,8 +29,11 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.3.0",
+    "@strands-agents/sdk": "^1.29.0",
     "@types/node": "^22.0.0",
     "typescript": "^5.6.0",
     "vitest": "^3.0.0"
-  }
+  },
+  "peerDependencies": { "@strands-agents/sdk": "^1.29.0" },
+  "peerDependenciesMeta": { "@strands-agents/sdk": { "optional": true } }
 }
