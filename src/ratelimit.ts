@@ -21,8 +21,10 @@ export interface RateLimitConfig {
   /** "requester" (default): every requester has their own counters, so one user (or one injected loop) cannot use up
    *  everyone's limits. "global": one set of counters for everyone. */
   scope?: "requester" | "global";
-  /** With scope "requester", also cap approval requests across everyone. */
-  globalApprovals?: Limit;
+  /** With scope "requester", also cap approval requests across everyone. Default 100 per hour; null turns it off.
+   *  Requester ids should be authenticated user ids: if they are cheap to make, this cap is what protects the person
+   *  approving. */
+  globalApprovals?: Limit | null;
 }
 
 export const windowMs = (l: Limit) => (l.per === "minute" ? MINUTE : l.per === "hour" ? HOUR : DAY);
@@ -63,8 +65,9 @@ export class RateLimiter {
   async take(tool: string, level: Level, requester = ""): Promise<string | null> {
     const own = bucketsFor(this.cfg, tool, level);
     const perRequester = (this.cfg.scope ?? "requester") === "requester";
-    const buckets = own.map((b) => ({ ...b, key: perRequester ? `r:${requester}|${b.name}` : b.name }));
-    if (perRequester && level === "critical" && this.cfg.globalApprovals) buckets.push({ name: "approvals", limit: this.cfg.globalApprovals, key: "approvals" });
+    const buckets = own.map((b) => ({ ...b, key: perRequester ? JSON.stringify(["r", requester, b.name]) : b.name }));
+    const globalCap = this.cfg.globalApprovals === undefined ? { n: 100, per: "hour" as const } : this.cfg.globalApprovals;
+    if (perRequester && level === "critical" && globalCap) buckets.push({ name: "approvals", limit: globalCap, key: "approvals" });
     if (!buckets.length) return null;
     const full = await this.store.take(buckets.map((b) => ({ name: b.key, limit: b.limit.n, windowMs: windowMs(b.limit) })), this.now());
     if (!full) return null;

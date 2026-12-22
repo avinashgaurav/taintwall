@@ -9,7 +9,7 @@ import { checkBudget, DEFAULT_LIMITS, emptyLedger, mergeLimits } from "./budget.
 import { DeviceRegistry } from "./devices.js";
 import { EgressLog } from "./egress.js";
 import { scoreInjection, type InjectionOptions } from "./injection.js";
-import { checkPath, type PathRules } from "./paths.js";
+import { checkPath, globToRegExp, type PathRules } from "./paths.js";
 import { Policy, type PolicyConfig, type ToolPolicy } from "./policy.js";
 import { RateLimiter, type Limit, type RateLimitConfig } from "./ratelimit.js";
 import { redactDeep, type RedactionCounts } from "./redact.js";
@@ -115,6 +115,7 @@ export class Guard {
     this.approvals = new Approvals(this.stores.approvals, { ...(opts.approvals ?? {}), audit: opts.audit, now: this.now });
     this.egress = new EgressLog(this.stores.egress, opts.egressTimeZone ?? "UTC", this.now);
     this.devices = new DeviceRegistry(this.stores.devices, { now: this.now });
+    for (const g of [...(opts.paths?.allow ?? []), ...(opts.paths?.deny ?? [])]) globToRegExp(g);   // bad globs fail here
   }
 
   // ---------- runs ----------
@@ -235,7 +236,15 @@ export class Guard {
     }
     const limited = await this.rate.take(call.tool, "critical", run.requester);
     if (limited) return this.block(run, call, "rate_limit", limited);
-    const req = await this.approvals.request(run, call, "critical", this.policy.summarize(call.tool, call.args), injection);
+    let req: Awaited<ReturnType<Approvals["request"]>>;
+    try {
+      req = await this.approvals.request(run, call, "critical", this.policy.summarize(call.tool, call.args), injection);
+    } catch (e) {
+      // A store that rejects the arguments (a character Postgres refuses, say) blocks the call; it never throws past us.
+      // The store's own message can name hosts or SQL: keep it out of what the model sees.
+      void e;
+      return this.block(run, call, "policy", "the approval request could not be saved; try again later");
+    }
     if (!req.ok) return this.block(run, call, "approvals_full", req.reason);
     await this.audit(run, { tool: call.tool, level, outcome: "needs_approval", reason, approvalId: req.id }, call.args);
     return { action: "approve", level: "critical", approvalId: req.id, reason, injection };
@@ -267,7 +276,16 @@ export class Guard {
     const mine = new Promise<void>((r) => { release = r; });
     const tail = prev.then(() => mine);
     this.locks.set(run.id, tail);
-    await prev;
+    // Wait for the call before this one, but stop waiting if the run is stopped (kill switch, endRun).
+    const stop = abortedPromise(run.signal);
+    const stopped = await Promise.race([prev.then(() => false), stop.promise]);
+    stop.cleanup();
+    if (stopped) {
+      release();
+      if (this.locks.get(run.id) === tail) this.locks.delete(run.id);
+      await this.block(run, call, "killed", "this run was stopped");
+      return { status: "blocked", code: "killed", reason: "this run was stopped" };
+    }
     try {
       return await this.inCall.run(new Set([...(held ?? []), run.id]), () => this.callNow(run, call, exec));
     } finally {
@@ -399,13 +417,24 @@ export class Guard {
   }
 }
 
-/** Collects a streamed tool result (an async generator) so it can be checked and redacted like any other. At most
- *  1,000 pieces; the last piece is the result if the tool streams progress updates. */
+/** Collects a streamed tool result (an async generator) into an array, so it can be checked and redacted like any
+ *  other. At most 1,000 pieces; if there were more, the last item is "[truncated]". */
 async function drain(v: unknown): Promise<unknown> {
   if (v === null || typeof v !== "object" || typeof (v as AsyncIterable<unknown>)[Symbol.asyncIterator] !== "function") return v;
   const parts: unknown[] = [];
-  for await (const p of v as AsyncIterable<unknown>) { parts.push(p); if (parts.length >= 1000) break; }
+  for await (const p of v as AsyncIterable<unknown>) {
+    if (parts.length >= 1000) { parts.push("[truncated]"); break; }
+    parts.push(p);
+  }
   return parts;
+}
+
+/** A promise that resolves true when the signal aborts, and a cleanup that removes its listener. */
+function abortedPromise(signal: AbortSignal): { promise: Promise<boolean>; cleanup: () => void } {
+  if (signal.aborted) return { promise: Promise.resolve(true), cleanup: () => {} };
+  let onAbort!: () => void;
+  const promise = new Promise<boolean>((resolve) => { onAbort = () => resolve(true); signal.addEventListener("abort", onAbort, { once: true }); });
+  return { promise, cleanup: () => signal.removeEventListener("abort", onAbort) };
 }
 
 export function createGuard(opts: GuardOptions = {}): Guard {

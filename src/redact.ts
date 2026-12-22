@@ -79,19 +79,65 @@ const IFSC = /(?<![A-Za-z0-9])[A-Z]{4}0[A-Z0-9]{6}(?![A-Za-z0-9])/gi;
 const PAN_ONE = /(?<![A-Za-z0-9])[A-Z]{3}[ABCFGHLJPTK][A-Z]\d{4}[A-Z](?![A-Za-z0-9])/i;
 const IFSC_ONE = /(?<![A-Za-z0-9])[A-Z]{4}0[A-Z0-9]{6}(?![A-Za-z0-9])/i;
 
-// Secrets that can sit in notes and documents. Every quantifier is bounded.
-const PEM_BLOCK = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]{0,20000}?-----END [A-Z ]{0,40}PRIVATE KEY-----/g;
+// Secrets that can sit in notes and documents.
+const PEM_BEGIN = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----/g;
+const PEM_END = /-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----/y;
+
+/** Hides every private key from its BEGIN line to its END line, whatever is in between: plain, JSON-escaped ("\\n"),
+ *  or the older encrypted form with Proc-Type and DEK-Info lines. A key with no END line is hidden to the end of the
+ *  text. One pass, linear in the text length. */
+function hidePrivateKeys(s: string): { text: string; count: number } {
+  if (!s.includes("PRIVATE KEY")) return { text: s, count: 0 };
+  let out = "", last = 0, count = 0;
+  PEM_BEGIN.lastIndex = 0;
+  for (let m = PEM_BEGIN.exec(s); m; m = PEM_BEGIN.exec(s)) {
+    out += s.slice(last, m.index) + "[PRIVATE KEY]";
+    count++;
+    let at = s.indexOf("-----END ", PEM_BEGIN.lastIndex);
+    let stop = s.length;
+    while (at >= 0) {
+      PEM_END.lastIndex = at;
+      const e = PEM_END.exec(s);
+      if (e) { stop = at + e[0].length; break; }
+      at = s.indexOf("-----END ", at + 9);
+    }
+    last = stop;
+    PEM_BEGIN.lastIndex = stop;
+    if (stop === s.length) break;
+  }
+  return { text: out + s.slice(last), count };
+}
+
 const BEARER = /\b(authorization\s{0,3}[:=]\s{0,3})?bearer\s{1,3}[A-Za-z0-9._~+/=-]{16,}/gi;
-const ASSIGNED = /\b(pass(?:word|wd|phrase)?|pwd|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key)(["']?\s{0,3}[:=]\s{0,3}["']?)[^\s"',;]{8,}/gi;
-const KNOWN_KEYS = /\b(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{30,255}|github_pat_[A-Za-z0-9_]{30,255}|xox[abprs]-[A-Za-z0-9-]{10,200}|sk-[A-Za-z0-9_-]{20,200}|sk_live_[A-Za-z0-9]{16,200}|rk_live_[A-Za-z0-9]{16,200}|glpat-[A-Za-z0-9_-]{20,100})\b/g;
+// The key name may have a prefix ("AWS_SECRET_ACCESS_KEY=", "DB_PASSWORD:", "x-api-key:").
+const ASSIGNED = /(?<![A-Za-z0-9])((?:[A-Za-z0-9]{1,40}[_-]){0,4}(?:pass(?:word|wd|phrase)?|pwd|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key)(?:[_-][A-Za-z0-9]{1,40}){0,3})(["']?\s{0,3}[:=]\s{0,3}["']?)(?!\[)[^\s"',;]{8,}/gi;
+// camelCase names: secretAccessKey, apiToken, dbPassword, clientSecret.
+const ASSIGNED_CAMEL = /(?<![A-Za-z0-9])([a-z][a-z0-9]{0,30}(?:Secret|Token|Password|Passwd|ApiKey|AccessKey|PrivateKey|AuthKey)[A-Za-z0-9]{0,30}|secret[A-Z][A-Za-z0-9]{0,40})(["']?\s{0,3}[:=]\s{0,3}["']?)(?!\[)[^\s"',;]{8,}/g;
+const BASIC_AUTH = /\b(authorization\s{0,3}[:=]\s{0,3})basic\s{1,3}[A-Za-z0-9+/=]{8,}/gi;
+// A password inside a web address: postgres://user:pass@host, https://u:p@site.
+// The password may contain "@" (it runs to the "@" right before the host), never "/" (a real URL encodes it), so an
+// "@" later in the path (http://host:8080/@scope/pkg) is left alone.
+const URL_CREDS = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:/@]{1,100}:)[^\s/@]{1,200}(?:@[^\s/@]{1,200}){0,3}@(?=[^\s/@]+(?:[/?#\s"'<>]|$))/gi;
+// JSON Web Tokens (three base64url parts, the first starting with {" ).
+// Each part is bounded and a match cannot start after a "-", so a long run of near-misses stays linear.
+const JWT = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{8,4000}/g;
+const KNOWN_KEYS = /\b(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{20,})\b/g;
 
 /** Hides private keys, bearer tokens, `password: ...` style assignments and well-known API key shapes. */
 export function redactSecrets(input: string): { text: string; count: number } {
-  let n = 0;
-  const s = String(input ?? "")
-    .replace(PEM_BLOCK, () => { n++; return "[PRIVATE KEY]"; })
+  const pem = hidePrivateKeys(String(input ?? ""));
+  let n = pem.count;
+  const s = pem.text
+    .replace(URL_CREDS, (_m, pre: string) => { n++; return `${pre}[SECRET]@`; })
+    .replace(JWT, () => { n++; return "[SECRET]"; })
     .replace(BEARER, (_m, pre?: string) => { n++; return `${pre ?? ""}Bearer [SECRET]`; })
     .replace(ASSIGNED, (_m, k: string, sep: string) => { n++; return `${k}${sep}[SECRET]`; })
+    .replace(ASSIGNED_CAMEL, (m, k: string, sep: string) => {
+      // maxTokens=100000, tokenizerName=gpt-4: settings, not secrets.
+      if (/(?:count|limit|max|min|type|name|size|tokens|izer\w*)$/i.test(k) || /^\d+$/.test(m.slice(k.length + sep.length))) return m;
+      n++; return `${k}${sep}[SECRET]`;
+    })
+    .replace(BASIC_AUTH, (_m, pre: string) => { n++; return `${pre}Basic [SECRET]`; })
     .replace(KNOWN_KEYS, () => { n++; return "[SECRET]"; });
   return { text: s, count: n };
 }
@@ -114,11 +160,18 @@ export function addCounts(into: RedactionCounts, more: RedactionCounts | undefin
   return into;
 }
 
+export interface RedactOptions {
+  /** Kinds to leave visible. An approval card keeps "account", "upi" and "ifsc", so the person can see who gets paid. */
+  keep?: RedactionKind[];
+}
+
 /** Redacts one string. Returns the cleaned text and how many of each kind were removed. */
-export function redactText(input: string): { text: string; counts: RedactionCounts } {
+export function redactText(input: string, opts: RedactOptions = {}): { text: string; counts: RedactionCounts } {
+  const keep = new Set(opts.keep ?? []);
   const counts: RedactionCounts = {};
   const bump = (k: RedactionKind) => { counts[k] = (counts[k] ?? 0) + 1; };
-  let s = String(input ?? "");
+  // NUL never belongs in text, and removing it keeps the account placeholders below from being forged.
+  let s = String(input ?? "").replace(/\u0000/g, "");
   if (!s) return { text: s, counts };
   if (s.length > MAX_REDACT_LEN) s = `${s.slice(0, MAX_REDACT_LEN)} [truncated]`;
   // Secrets first, so their digits are never mistaken for anything else.
@@ -132,14 +185,20 @@ export function redactText(input: string): { text: string; counts: RedactionCoun
   if (otp > 0) counts.otp = otp;
   s = s.replace(VID, (m, w: string, gap: string, d: string) => { if (!verhoeff(d.replace(/\D/g, ""))) return m; bump("aadhaar"); return `${w}${gap}[VID]`; });
   // Account numbers before bare cards: an account number next to "A/c" can also pass the Luhn check.
-  s = s.replace(ACCOUNT, (_m, w: string, gap: string) => { bump("account"); return `${w}${gap}[ACCOUNT]`; });
+  // A kept account number is set aside first, so the card rule below cannot hide it (it can pass the Luhn check too).
+  const keptAccounts: string[] = [];
+  s = s.replace(ACCOUNT, (m, w: string, gap: string) => {
+    if (keep.has("account")) { keptAccounts.push(m); return `\u0000acct${keptAccounts.length - 1}\u0000`; }
+    bump("account"); return `${w}${gap}[ACCOUNT]`;
+  });
   s = s.replace(CARD_GROUPED, (m) => { if (!luhn(m.replace(/\D/g, ""))) return m; bump("card"); return "[CARD]"; });
   s = s.replace(CARD_BARE, (m) => { if (!luhn(m)) return m; bump("card"); return "[CARD]"; });
   s = s.replace(AADHAAR_GROUPED, (m, a: string, b: string, c: string) => { if (!verhoeff(`${a}${b}${c}`)) return m; bump("aadhaar"); return "[AADHAAR]"; });
   s = s.replace(AADHAAR_WORD, (m, w: string, gap: string, d: string) => { if (!verhoeff(d)) return m; bump("aadhaar"); return `${w}${gap}[AADHAAR]`; });
   s = s.replace(PAN, () => { bump("pan"); return "[PAN]"; });
-  s = s.replace(IFSC, () => { bump("ifsc"); return "[IFSC]"; });
-  s = s.replace(UPI, () => { bump("upi"); return "[UPI]"; });
+  if (!keep.has("ifsc")) s = s.replace(IFSC, () => { bump("ifsc"); return "[IFSC]"; });
+  if (!keep.has("upi")) s = s.replace(UPI, () => { bump("upi"); return "[UPI]"; });
+  if (keptAccounts.length) s = s.replace(/\u0000acct(\d+)\u0000/g, (_m, i: string) => keptAccounts[Number(i)] ?? "");
   return { text: s, counts };
 }
 
@@ -163,28 +222,48 @@ export function keyKind(key: string): KeyKind | null {
 }
 const TOKEN: Record<KeyKind, string> = { card: "[CARD]", account: "[ACCOUNT]", upi: "[UPI]", aadhaar: "[AADHAAR]", pan: "[PAN]", ifsc: "[IFSC]" };
 
+/** Most values a single redactDeep call visits. Past it the rest becomes "[truncated]". */
+export const MAX_REDACT_NODES = 50_000;
+
+type Walk = { counts: RedactionCounts; nodes: number; path: Set<object> };
+
 /** Redacts every string inside a JSON-like value (a tool result), keeping its shape. Values under a sensitive key are
- *  redacted whole when they carry 3+ digits or match the identifier. Returns a copy; the input is not changed. */
-export function redactDeep<T>(v: T, counts: RedactionCounts = {}, depth = 0, kindHint: KeyKind | null = null): T {
-  // Real API results can nest deeply, so the walk goes 64 levels down. Anything deeper is removed, never passed through
-  // untouched (flattening it to text would miss secrets inside quoted values).
-  if (depth > 64) return (v !== null && typeof v === "object" ? "[nested data removed]" : typeof v === "string" ? redactText(v).text : v) as T;
+ *  redacted whole when they carry 3+ digits or match the identifier. Returns a copy; the input is not changed.
+ *  Safe on any input: an object that contains itself becomes "[circular]", the walk stops 64 levels down
+ *  ("[nested data removed]") and after 50,000 values ("[truncated]"), so a tangled result cannot hang the process. */
+export function redactDeep<T>(v: T, counts: RedactionCounts = {}): T {
+  return walk(v, { counts, nodes: 0, path: new Set() }, 0, null) as T;
+}
+
+function walk(v: unknown, st: Walk, depth: number, kindHint: KeyKind | null): unknown {
+  if (++st.nodes > MAX_REDACT_NODES) return "[truncated]";
+  if (depth > 64) return v !== null && typeof v === "object" ? "[nested data removed]" : typeof v === "string" ? redactText(v).text : v;
+  const counts = st.counts;
   if (kindHint && (typeof v === "string" || typeof v === "number" || typeof v === "bigint")) {
     const s = String(v);
     const looks = /\d{3}/.test(s.replace(/[\s-]/g, "")) || (kindHint === "upi" && /@/.test(s)) || (kindHint === "pan" && PAN_ONE.test(s)) || (kindHint === "ifsc" && IFSC_ONE.test(s));
-    if (looks) { counts[kindHint] = (counts[kindHint] ?? 0) + 1; return TOKEN[kindHint] as T; }
+    if (looks) { counts[kindHint] = (counts[kindHint] ?? 0) + 1; return TOKEN[kindHint]; }
   }
-  if (typeof v === "string") { const r = redactText(v); addCounts(counts, r.counts); return r.text as T; }
+  if (typeof v === "string") { const r = redactText(v); addCounts(counts, r.counts); return r.text; }
   if (typeof v === "number" && Number.isFinite(v) && Math.abs(v) >= 1e12) {
     const s = String(Math.trunc(Math.abs(v)));
-    if (s.length >= 13 && s.length <= 19 && luhn(s)) { counts.card = (counts.card ?? 0) + 1; return "[CARD]" as T; }
+    if (s.length >= 13 && s.length <= 19 && luhn(s)) { counts.card = (counts.card ?? 0) + 1; return "[CARD]"; }
     return v;
   }
-  if (Array.isArray(v)) return v.map((x) => redactDeep(x, counts, depth + 1, kindHint)) as T;
-  if (v && typeof v === "object" && !(v instanceof Date)) {
+  if (v === null || typeof v !== "object" || v instanceof Date) return v;
+  if (st.path.has(v)) return "[circular]";
+  st.path.add(v);
+  try {
+    if (Array.isArray(v)) {
+      const room = Math.max(0, MAX_REDACT_NODES - st.nodes);
+      const out = v.slice(0, room).map((x) => walk(x, st, depth + 1, kindHint));
+      if (v.length > room) out.push("[truncated]");
+      return out;
+    }
     const out: Record<string, unknown> = {};
-    for (const [k, x] of Object.entries(v)) out[k] = redactDeep(x, counts, depth + 1, keyKind(k));
-    return out as T;
+    for (const [k, x] of Object.entries(v)) Object.defineProperty(out, k, { value: walk(x, st, depth + 1, keyKind(k)), enumerable: true, writable: true, configurable: true });
+    return out;
+  } finally {
+    st.path.delete(v);
   }
-  return v;
 }

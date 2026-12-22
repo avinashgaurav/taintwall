@@ -45,8 +45,7 @@ export interface PolicyConfig {
   readsTaintByDefault?: boolean;
 }
 
-/** Longest approval card text. Anything longer is cut with a visible "[+N more characters not shown]" marker. */
-export const MAX_SUMMARY = 2000;
+
 
 /** True when an outside-data tool found nothing: no result, an empty list, an empty string or an empty plain object.
  *  Nothing from outside reached the model, so the run stays clean. Anything else, including a "no results" message
@@ -155,7 +154,7 @@ export class Policy {
     return true;
   }
 
-  /** The approval card text. Never cut silently: a person must not approve something they could not see. Without a
+  /** The approval card text, in full (the approval store redacts it, then cuts it with a visible marker). Never cut silently: a person must not approve something they could not see. Without a
    *  summarize function, the card shows every argument (keys sorted). */
   summarize(name: string, args: unknown): string {
     const s = this.tool(name)?.summarize;
@@ -166,6 +165,6 @@ export class Policy {
       try { all = stableStringify(args); } catch { all = toText(args); }
       text = `${name} ${all}`;
     }
-    return text.length <= MAX_SUMMARY ? text : `${text.slice(0, MAX_SUMMARY)} [+${text.length - MAX_SUMMARY} more characters not shown: open the full request before approving]`;
+    return text;
   }
 }

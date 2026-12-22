@@ -99,9 +99,9 @@ const result = await guard.decide({ ...answer, proof });
 // { ok: true, status: "executed", result } or { ok: true, status: "denied" } or { ok: false, code, error }
 ```
 
-Requests are never shared between requesters. Each requester has their own limit of waiting requests (`maxPending`, default 10). `maxPendingTotal` adds an overall cap.
+Requests are never shared between requesters. Each requester has their own limit of waiting requests (`maxPending`, default 10), and there's an overall cap across everyone (`maxPendingTotal`, default 50). **Use an authenticated user id as `requester`.** If ids are cheap to make (anonymous sessions), the overall caps are what protect the person approving.
 
-The approval card text (`summary`) is never cut silently. Without a `summarize` function it shows every argument. Text over 2,000 characters ends with a visible "[+N more characters not shown]" marker. **Escape it when you show it** (it can contain text from outside), and offer the full `args`.
+The approval card text (`summary`) is never cut silently, and it keeps what the person needs to decide: account numbers, UPI ids and IFSC codes stay visible. Secrets, card numbers, Aadhaar, PAN and one-time codes are hidden. Without a `summarize` function it shows every argument. Text over 2,000 characters ends with a visible "[+N more characters not shown]" marker. **Escape it when you show it** (it can contain text from outside), and offer the full `args`.
 
 What `decide` checks:
 
@@ -111,7 +111,7 @@ What `decide` checks:
 4. Your approver accepts the proof.
 5. The request moves from "pending" to "running" in one step, so the same answer can never run it twice.
 
-Then it runs **the stored call**, not anything the model sends later. The result comes back redacted. If the tool reads outside text, pass the conversation's taint so it is marked: `guard.decide(answer, {}, { taint: convo })`.
+Then it runs **the stored call**, not anything the model sends later. The result comes back redacted. If the tool reads outside text, **pass the conversation's taint** so it is marked: `guard.decide(answer, {}, { taint: convo })`. Without it you get `tainted: true` back but nothing is marked.
 
 If no approver is set up, nothing can be approved. That's on purpose. For local development only, you can pass `allowUnverified: true`.
 
@@ -171,7 +171,7 @@ createGuard({
 - **Carry taint across turns.** Keep one `newTaint()` per conversation and pass it to every `startRun`. A fresh run without it starts clean, but the model still remembers what it read.
 - An error from a tool that reads outside text also taints the run, because error messages can quote that text.
 - `urlArgs`: opening or fetching a web address needs approval when the address could carry data out (a query, a fragment, a login part) or when the user didn't name the site themselves in `userText`.
-- Calls in one run go one at a time, even when the model asks for several at once. Otherwise a write could be checked before a parallel read had tainted the run.
+- Calls in one run go one at a time, even when the model asks for several at once. Otherwise a write could be checked before a parallel read had tainted the run. This covers `guard.call`, `guard.run` and the adapters. It does not cover `guard.hooks()`, helper runs working in parallel, or two turns of one conversation running at the same time: if you use those, run tool calls one after another yourself.
 
 ## Run budgets
 
@@ -211,7 +211,7 @@ createGuard({
 });
 ```
 
-Limits are per requester by default, so one user (or one looping agent) can't use up everyone's. Set `scope: "global"` for one shared set of counters, or add `globalApprovals` for an overall cap. A refused call is not counted. An approval request that matches one already waiting reuses it and isn't counted again.
+Limits are per requester by default, so one user (or one looping agent) can't use up everyone's. There's also an overall cap on approval requests (`globalApprovals`, default 100 per hour; `null` turns it off). The overall caps are shared by everyone: they protect the person approving, but one busy user can use them up for the others. Raise them, or turn them off, if your requester ids are authenticated and you have many users. Set `scope: "global"` for one shared set of counters. A refused call is not counted. An approval request that matches one already waiting reuses it and isn't counted again.
 
 ## Redaction
 
@@ -278,16 +278,19 @@ Use a shared store whenever you run more than one server. The kill switch, appro
 ```ts
 guard.onKill(() => queue.pause());
 await guard.kill();   // { expiredApprovals, abortedRuns, revokedDevices, handlersFailed, storeErrors }
-await guard.revive(); // revoked devices stay revoked
+await guard.revive(); // revoked devices stay revoked (re-register them with { replaceRevoked: true })
 ```
 
 ## Field encryption and device keys
 
+Pass the row id (or tenant id) as the last argument when you know it: a value copied into another row then fails to open. Values sealed without it must be opened without it, so pick one way per column. Turn on `requireSealed` once every old row is sealed.
+
+
 ```ts
 import { Sealer, newKey } from "taintwall";
 const sealer = new Sealer({ keys: { "1": process.env.DATA_KEY_1! }, blindKey: process.env.BLIND_KEY! });
-const stored = sealer.seal("users.phone", "+91 98765 43210");
-sealer.open("users.phone", stored);
+const stored = sealer.seal("users.phone", "+91 98765 43210", userId);   // the row id binds the value to its row
+sealer.open("users.phone", stored, userId);
 ```
 
 ```ts
@@ -300,6 +303,7 @@ const device = await guard.devices.verify({ deviceId, timestamp, method, path, b
 - **It is not a classifier.** The injection score is a set of patterns that warn the approver. The protection comes from taint gating and approvals, not from detecting attacks.
 - **It doesn't build your approval screen.** You show `guard.pending()` to a person on your phone app, Slack or web page, and send back a signed answer.
 - **It doesn't make a "read" tool safe.** If a read tool can send data out (a search query to a third party), mark it `sensitiveWhenTainted` or make it `write`.
+- **Arguments must be plain JSON.** `NaN`, `Infinity`, `BigInt`, `Map` and class instances are blocked, so the approval hash always covers exactly what will run.
 - **It trusts your tool levels.** A tool marked "read" that actually sends email will run freely.
 - **It stores the exact arguments of waiting requests**, because those are what run. Use the Postgres store with care, or seal the args yourself.
 - **A tool that hangs holds its run.** Calls in one run go one at a time; pass `run.signal` to your tools and set your own timeouts.

@@ -9,6 +9,10 @@ import { createHmac, createPublicKey, sign as cryptoSign, verify as cryptoVerify
 import type { ApprovalRecord, ApprovalStore } from "./stores/types.js";
 import type { AuditSink, InjectionScore, Level, Run, ToolCall } from "./types.js";
 import { redactDeep, redactText } from "./redact.js";
+
+/** Longest approval card text. Anything longer is cut with a visible marker. */
+export const MAX_SUMMARY = 2000;
+const cutSummary = (t: string) => (t.length <= MAX_SUMMARY ? t : `${t.slice(0, MAX_SUMMARY)} [+${t.length - MAX_SUMMARY} more characters not shown: open the full request before approving]`);
 import { callHash, MINUTE, randomId, safeEqual } from "./util.js";
 
 /** What the approval screen sends back. */
@@ -136,7 +140,8 @@ export interface ApprovalsOptions {
   /** At most this many requests wait at once per requester, so a looping or injected model cannot flood the person.
    *  Default 10. */
   maxPending?: number;
-  /** At most this many requests wait at once across all requesters. Default: no overall cap. */
+  /** At most this many requests wait at once across all requesters. Default 50. This is what protects the person
+   *  approving when requester ids are cheap to make (anonymous sessions). */
   maxPendingTotal?: number;
   /** Key for the call hash (recommended when the store is shared). */
   hashKey?: string | Buffer;
@@ -201,11 +206,13 @@ export class Approvals {
         return { ok: true, id: same.id, callHash: hash, reused: true };
       }
       if ((await this.store.countPending(since, run.requester)) >= this.maxPending) return { ok: false, reason: `${this.maxPending} approvals are already waiting; clear them first` };
-      if (this.opts.maxPendingTotal !== undefined && (await this.store.countPending(since)) >= this.opts.maxPendingTotal) return { ok: false, reason: "too many approvals are waiting across all users; try again later" };
+      if ((await this.store.countPending(since)) >= (this.opts.maxPendingTotal ?? 50)) return { ok: false, reason: "too many approvals are waiting across all users; try again later" };
       const rec: ApprovalRecord = {
         id: randomId(), runId: run.id, requester: run.requester, agent: run.agent, tool: call.tool, args: call.args, callHash: hash,
-        // The card text can quote outside text and private numbers: stored redacted. The args stay exact, to run.
-        summary: redactText(summary).text, level, tainted: run.taint.tainted, injection, status: "pending", createdAt: now, decidedAt: null, decidedBy: null, result: null, error: null,
+        // The person must see who gets the money, so account numbers, UPI ids and IFSC codes stay on the card; secrets,
+        // card numbers, Aadhaar, PAN and one-time codes are hidden. Redacted before it is cut, so a cut can never leave
+        // half a secret. The args stay exact, to run.
+        summary: cutSummary(redactText(summary, { keep: ["account", "upi", "ifsc"] }).text), level, tainted: run.taint.tainted, injection, status: "pending", createdAt: now, decidedAt: null, decidedBy: null, result: null, error: null,
       };
       if (await this.store.insert(rec)) return { ok: true, id: rec.id, callHash: hash, reused: false };
       // Another server inserted the same request a moment ago: reuse it.

@@ -35,6 +35,10 @@ create table if not exists taintwall_approvals (
   error text
 );
 create index if not exists taintwall_approvals_pending on taintwall_approvals (status, call_hash, created_at);
+-- Before the unique index: an older version could leave two pending rows for one call and requester. Keep the newest.
+update taintwall_approvals a set status = 'expired' where a.status = 'pending' and exists (
+  select 1 from taintwall_approvals b where b.status = 'pending' and b.call_hash = a.call_hash and b.requester = a.requester
+    and (b.created_at > a.created_at or (b.created_at = a.created_at and b.id > a.id)));
 create unique index if not exists taintwall_approvals_one_pending on taintwall_approvals (call_hash, requester) where status = 'pending';
 
 create table if not exists taintwall_rate_events (
@@ -74,7 +78,18 @@ create index if not exists taintwall_seen_requests_at on taintwall_seen_requests
 `;
 
 export async function migrate(sql: SqlClient): Promise<void> {
-  for (const stmt of SCHEMA.split(";").map((s) => s.replace(/--[^\n]*/g, "").trim()).filter(Boolean)) await sql.query(stmt);
+  const statements = SCHEMA.replace(/--[^\n]*/g, "").split(";").map((x) => x.trim()).filter(Boolean);
+  for (let i = 0; i < statements.length; i++) {
+    try {
+      await sql.query(statements[i]!);
+    } catch (e) {
+      // During a rolling deploy an older server can add a duplicate between the clean-up and the unique index: clean up
+      // once more and retry the index.
+      if (!/taintwall_approvals_one_pending/.test(statements[i]!)) throw e;
+      await sql.query(statements[i - 1]!);
+      await sql.query(statements[i]!);
+    }
+  }
 }
 
 const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
@@ -198,11 +213,12 @@ function deviceRow(r: any): DeviceRecord {
 
 export class PgDeviceStore implements DeviceStore {
   constructor(private readonly sql: SqlClient) {}
-  async insert(d: DeviceRecord) {
+  async insert(d: DeviceRecord, replaceRevoked = false) {
     const r = await this.sql.query(
       `insert into taintwall_devices (id, name, public_jwk, approve_jwk, created_at, revoked_at) values ($1, $2, $3::jsonb, $4::jsonb, $5, $6)
-       on conflict (id) do nothing returning id`,
-      [d.id, d.name, JSON.stringify(d.publicJwk), d.approveJwk ? JSON.stringify(d.approveJwk) : null, d.createdAt, d.revokedAt]);
+       on conflict (id) do update set name = excluded.name, public_jwk = excluded.public_jwk, approve_jwk = excluded.approve_jwk,
+         created_at = excluded.created_at, revoked_at = null where taintwall_devices.revoked_at is not null and $7::boolean returning id`,
+      [d.id, d.name, JSON.stringify(d.publicJwk), d.approveJwk ? JSON.stringify(d.approveJwk) : null, d.createdAt, d.revokedAt, replaceRevoked]);
     return r.rows.length > 0;
   }
   async get(id: string) {
