@@ -277,8 +277,10 @@ refused too. Sandbox agents are not covered.
 Guarding is per agent instance. `agent.clone()` of a guarded agent returns a guarded clone. Any other new agent
 (`new Agent(...)`, `Agent.create(...)`, a spread copy, a handoff target made later) is not guarded until you call
 `guardAgent` on it. Two things fail closed in the meantime. `guardAgent` locks the agent's MCP server objects: they
-refuse any call that does not come through a guarded agent, so another agent that shares a server cannot use it
-unguarded (a server you only give to an unguarded agent is not locked). And a handoff to an agent with tools that is
+refuse any call that is not a guarded MCP tool's own call to that server and tool, so another agent that shares a
+server cannot use it unguarded, even from inside a guarded tool (a server you only give to an unguarded agent is not
+locked). An unguarded agent run inside a guarded tool (for example through `agent.asTool()`) can still use its own
+function tools unguarded: guard it too. And a handoff to an agent with tools that is
 not guarded throws, both when you call `guardAgent` and on every turn, so a handoff added later is caught too.
 
 The guard checks the value the tool will really run with: the input after the tool's schema has filled in defaults and
@@ -294,13 +296,14 @@ answers "waiting for approval" and the person approves with `guard.decide`. `age
 with the tool itself, so its schema applies again:
 
 ```ts
-import { agentsExecutors } from "taintwall/adapters/openai";
-const result = await guard.decide(answer, agentsExecutors(tools, () => new RunContext(myContext)), { taint: convo });
+import { agentsExecutors, mcpExecutors } from "taintwall/adapters/openai";
+const executors = { ...agentsExecutors(tools, () => new RunContext(myContext)), ...mcpExecutors(server, ["create_issue"]) };
+const result = await guard.decide(answer, executors, { taint: convo });
 if (result.ok && result.status === "executed") await run(agent, `The approved action finished: ${JSON.stringify(result.result)}`);
 ```
 
-The result is not sent to the agent by itself: give it back as a new message if the agent should see it. MCP tools need
-an executor of your own. A tool's own `needsApproval` still works: the SDK pauses first, and after you approve there the
+The result is not sent to the agent by itself: give it back as a new message if the agent should see it. For MCP tools,
+use `mcpExecutors(server, ["tool_name"])`: it opens the server's lock for the approved call only. A tool's own `needsApproval` still works: the SDK pauses first, and after you approve there the
 call still goes through the guard. Tool guardrails are not used either: they cannot change a tool's output, so they
 cannot redact it.
 

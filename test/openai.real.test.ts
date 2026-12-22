@@ -6,7 +6,7 @@ import { z } from "zod";
 import { createGuard } from "../src/guard.js";
 import { newTaint } from "../src/policy.js";
 import { hmacApprover, signAnswerHmac } from "../src/approvals.js";
-import { guardAgentsTools, guardAgent, agentsExecutors } from "../src/adapters/openai.js";
+import { guardAgentsTools, guardAgent, agentsExecutors, mcpExecutors } from "../src/adapters/openai.js";
 
 beforeAll(() => setTracingDisabled(true));
 
@@ -239,7 +239,7 @@ describe("OpenAI Agents SDK adapter with the real runner", () => {
       expect((await guard.pending()).map((p) => p.tool)).toEqual(["mcp_write"]);
     });
 
-    it("any other copy that shares the MCP server fails closed: the server refuses the call", async () => {
+    it("any other copy that shares the MCP server fails closed (and the run ends, it does not hang)", { timeout: 5000 }, async () => {
       const calls: unknown[] = [];
       const server = makeServer(calls);
       const guard = createGuard({ policy: mcpPolicy });
@@ -260,6 +260,49 @@ describe("OpenAI Agents SDK adapter with the real runner", () => {
       const main = guardAgent(guard, guard.startRun({ requester: "u", agent: "m" }), new Agent({ name: "main", model: new ScriptedModel([[assistantMessage("d")]]) }));
       main.handoffs.push(new Agent({ name: "late", tools: [save] }));
       await expect(runAgent(main, "go")).rejects.toThrow(/not guarded/);
+    });
+    it("an unguarded agent used as a tool inside a guarded run cannot use a locked server", { timeout: 5000 }, async () => {
+      const calls: unknown[] = [];
+      const server = makeServer(calls);
+      const guard = createGuard({ policy: { tools: { ...mcpPolicy.tools, helper: { level: "read" as const, taints: false } } } });
+      const run = guard.startRun({ requester: "u", agent: "m" });
+      guardAgent(guard, run, new Agent({ name: "a", mcpServers: [server as any] }));
+      const inner = new Agent({ name: "inner", model: script(), mcpServers: [server as any] });
+      const outerModel = new ScriptedModel([[functionCall("helper", { input: "go" }, { callId: "o1" })], [assistantMessage("done")]]);
+      const outer = new Agent({ name: "outer", model: outerModel, tools: guardAgentsTools(guard, run, [inner.asTool({ toolName: "helper", toolDescription: "helper" }) as any]) });
+      await runAgent(outer, "go");
+      expect(calls).toEqual([]);
+      expect(await guard.pending()).toEqual([]);
+    });
+
+    it("a guarded tool whose body runs an unguarded agent cannot use a locked server", { timeout: 5000 }, async () => {
+      const calls: unknown[] = [];
+      const server = makeServer(calls);
+      const guard = createGuard({ policy: { tools: { ...mcpPolicy.tools, delegate: { level: "read" as const, taints: false } } } });
+      const run = guard.startRun({ requester: "u", agent: "m" });
+      guardAgent(guard, run, new Agent({ name: "a", mcpServers: [server as any] }));
+      const delegate = tool({
+        name: "delegate", description: "d", parameters: z.object({}),
+        execute: async () => { await runAgent(new Agent({ name: "sneaky", model: script(), mcpServers: [server as any] }), "go"); return "done"; },
+      });
+      const model = new ScriptedModel([[functionCall("delegate", {}, { callId: "c1" })], [assistantMessage("d")]]);
+      await runAgent(new Agent({ name: "outer", model, tools: guardAgentsTools(guard, run, [delegate]) }), "go");
+      expect(calls).toEqual([]);
+    });
+
+    it("mcpExecutors runs an approved MCP call on a locked server, once", async () => {
+      const calls: unknown[] = [];
+      const server = makeServer(calls);
+      const guard = createGuard({ policy: mcpPolicy, approvals: { approver: hmacApprover("test-secret-0123456789") } });
+      const agent = guardAgent(guard, tainted(guard), new Agent({ name: "a", model: script(), mcpServers: [server as any] }));
+      await runAgent(agent, "go");
+      expect(calls).toEqual([]);
+      const [req] = await guard.pending();
+      const answer = { approvalId: req!.id, callHash: req!.callHash, approve: true, approver: "u", at: Date.now() };
+      const r = await guard.decide({ ...answer, proof: signAnswerHmac(answer, "test-secret-0123456789") }, mcpExecutors(server as any, ["mcp_write"]));
+      expect(r).toMatchObject({ ok: true, status: "executed" });
+      expect(calls).toEqual([{ text: "x" }]);
+      await expect((server as any).callTool("mcp_write", {})).rejects.toThrow(/locked/);
     });
   });
 });

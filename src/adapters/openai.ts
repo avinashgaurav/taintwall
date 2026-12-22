@@ -256,6 +256,9 @@ function wrapTool<T extends { type: string; name: string }>(guard: Guard, curren
   const tool = t as unknown as AgentsFunctionTool;
   if (tool.deferLoading) throw new Error(`taintwall: ${t.name} uses deferLoading; tool search loads tools outside the guard, so it is not supported`);
   const original = tool.invoke;
+  // The SDK puts an MCP tool's server and definition on its invoke, under a global symbol.
+  const source = (original as unknown as Record<PropertyKey, unknown>)[MCP_SOURCE] as { server?: unknown; definition?: { name?: unknown } } | undefined;
+  const mcp = source?.server ? { server: source.server, tool: String(source.definition?.name ?? tool.name) } : null;
   const invoke = async (runContext: unknown, input: string, details?: { signal?: AbortSignal } & Record<PropertyKey, unknown>) => {
     let run: Run;
     try { run = current(runContext); } catch (e) { return asString(failed("could not get the run for this call", e)); }
@@ -264,8 +267,10 @@ function wrapTool<T extends { type: string; name: string }>(guard: Guard, curren
     const { r, out } = await guarded(guard, run, tool.name, parsed.args, (_a, signal) => {
       const sdkSignal = details?.signal;
       const d = details ? { ...details, signal: sdkSignal ? anySignal([sdkSignal, signal]) : signal } : { signal };
-      // Marks the call as checked, so a locked MCP server (see guardAgent) lets it through.
-      return mcpGate.run(true, () => original.call(tool, runContext, parsed.input, d));
+      // An MCP tool gets a one-use pass for its own server and tool name, so the locked server (see guardAgent) lets
+      // this one call through. Other guarded tools get no pass: an unguarded agent run inside them stays locked out.
+      if (!mcp) return original.call(tool, runContext, parsed.input, d);
+      return mcpGate.run({ server: mcp.server, tool: mcp.tool, used: false }, () => original.call(tool, runContext, parsed.input, d));
     }, isAgentsMedia);
     // The SDK cancelled the call (its own signal): keep its behaviour and throw, without handing back any result.
     if (r?.status === "error" && details?.signal?.aborted) throw details.signal.reason ?? new Error("tool call cancelled");
@@ -321,8 +326,11 @@ interface AgentLike {
 
 const isGuarded = (t: unknown) => !!(t as Record<PropertyKey, unknown> | null)?.[GUARDED];
 
-/** Set while a guarded tool runs, so a locked MCP server can tell a checked call from one that skipped the guard. */
-const mcpGate = new AsyncLocalStorage<boolean>();
+/** A one-use pass for one MCP server and tool, set only around a guarded MCP tool's own call (or an approved call
+ *  run by mcpExecutors). The locked server uses it up on the first call it lets through. */
+interface McpTicket { server: unknown; tool: string; used: boolean }
+const mcpGate = new AsyncLocalStorage<McpTicket>();
+const MCP_SOURCE = Symbol.for("openai.agents.core.mcpToolSource");
 const LOCKED = Symbol.for("taintwall.openai.lockedMcpServer");
 
 /** Locks an MCP server object in place: its callTool and callToolResult refuse any call that did not come through a
@@ -337,7 +345,9 @@ function lockMcpServer(server: unknown) {
     Object.defineProperty(srv, key, {
       configurable: true, enumerable: false, writable: true,
       value: function (this: unknown, ...args: unknown[]) {
-        if (!mcpGate.getStore()) {
+        const ticket = mcpGate.getStore();
+        if (ticket && !ticket.used && ticket.server === srv && ticket.tool === args[0]) ticket.used = true;
+        else {
           return Promise.reject(new Error(`taintwall: MCP server ${String(srv.name)} is locked by guardAgent, and this call did not go through a guarded agent, so it did not run. Call guardAgent on the agent that uses it.`));
         }
         return (fn as (...a: unknown[]) => unknown).apply(this === undefined ? srv : this, args);
@@ -409,6 +419,18 @@ export function agentsExecutors(tools: Array<{ type: string; name: string }>, ma
     const invoke = orig?.invoke ?? tool.invoke;
     if (t.type !== "function" || typeof invoke !== "function") throw new Error(`taintwall: ${t.name} is not a function tool`);
     out[t.name] = (args, ctx) => invoke.call(tool, makeRunContext(ctx), JSON.stringify(args ?? {}), { signal: ctx.signal });
+  }
+  return out;
+}
+
+/** Executors for guard.decide that run approved MCP calls on a server that guardAgent locked. Each opens the lock for
+ *  exactly the approved call. Pass the tool names as the guard sees them; if the agent uses `includeServerInToolNames`,
+ *  pass a map from that name to the server's own tool name. */
+export function mcpExecutors(server: { callTool: (name: string, args: Record<string, unknown> | null) => Promise<unknown> }, tools: string[] | Record<string, string>): Record<string, (args: unknown, ctx: ToolContext) => Promise<unknown>> {
+  const names: Record<string, string> = Array.isArray(tools) ? Object.fromEntries(tools.map((t) => [t, t])) : tools;
+  const out: Record<string, (args: unknown, ctx: ToolContext) => Promise<unknown>> = {};
+  for (const [guardName, raw] of Object.entries(names)) {
+    out[guardName] = (args) => mcpGate.run({ server, tool: raw, used: false }, () => server.callTool(raw, (args ?? {}) as Record<string, unknown>));
   }
   return out;
 }
