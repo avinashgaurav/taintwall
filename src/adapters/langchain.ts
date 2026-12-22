@@ -15,12 +15,13 @@
 // one run go one at a time, reads taint the run, and results are redacted.
 //
 // A call that needs approval or is blocked does not run: the tool returns a message that tells the model it is waiting
-// for a person (or was refused). Pass `onApproval` to do something else instead, such as pausing a LangGraph graph
-// with interrupt() (see docs/adapters.md).
-import type { Guard, GuardedResult } from "../guard.js";
+// for a person (or was refused). Pass `onApproval` to do something else instead, such as interruptApprovals (below) to
+// pause a LangGraph graph with interrupt() (see docs/adapters.md). What onApproval returns is redacted too.
+import type { ApprovalAnswer } from "../approvals.js";
+import type { Guard, GuardedResult, ToolContext } from "../guard.js";
 import { toModel } from "../guard.js";
 import { redactDeep } from "../redact.js";
-import type { InjectionScore, Run } from "../types.js";
+import type { InjectionScore, Run, TaintState } from "../types.js";
 import { anySignal } from "../util.js";
 
 /** The parts of a LangChain tool the adapter needs. Every StructuredTool (and so every `tool()`) has them. */
@@ -51,7 +52,8 @@ const WITHHELD = "[result withheld: it could not be checked]";
 const COMMAND_WITHHELD = "[result withheld: taintwall cannot check a LangGraph Command result, so it was not applied]";
 const FAILED = JSON.stringify({ status: "blocked", message: "The safety check failed, so this action did not run." });
 // Content blocks that carry media. They are passed through as they are (redacting base64 would break them), but a
-// read that returns one still taints the run.
+// read that returns one still taints the run. A file or document block can carry plain text instead (a string
+// `text`, or source_type "text"): that one is redacted like any other data.
 const MEDIA = new Set(["image", "image_url", "file", "audio", "video", "input_audio", "document"]);
 
 const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object";
@@ -59,7 +61,9 @@ const isGen = (v: unknown): v is AsyncGenerator<unknown, unknown> =>
   isObj(v) && typeof (v as any)[Symbol.asyncIterator] === "function" && typeof (v as any).next === "function";
 const isBlocks = (v: unknown): v is Record<string, unknown>[] => Array.isArray(v) && v.length > 0 && v.every((b) => isObj(b) && "type" in b);
 const isTextBlock = (b: Record<string, unknown>) => b.type === "text" && typeof b.text === "string";
-const isMedia = (b: Record<string, unknown>) => typeof b.type === "string" && MEDIA.has(b.type);
+const carriesText = (b: Record<string, unknown>) =>
+  typeof b.text === "string" || b.source_type === "text" || (isObj(b.source) && (b.source as Record<string, unknown>).type === "text");
+const isMedia = (b: Record<string, unknown>) => typeof b.type === "string" && MEDIA.has(b.type) && !carriesText(b);
 // A ToolMessage a tool returns itself (LangChain's own isDirectToolOutput check).
 const isMessage = (v: unknown): v is Record<string, any> => isObj(v) && (v as any).lc_direct_tool_output === true;
 // A LangGraph Command (LangGraph's own isCommand check).
@@ -109,6 +113,7 @@ function viewOutput(out: unknown, pair: boolean): View {
         return new Ctor({
           content: inner.rebuild(hasArtifact ? (r as unknown[])[0] : r), artifact: out.artifact, tool_call_id: out.tool_call_id,
           name: out.name, status: out.status, id: out.id, metadata: out.metadata,
+          additional_kwargs: redactDeep(out.additional_kwargs), response_metadata: redactDeep(out.response_metadata),
         });
       },
     };
@@ -173,7 +178,15 @@ export function guardLangChainTool<T extends LangChainToolLike>(guard: Guard, ru
     }
     if (r.status === "error") throw new Error(r.error);        // already redacted; LangChain turns it into an error message
     if (r.status === "needs_approval" && o.onApproval) {
-      return asOutput(await o.onApproval({ tool: name, args: arg, approvalId: r.approvalId, reason: r.reason, injection: r.injection }, config));
+      // An interrupt() thrown here reaches the graph untouched. What comes back goes to the model, so it is redacted
+      // too (guard.decide already redacts its result, but onApproval can return anything).
+      const back = await o.onApproval({ tool: name, args: arg, approvalId: r.approvalId, reason: r.reason, injection: r.injection }, config);
+      try {
+        const v = viewOutput(back, false);
+        return asOutput(v.rebuild(redactDeep(v.values)));
+      } catch {
+        return asOutput(WITHHELD);
+      }
     }
     return asOutput(JSON.stringify(toModel(r)));
   }
@@ -195,4 +208,41 @@ async function consume(gen: AsyncGenerator<unknown, unknown>, runManager: any): 
   } finally {
     await gen.return?.(undefined);
   }
+}
+
+export interface InterruptApprovalsOptions {
+  /** LangGraph's interrupt, passed in so this module does not import LangGraph. */
+  interrupt: (value: any) => any;
+  /** How to run an approved call (as for guard.decide). Give the original tools here, not the guarded ones. */
+  executors?: Record<string, (args: any, ctx: ToolContext) => unknown> | ((tool: string) => ((args: any, ctx: ToolContext) => unknown) | undefined);
+  /** The conversation's taint, so an approved read taints the next turn. */
+  taint?: TaintState;
+}
+
+/** An onApproval for LangGraph: pauses the graph with interrupt(), and when it is resumed with the person's signed
+ *  answer, runs the stored call with guard.decide and returns its result to the model.
+ *
+ *  LangGraph runs the whole tools node again on each resume. With two approvals in one turn, the call approved first
+ *  asks again on the next pass and gets its old answer back. That answer's request has already run (or was declined),
+ *  so its stored result is returned and the new duplicate request is expired: nothing runs twice. */
+export function interruptApprovals(guard: Guard, o: InterruptApprovalsOptions): NonNullable<LangChainGuardOptions["onApproval"]> {
+  return async (info) => {
+    const answer = o.interrupt({ approvalId: info.approvalId, tool: info.tool, args: info.args, reason: info.reason }) as ApprovalAnswer;
+    const id = isObj(answer) ? String(answer.approvalId ?? "") : "";
+    if (id !== info.approvalId) {
+      const [prev, now] = await Promise.all([guard.stores.approvals.get(id), guard.stores.approvals.get(info.approvalId)]);
+      // Only an answer to an earlier request for this exact call, by the same requester, is accepted here.
+      if (!prev || !now || prev.callHash !== now.callHash || prev.requester !== now.requester || prev.status === "pending") {
+        return JSON.stringify({ status: "error", error: "This answer is for a different request. Nothing was run." });
+      }
+      await guard.stores.approvals.transition(info.approvalId, ["pending"], "expired").catch(() => null);
+      if (prev.status === "executed") return prev.result;
+      if (prev.status === "denied") return JSON.stringify({ status: "denied", message: "The person declined this action. Do not try to do it another way." });
+      return JSON.stringify({ status: "error", error: `This request is ${prev.status}. Nothing more was run.` });
+    }
+    const r = await guard.decide(answer, o.executors ?? {}, { taint: o.taint });
+    if (r.ok && r.status === "executed") return r.result;
+    if (r.ok && r.status === "denied") return JSON.stringify({ status: "denied", message: "The person declined this action. Do not try to do it another way." });
+    return JSON.stringify({ status: "error", error: r.ok ? "not run" : r.error });
+  };
 }

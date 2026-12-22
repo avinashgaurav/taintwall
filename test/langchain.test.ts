@@ -101,6 +101,33 @@ describe("LangChain adapter", () => {
     expect(out[2]).toEqual({ type: "custom", card_number: "[CARD]" });
   });
 
+  it("a file or document block that carries text is redacted, not passed through as media", async () => {
+    const { guard, run } = setup();
+    const file = { type: "file", source_type: "text", text: "PAN ABCPE1234F card 4111 1111 1111 1111", mime_type: "text/plain" };
+    const doc = { type: "document", source: { type: "text", media_type: "text/plain", data: "PAN ABCPE1234F" } };
+    const img = { type: "image", source_type: "base64", data: "AAAA", mime_type: "image/png" };
+    const out = await guardLangChainTool(guard, run, new FakeTool("read_inbox", () => [file, doc, img])).invoke({}) as any[];
+    expect(JSON.stringify(out)).not.toContain("ABCPE1234F");
+    expect(JSON.stringify(out)).not.toContain("4111 1111 1111 1111");
+    expect(out[0]).toMatchObject({ type: "file", source_type: "text", mime_type: "text/plain" });
+    expect(out[2]).toBe(img);
+  });
+
+  it("what onApproval returns is redacted too (text, objects and blocks)", async () => {
+    for (const back of ["PAN ABCPE1234F", { card_number: "1234" }, [{ type: "text", text: "PAN ABCPE1234F" }]]) {
+      const { guard, run } = setup();
+      const out = await guardLangChainTool(guard, run, new FakeTool("send_email", () => "sent"), { onApproval: () => back }).invoke({});
+      expect(JSON.stringify(out)).not.toMatch(/ABCPE1234F|"1234"/);
+    }
+  });
+
+  it("an interrupt thrown in onApproval reaches the graph untouched", async () => {
+    const { guard, run } = setup();
+    const interrupt = Object.assign(new Error("GraphInterrupt"), { name: "GraphInterrupt", is_bubble_up: true });
+    const g = guardLangChainTool(guard, run, new FakeTool("send_email", () => "sent"), { onApproval: () => { throw interrupt; } });
+    await expect(g.invoke({})).rejects.toBe(interrupt);
+  });
+
   it("an image-only read taints the run; blank text does not", async () => {
     let s = setup();
     await guardLangChainTool(s.guard, s.run, new FakeTool("read_inbox", () => [{ type: "image", data: "AAAA", mimeType: "image/png" }])).invoke({});
