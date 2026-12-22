@@ -7,7 +7,7 @@ import type { InjectionScore } from "./types.js";
 export interface InjectionOptions {
   /** Names the outside text might use to give orders to your agent ("assistant", "nat"). Generic names always count. */
   assistantNames?: string[];
-  /** Names of the user the outside text might ask to keep in the dark ("avi"). Generic words always count. */
+  /** Names of the user the outside text might ask to keep in the dark ("sam"). Generic words always count. */
   userNames?: string[];
   /** Brand -> official domains, for spotting look-alike senders. Merged with a small default list. */
   brands?: Record<string, string[]>;
