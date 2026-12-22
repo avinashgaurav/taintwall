@@ -26,6 +26,10 @@ const agent = new Agent({ model, tools, plugins: [strandsGuard(guard, run)] });
 // LangChain.js and LangGraph.js (tools made with tool() or any StructuredTool)
 import { guardLangChainTools } from "taintwall/adapters/langchain";
 const tools = guardLangChainTools(guard, run, [searchInbox, sendEmail]);
+
+// Firebase Genkit (a generate middleware on Genkit's tool-call hook)
+import { genkitGuard } from "taintwall/adapters/genkit";
+const res = await ai.generate({ prompt, tools, use: [genkitGuard(guard, run)] });
 ```
 
 With Strands, a call that needs approval is cancelled before it runs: its tool call is closed with an error result
@@ -92,6 +96,55 @@ stored result and nothing runs twice. That replay step trusts the resume value: 
 stale `approvalId` can repeat an earlier result for an identical call (nothing runs; tracked in #21). You can write
 your own `onApproval` instead. Whatever it returns is redacted
 before it reaches the model.
+
+## Genkit
+
+`genkitGuard` is a Genkit generate middleware (genkit 1.45 or later). Its `tool` hook sends every tool call that
+`generate()` runs through the guard, but only in a call that has it in `use`. **A `generate()` call without it runs
+tools with no check at all**, critical ones included. See "Not covered" below. Put it last in `use`: a middleware after it could change a call after the check.
+A middleware before it must not rename a call's tool, since Genkit runs the tool the model named.
+
+Genkit runs a turn's tool calls at once. The middleware uses `guard.call`, which runs the calls of one run one at a
+time, so a write in the same turn as a read is checked after the read has tainted the run.
+
+A call that needs approval does not run. It becomes a Genkit interrupt: `generate()` stops with finishReason
+`"interrupted"`, and `res.interrupts` holds the call with `metadata.interrupt.taintwall.approvalId`. When the person
+approves, `guard.decide` runs the stored call, and you resume with its result. Executors take the guard's
+`(args, ctx)` signature, not a Genkit tool's. Pass the conversation's taint, so the result taints the next turn.
+
+```ts
+import { respondTool } from "genkit";
+const [req] = res.interrupts;
+const done = await guard.decide(answer, { save_note: (args) => saveNote(args) }, { taint: convo });
+if (done.ok && done.status === "executed") {
+  await ai.generate({ messages: res.messages, tools, use: [genkitGuard(guard, run)], resume: { respond: [respondTool(req, done.result)] } });
+}
+```
+
+A `restart` of the interrupted call goes through the check again, so it cannot skip the approval. Genkit marks
+interrupts and `resume` as beta.
+
+A blocked call does not run either: the model gets a tool result that says it was refused. A tool that throws gives the
+model a redacted error result instead of failing `generate()`. A tool's own interrupt (`ctx.interrupt()`) passes
+through. Outputs are redacted before the model sees them. For a multipart tool, the output and its text and data parts
+are redacted part by part; other parts, like media, are kept, but they taint the run when they come from a tool that
+reads outside text. Metadata on the result and its parts is redacted too. If a result cannot be checked, the run is tainted and the result is redacted, or withheld.
+
+**Not covered.** The guard only sees tool calls that go through a `generate()` call with `genkitGuard` in `use`.
+Each of these runs tools unchecked:
+
+- A `generate()`, `generateStream()`, prompt, chat or session call without `genkitGuard` in its own `use`.
+- A resume (`resume.respond` or `resume.restart`) without it: the restarted tool runs with no check.
+- A `generate()` started inside a tool: it needs its own `use` (with a helper run from `guard.childRun`).
+- A tool you call yourself (`await myTool(input)`), and `generate({ returnToolRequests: true })`, where Genkit does
+  not run tools. Use `guard.call` for those.
+- A middleware after it in `use`, or one before it that renames a call's tool.
+
+Keep `messages` and `resume` on your server. `resume.respond` puts a tool result into the conversation without any
+check: nothing runs, but a client that can send it can make up a result the model trusts. Only respond with what
+`guard.decide` returned.
+
+For an app that lives across turns, pass `() => run` and start a new run each turn with the conversation's taint.
 
 ## Any other framework
 

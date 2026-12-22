@@ -17,7 +17,8 @@
     "./adapters/claude": { "types": "./dist/adapters/claude.d.ts", "import": "./dist/adapters/claude.js" },
     "./adapters/gemini": { "types": "./dist/adapters/gemini.d.ts", "import": "./dist/adapters/gemini.js" },
     "./adapters/strands": { "types": "./dist/adapters/strands.d.ts", "import": "./dist/adapters/strands.js" },
-    "./adapters/langchain": { "types": "./dist/adapters/langchain.d.ts", "import": "./dist/adapters/langchain.js" }
+    "./adapters/langchain": { "types": "./dist/adapters/langchain.d.ts", "import": "./dist/adapters/langchain.js" },
+    "./adapters/genkit": { "types": "./dist/adapters/genkit.d.ts", "import": "./dist/adapters/genkit.js" }
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -32,11 +33,14 @@
     "@electric-sql/pglite": "^0.3.0",
     "@langchain/core": "^1.5.6",
     "@langchain/langgraph": "^1.8.1",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.219.0",
+    "@opentelemetry/sdk-trace-node": "^2.12.2",
     "@strands-agents/sdk": "^1.29.0",
     "@types/node": "^22.0.0",
+    "genkit": "^1.45.0",
     "typescript": "^5.6.0",
     "vitest": "^3.0.0"
   },
-  "peerDependencies": { "@langchain/core": "^1.5.0", "@strands-agents/sdk": "^1.29.0" },
-  "peerDependenciesMeta": { "@langchain/core": { "optional": true }, "@strands-agents/sdk": { "optional": true } }
+  "peerDependencies": { "@langchain/core": "^1.5.0", "@strands-agents/sdk": "^1.29.0", "genkit": "^1.45.0" },
+  "peerDependenciesMeta": { "@langchain/core": { "optional": true }, "@strands-agents/sdk": { "optional": true }, "genkit": { "optional": true } }
 }
