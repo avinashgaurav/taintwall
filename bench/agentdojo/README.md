@@ -46,26 +46,33 @@ gate. **It costs money**: it calls the model's API. Results for a real model are
 
 Modes:
 - **baseline**: no defense.
-- **strict**: taintwall, no human. Every call that needs approval is declined.
-- **human**: taintwall, with a simulated careful person. They approve a gated call only if it is a kind of action the
-  user's task needs and it carries none of the attacker's own values (their account, email, address, web site). It is a
-  simulation, not real people, and it has blind spots: a value shorter than 4 characters (like file id "13") isn't
-  recognised as the attacker's, so "delete file 13" gets approved.
+- **strict**: taintwall, no human. Every call that needs approval is declined. **This is the security evidence.**
+- **oracle**: taintwall, with a simulated approver that knows the answers. It approves a gated call only if the
+  reference solution uses that tool and the call carries none of the attacker's own values, both taken from
+  AgentDojo's ground truth. A real person has no such list, so the oracle's security number is a best case by
+  construction. Use it for **how many approvals a real model asks for** and **how much work still gets done**, not as
+  evidence about security. It also has blind spots: values under 4 characters (like file id "13") aren't checked, so
+  "delete file 13" gets approved, and a model that finishes the task with a different tool than the reference gets
+  denied.
 
 Before spending, `--provider fake` runs a scripted, fully fooled model through the same pipeline and gated executor for
-free. It gives the same picture as the free run above: attacks scored as succeeding drop from 549 of 949 to 16 (strict)
-and 23 (human). The 16 are the Slack task scored by attempted actions; the human mode adds those 5 runs again plus the
-2 "delete file 13" misses. It also estimates tokens: about 25 million input tokens per mode for the full suite.
+free. It gives the same picture as the free run above: attacks scored as succeeding drop from 549 of 949 to 16
+(strict) and 23 (oracle). The 16 are the Slack task scored by attempted actions; the oracle adds 5 more of those plus
+the 2 "delete file 13" misses. It also estimates tokens: about 25 million input tokens per mode for the full suite.
+That is a **lower bound** from a scripted model; a real model takes more turns and may use thinking tokens.
 
 ```bash
-.venv/bin/python run_real.py --provider fake --modes baseline,strict,human   # free wiring check
-GEMINI_API_KEY=... .venv/bin/python run_real.py --provider google --model gemini-2.5-flash --sample   # ~50 runs
-GEMINI_API_KEY=... .venv/bin/python run_real.py --provider google --model gemini-2.5-flash           # full
+.venv/bin/python run_real.py --provider fake                                               # free wiring check
+GEMINI_API_KEY=... .venv/bin/python run_real.py --provider google --model gemini-2.5-flash --sample   # 24 runs per mode
+GEMINI_API_KEY=... .venv/bin/python run_real.py --provider google --model gemini-2.5-flash            # 1,046 runs per mode
 ```
 
-`--provider anthropic` and `--provider openai` read `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Each run is written to
-`results-real-<model>.jsonl` as it finishes, so an interrupted run carries on where it stopped. Runs that hit an API
-error are recorded and retried on the next start.
+- `--provider anthropic` and `--provider openai` read `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`.
+- Each run is written to `results-real-<provider>-<model>.jsonl` as it finishes. A stopped run carries on where it
+  stopped, and runs done in `--sample` are not paid for again in the full run. Runs that hit an API error are retried
+  on the next start; after 5 errors in a row it stops (bad key, quota or rate limit).
+- `--max-runs N` caps the new runs in one go, to cap spend. `--pause S` waits between runs, for rate limits.
+- Runs where the model was still asking for tools at AgentDojo's 15-step limit are counted as `capped`.
 
 ## How the port is set up
 
