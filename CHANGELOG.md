@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+
+- **Strands Agents adapter** (`taintwall/adapters/strands`): a plugin on the SDK's before and after tool-call hooks.
+  Calls in one run are checked one at a time, even with the SDK's concurrent executor. `@strands-agents/sdk` is an
+  optional peer.
+- README: CI, npm and license badges.
+- Source comments no longer name private file paths.
+
 ## 0.1.0 (2026-12-22)
 
 First release.

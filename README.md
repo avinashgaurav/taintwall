@@ -31,7 +31,7 @@ taintwall came out of [Nat](#where-it-comes-from), a personal voice agent with a
 | **Field encryption** | AES-256-GCM sealing for database columns, key rotation and blind indexes. You bring the keys. |
 | **Device keys** | Only signed, registered devices can send requests or approvals. Stops replays. |
 | **Stores** | In memory (default) or Postgres (`taintwall/postgres`). Or write your own. |
-| **Adapters** | Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini. |
+| **Adapters** | Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini, Strands Agents. |
 
 ## Install
 
@@ -270,7 +270,14 @@ const result = await claudeToolResult(guard, run, toolUseBlock, handlers);
 // Gemini
 import { geminiFunctionResponses } from "taintwall/adapters/gemini";
 const parts = await geminiFunctionResponses(guard, run, response.functionCalls ?? [], handlers);
+
+// Strands Agents (a plugin on the SDK's before and after tool-call hooks)
+import { strandsGuard } from "taintwall/adapters/strands";
+const agent = new Agent({ model, tools, plugins: [strandsGuard(guard, run)] });
 ```
+
+With Strands, a call that needs approval is cancelled before it runs and the model is told it is waiting for a person.
+After the person approves, `guard.decide` runs the stored call: pass the tool's function in `executors`.
 
 For any other framework, use `guard.check(run, call)` before the tool and `guard.observe(run, call, output)` after, or `guard.hooks(run)`.
 

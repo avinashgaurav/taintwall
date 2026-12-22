@@ -1,21 +1,63 @@
 {
   "name": "taintwall",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A safety layer between an AI agent and its tools: taint gating, approvals bound to the exact action, injection scoring, rate limits, run budgets, India-first redaction and safe fetch.",
   "type": "module",
   "license": "MIT",
   "author": "Avinash Gaurav",
-  "repository": { "type": "git", "url": "git+https://github.com/avinashgaurav/taintwall.git" },
-  "keywords": ["ai", "agents", "prompt-injection", "taint", "guardrails", "human-in-the-loop", "llm", "security", "redaction"],
-  "engines": { "node": ">=20" },
-  "files": ["dist", "schema.sql", "README.md", "LICENSE"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/avinashgaurav/taintwall.git"
+  },
+  "keywords": [
+    "ai",
+    "agents",
+    "prompt-injection",
+    "taint",
+    "guardrails",
+    "human-in-the-loop",
+    "llm",
+    "security",
+    "redaction"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "dist",
+    "schema.sql",
+    "README.md",
+    "LICENSE"
+  ],
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
-    "./postgres": { "types": "./dist/stores/postgres.d.ts", "import": "./dist/stores/postgres.js" },
-    "./fetch": { "types": "./dist/netguard.d.ts", "import": "./dist/netguard.js" },
-    "./adapters/vercel-ai": { "types": "./dist/adapters/vercel-ai.d.ts", "import": "./dist/adapters/vercel-ai.js" },
-    "./adapters/claude": { "types": "./dist/adapters/claude.d.ts", "import": "./dist/adapters/claude.js" },
-    "./adapters/gemini": { "types": "./dist/adapters/gemini.d.ts", "import": "./dist/adapters/gemini.js" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./postgres": {
+      "types": "./dist/stores/postgres.d.ts",
+      "import": "./dist/stores/postgres.js"
+    },
+    "./fetch": {
+      "types": "./dist/netguard.d.ts",
+      "import": "./dist/netguard.js"
+    },
+    "./adapters/vercel-ai": {
+      "types": "./dist/adapters/vercel-ai.d.ts",
+      "import": "./dist/adapters/vercel-ai.js"
+    },
+    "./adapters/claude": {
+      "types": "./dist/adapters/claude.d.ts",
+      "import": "./dist/adapters/claude.js"
+    },
+    "./adapters/gemini": {
+      "types": "./dist/adapters/gemini.d.ts",
+      "import": "./dist/adapters/gemini.js"
+    },
+    "./adapters/strands": {
+      "types": "./dist/adapters/strands.d.ts",
+      "import": "./dist/adapters/strands.js"
+    }
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -31,5 +73,13 @@
     "@types/node": "^22.0.0",
     "typescript": "^5.6.0",
     "vitest": "^3.0.0"
+  },
+  "peerDependencies": {
+    "@strands-agents/sdk": ">=1.29.0"
+  },
+  "peerDependenciesMeta": {
+    "@strands-agents/sdk": {
+      "optional": true
+    }
   }
 }
