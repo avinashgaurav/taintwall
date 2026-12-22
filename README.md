@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/avinashgaurav/taintwall/actions/workflows/ci.yml/badge.svg)](https://github.com/avinashgaurav/taintwall/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/taintwall)](https://www.npmjs.com/package/taintwall)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/avinashgaurav/taintwall/blob/main/LICENSE)
 
 A safety layer between an AI agent and its tools.
 
