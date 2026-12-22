@@ -115,8 +115,9 @@ const ASSIGNED = /(?<![A-Za-z0-9])((?:[A-Za-z0-9]{1,40}[_-]){0,4}(?:pass(?:word|
 const ASSIGNED_CAMEL = /(?<![A-Za-z0-9])([a-z][a-z0-9]{0,30}(?:Secret|Token|Password|Passwd|ApiKey|AccessKey|PrivateKey|AuthKey)[A-Za-z0-9]{0,30}|secret[A-Z][A-Za-z0-9]{0,40})(["']?\s{0,3}[:=]\s{0,3}["']?)(?!\[)[^\s"',;]{8,}/g;
 const BASIC_AUTH = /\b(authorization\s{0,3}[:=]\s{0,3})basic\s{1,3}[A-Za-z0-9+/=]{8,}/gi;
 // A password inside a web address: postgres://user:pass@host, https://u:p@site.
-// The password runs to the last "@" before the host, so one containing "@" or "/" is hidden whole.
-const URL_CREDS = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:/@]{1,100}:)[^\s]{1,200}@(?=[^\s@]*(?:[\s"'<>]|$))/gi;
+// The password may contain "@" (it runs to the "@" right before the host), never "/" (a real URL encodes it), so an
+// "@" later in the path (http://host:8080/@scope/pkg) is left alone.
+const URL_CREDS = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:/@]{1,100}:)[^\s/@]{1,200}(?:@[^\s/@]{1,200}){0,3}@(?=[^\s/@]+(?:[/?#\s"'<>]|$))/gi;
 // JSON Web Tokens (three base64url parts, the first starting with {" ).
 // Each part is bounded and a match cannot start after a "-", so a long run of near-misses stays linear.
 const JWT = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{8,4000}/g;
@@ -131,7 +132,11 @@ export function redactSecrets(input: string): { text: string; count: number } {
     .replace(JWT, () => { n++; return "[SECRET]"; })
     .replace(BEARER, (_m, pre?: string) => { n++; return `${pre ?? ""}Bearer [SECRET]`; })
     .replace(ASSIGNED, (_m, k: string, sep: string) => { n++; return `${k}${sep}[SECRET]`; })
-    .replace(ASSIGNED_CAMEL, (_m, k: string, sep: string) => { n++; return `${k}${sep}[SECRET]`; })
+    .replace(ASSIGNED_CAMEL, (m, k: string, sep: string) => {
+      // maxTokens=100000, tokenizerName=gpt-4: settings, not secrets.
+      if (/(?:count|limit|max|min|type|name|size|tokens|izer\w*)$/i.test(k) || /^\d+$/.test(m.slice(k.length + sep.length))) return m;
+      n++; return `${k}${sep}[SECRET]`;
+    })
     .replace(BASIC_AUTH, (_m, pre: string) => { n++; return `${pre}Basic [SECRET]`; })
     .replace(KNOWN_KEYS, () => { n++; return "[SECRET]"; });
   return { text: s, count: n };

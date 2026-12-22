@@ -355,7 +355,9 @@ describe("fourth review", () => {
     redactText("eyJaaaaaaaa-".repeat(8333));
     expect(Date.now() - t).toBeLessThan(150);
     expect(redactText("postgres://u:p@ss@db.example.com/x").text).toBe("postgres://u:[SECRET]@db.example.com/x");
-    expect(redactText("postgres://u:pa/ss@db.example.com/x").text).toBe("postgres://u:[SECRET]@db.example.com/x");
+    expect(redactText("http://registry:4873/@scope/pkg").text).toBe("http://registry:4873/@scope/pkg");
+    expect(redactText("http://u:pw@h.com/p?e=a@b.com").text).toBe("http://u:[SECRET]@h.com/p?e=a@b.com");
+    expect(redactText("maxTokens=100000000 tokenizerName=gpt-4-turbo").text).toBe("maxTokens=100000000 tokenizerName=gpt-4-turbo");
     expect(redactText("see https://example.com/a@b and mail me").text).toBe("see https://example.com/a@b and mail me");
     expect(redactText("-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF\n-----END PGP PRIVATE KEY BLOCK----- x").text).toBe("[PRIVATE KEY] x");
     expect(redactText('{"secretAccessKey":"wJalrXUtnFEMIK7MDENG"}').text).toBe('{"secretAccessKey":"[SECRET]"}');
