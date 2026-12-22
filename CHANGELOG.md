@@ -3,7 +3,7 @@
 ## 0.1.2 (2026-12-22)
 
 - Shorter README: the details moved to pages in [docs/](https://github.com/avinashgaurav/taintwall/tree/main/docs). Links on
-  the npm page now work. No code changes.
+  the npm page now work. No library code changes (the imports test now also checks the docs pages).
 
 ## 0.1.1 (2026-12-22)
 
