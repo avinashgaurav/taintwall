@@ -31,7 +31,7 @@ taintwall came out of [Nat](https://github.com/avinashgaurav/taintwall#where-it-
 | **Field encryption** | AES-256-GCM sealing for database columns, key rotation and blind indexes. You bring the keys. |
 | **Device keys** | Only signed, registered devices can send requests or approvals. Stops replays. |
 | **Stores** | In memory (default) or Postgres (`taintwall/postgres`). Or write your own. |
-| **Adapters** | Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini, Strands Agents. |
+| **Adapters** | Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini, Strands Agents, LangChain.js and LangGraph.js. |
 
 ## Install
 
@@ -95,12 +95,12 @@ A tool that isn't in your policy is treated as **critical**. You can change that
 | [Budgets, time limits and rate limits](https://github.com/avinashgaurav/taintwall/blob/main/docs/limits.md) | Run budgets, per-tool time limits, rate limits per requester |
 | [Path rules](https://github.com/avinashgaurav/taintwall/blob/main/docs/path-rules.md) | Keeping coding agents out of protected files |
 | [Redaction and safe fetch](https://github.com/avinashgaurav/taintwall/blob/main/docs/redaction-and-fetch.md) | What gets hidden, and fetching without reaching private networks |
-| [Adapters](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md) | Vercel AI SDK, Claude, Gemini, Strands Agents |
+| [Adapters](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md) | Vercel AI SDK, Claude, Gemini, Strands Agents, LangChain.js |
 | [Running in production](https://github.com/avinashgaurav/taintwall/blob/main/docs/production.md) | Postgres store, kill switch, field encryption, device keys |
 
 ## Adapters
 
-Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini and Strands Agents. For example, with the Vercel AI SDK:
+Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini, Strands Agents, and LangChain.js and LangGraph.js. For example, with the Vercel AI SDK:
 
 ```ts
 import { guardVercelTools } from "taintwall/adapters/vercel-ai";
@@ -131,7 +131,7 @@ On [AgentDojo](https://github.com/ethz-spylab/agentdojo), with a scripted agent 
 
 Version 0.1. Every module has tests (`npm test`).
 
-Planned: adapters for [LangChain.js and LangGraph.js](https://github.com/avinashgaurav/taintwall/issues/6) and the [OpenAI SDK](https://github.com/avinashgaurav/taintwall/issues/7). Bug reports and ideas are welcome as [issues](https://github.com/avinashgaurav/taintwall/issues).
+Planned: an adapter for the [OpenAI SDK](https://github.com/avinashgaurav/taintwall/issues/7). Bug reports and ideas are welcome as [issues](https://github.com/avinashgaurav/taintwall/issues).
 
 ## Where it comes from
 
