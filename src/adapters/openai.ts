@@ -26,6 +26,7 @@
 // - Tool guardrails can allow or reject, but cannot change a tool's output, so they cannot redact it. And a check in
 //   an input guardrail is separate from the run, so it would not get the guard's one-call-at-a-time order per run.
 // Wrapping `invoke` keeps check, run and record in one `guard.call`.
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Guard, GuardedResult, ToolContext } from "../guard.js";
 import { toModel } from "../guard.js";
 import { anySignal } from "../util.js";
@@ -263,7 +264,8 @@ function wrapTool<T extends { type: string; name: string }>(guard: Guard, curren
     const { r, out } = await guarded(guard, run, tool.name, parsed.args, (_a, signal) => {
       const sdkSignal = details?.signal;
       const d = details ? { ...details, signal: sdkSignal ? anySignal([sdkSignal, signal]) : signal } : { signal };
-      return original.call(tool, runContext, parsed.input, d);
+      // Marks the call as checked, so a locked MCP server (see guardAgent) lets it through.
+      return mcpGate.run(true, () => original.call(tool, runContext, parsed.input, d));
     }, isAgentsMedia);
     // The SDK cancelled the call (its own signal): keep its behaviour and throw, without handing back any result.
     if (r?.status === "error" && details?.signal?.aborted) throw details.signal.reason ?? new Error("tool call cancelled");
@@ -313,29 +315,84 @@ interface AgentLike {
   mcpServers?: unknown[];
   handoffs?: unknown[];
   getMcpTools?: (...args: any[]) => Promise<Array<{ type: string; name: string }>>;
+  getEnabledHandoffs?: (...args: any[]) => Promise<unknown[]>;
+  clone?: (config: any) => unknown;
 }
 
 const isGuarded = (t: unknown) => !!(t as Record<PropertyKey, unknown> | null)?.[GUARDED];
 
+/** Set while a guarded tool runs, so a locked MCP server can tell a checked call from one that skipped the guard. */
+const mcpGate = new AsyncLocalStorage<boolean>();
+const LOCKED = Symbol.for("taintwall.openai.lockedMcpServer");
+
+/** Locks an MCP server object in place: its callTool and callToolResult refuse any call that did not come through a
+ *  guarded tool. So a copy of a guarded agent (clone, spread, Agent.create with the same servers), or any other agent
+ *  that shares the server, fails closed instead of calling the server unguarded. */
+function lockMcpServer(server: unknown) {
+  const srv = server as Record<PropertyKey, unknown>;
+  if (!srv || typeof srv !== "object" || srv[LOCKED]) return;
+  for (const key of ["callTool", "callToolResult"]) {
+    const fn = srv[key];
+    if (typeof fn !== "function") continue;
+    Object.defineProperty(srv, key, {
+      configurable: true, enumerable: false, writable: true,
+      value: function (this: unknown, ...args: unknown[]) {
+        if (!mcpGate.getStore()) {
+          return Promise.reject(new Error(`taintwall: MCP server ${String(srv.name)} is locked by guardAgent, and this call did not go through a guarded agent, so it did not run. Call guardAgent on the agent that uses it.`));
+        }
+        return (fn as (...a: unknown[]) => unknown).apply(this === undefined ? srv : this, args);
+      },
+    });
+  }
+  Object.defineProperty(srv, LOCKED, { value: true });
+}
+
+const handoffTarget = (h: unknown) => ((h as { agent?: unknown })?.agent ?? h) as AgentLike & Record<PropertyKey, unknown>;
+function checkHandoff(agent: AgentLike, h: unknown) {
+  const target = handoffTarget(h);
+  if (target && typeof target === "object" && !target[GUARDED_AGENT] && ((target.tools?.length ?? 0) > 0 || (target.mcpServers?.length ?? 0) > 0)) {
+    throw new Error(`taintwall: agent ${String(agent.name)} hands off to ${String(target.name)}, which has tools but is not guarded. Call guardAgent on it first.`);
+  }
+}
+
+const setHidden = (o: object, key: PropertyKey, value: unknown) => Object.defineProperty(o, key, { value, configurable: true, enumerable: false, writable: true });
+
 /** Guards an Agents SDK agent in place and returns it: its function tools (tools already wrapped are kept), and the
- *  MCP tools its `mcpServers` list for each run. Throws for hosted tools, and for a handoff to an agent with tools
- *  that is not guarded yet (guard handoff targets first). */
+ *  MCP tools its `mcpServers` list for each run. Its MCP servers are locked, so they refuse calls that skip the guard.
+ *  `agent.clone()` returns a guarded clone. Throws for hosted tools, and for a handoff to an agent with tools that is
+ *  not guarded (checked now and again on every turn, so a handoff added later is caught too). */
 export function guardAgent<A extends AgentLike>(guard: Guard, runOrGet: Run | ((runContext: any) => Run), agent: A, o: GuardAgentsOptions = {}): A {
   const a = agent as A & Record<PropertyKey, unknown>;
   if (a[GUARDED_AGENT]) throw new Error(`taintwall: agent ${String(agent.name)} is already guarded`);
-  for (const h of agent.handoffs ?? []) {
-    const target = ((h as { agent?: unknown })?.agent ?? h) as AgentLike & Record<PropertyKey, unknown>;
-    if (target && typeof target === "object" && !target[GUARDED_AGENT] && ((target.tools?.length ?? 0) > 0 || (target.mcpServers?.length ?? 0) > 0)) {
-      throw new Error(`taintwall: agent ${String(agent.name)} hands off to ${String(target.name)}, which has tools but is not guarded. Call guardAgent on it first.`);
-    }
-  }
+  for (const h of agent.handoffs ?? []) checkHandoff(agent, h);
   const current = typeof runOrGet === "function" ? runOrGet : () => runOrGet;
   agent.tools = agent.tools.map((t) => (isGuarded(t) ? t : wrapTool(guard, current, t, o)));
   if ((agent.mcpServers?.length ?? 0) > 0) {
     if (typeof agent.getMcpTools !== "function") throw new Error("taintwall: this agent has mcpServers but no getMcpTools method, so its MCP tools cannot be guarded");
-    const getMcpTools = agent.getMcpTools.bind(agent);
-    // MCP tools send the JSON as it came from the model, so checking the raw input is exact for them.
-    agent.getMcpTools = async (...args: unknown[]) => (await getMcpTools(...args)).map((t) => (isGuarded(t) ? t : wrapTool(guard, current, t, { ...o, allowUnparsed: true })));
+    for (const srv of agent.mcpServers!) lockMcpServer(srv);
+  }
+  if (typeof agent.getMcpTools === "function") {
+    const getMcpTools = agent.getMcpTools;
+    // Servers added after guardAgent are locked on first use too. MCP tools send the JSON as it came from the model,
+    // so checking the raw input is exact for them.
+    setHidden(agent, "getMcpTools", async function (this: AgentLike, ...args: unknown[]) {
+      for (const srv of this.mcpServers ?? []) lockMcpServer(srv);
+      return (await getMcpTools.apply(this, args)).map((t) => (isGuarded(t) ? t : wrapTool(guard, current, t, { ...o, allowUnparsed: true })));
+    });
+  }
+  if (typeof agent.getEnabledHandoffs === "function") {
+    const getEnabledHandoffs = agent.getEnabledHandoffs;
+    setHidden(agent, "getEnabledHandoffs", async function (this: AgentLike, ...args: unknown[]) {
+      const list = await getEnabledHandoffs.apply(this, args);
+      for (const h of list) checkHandoff(this, h);
+      return list;
+    });
+  }
+  if (typeof agent.clone === "function") {
+    const clone = agent.clone;
+    setHidden(agent, "clone", function (this: AgentLike, config: unknown) {
+      return guardAgent(guard, runOrGet, clone.call(this, config) as AgentLike, o);
+    });
   }
   Object.defineProperty(a, GUARDED_AGENT, { value: true });
   return agent;

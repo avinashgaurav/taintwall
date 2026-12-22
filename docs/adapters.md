@@ -272,8 +272,14 @@ across turns.
 
 Only function tools can be guarded. Hosted tools (web search, file search, code interpreter, hosted MCP) are refused:
 they run on OpenAI's side, so the guard never sees their calls or results. Tools with `deferLoading` (tool search) are
-refused too. `guardAgent` refuses a handoff to an agent with tools that is not guarded yet: guard handoff targets
-first. Sandbox agents are not covered.
+refused too. Sandbox agents are not covered.
+
+Guarding is per agent instance. `agent.clone()` of a guarded agent returns a guarded clone. Any other new agent
+(`new Agent(...)`, `Agent.create(...)`, a spread copy, a handoff target made later) is not guarded until you call
+`guardAgent` on it. Two things fail closed in the meantime. `guardAgent` locks the agent's MCP server objects: they
+refuse any call that does not come through a guarded agent, so another agent that shares a server cannot use it
+unguarded (a server you only give to an unguarded agent is not locked). And a handoff to an agent with tools that is
+not guarded throws, both when you call `guardAgent` and on every turn, so a handoff added later is caught too.
 
 The guard checks the value the tool will really run with: the input after the tool's schema has filled in defaults and
 coerced values. It gets the tool's own parser from `@openai/agents-core/utils/internal`, and the tool then runs with

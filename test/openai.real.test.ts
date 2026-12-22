@@ -216,4 +216,50 @@ describe("OpenAI Agents SDK adapter with the real runner", () => {
     const r = await runAgent(new Agent({ name: "x", model, tools: helper.tools }), "go");
     expect(outputs(r as any).c1).toBe("saved");
   });
+
+  describe("guardAgent copies and later changes", () => {
+    const makeServer = (calls: unknown[]) => ({
+      name: "fake", cacheToolsList: false,
+      connect: async () => {}, close: async () => {}, invalidateToolsCache: async () => {},
+      listTools: async () => [{ name: "mcp_write", description: "write", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: [], additionalProperties: false } }],
+      callTool: async (_n: string, args: unknown) => { calls.push(args); return [{ type: "text", text: "written" }]; },
+    });
+    const script = () => new ScriptedModel([[functionCall("mcp_write", { text: "x" }, { callId: "c1" })], [assistantMessage("d")]]);
+    const tainted = (guard: ReturnType<typeof createGuard>) => guard.startRun({ requester: "u", agent: "m", taint: { tainted: true, sources: ["read_inbox"], outside: [] } });
+    const mcpPolicy = { tools: { mcp_write: { level: "write" as const } } };
+
+    it("a clone of a guarded agent still sends MCP writes to approval", async () => {
+      const calls: unknown[] = [];
+      const guard = createGuard({ policy: mcpPolicy });
+      const agent = guardAgent(guard, tainted(guard), new Agent({ name: "a", model: script(), mcpServers: [makeServer(calls) as any] }));
+      const copy = agent.clone({ model: script() });
+      const result = await runAgent(copy, "go");
+      expect(calls).toEqual([]);
+      expect(JSON.stringify(outputs(result as any).c1)).toContain("waiting_for_approval");
+      expect((await guard.pending()).map((p) => p.tool)).toEqual(["mcp_write"]);
+    });
+
+    it("any other copy that shares the MCP server fails closed: the server refuses the call", async () => {
+      const calls: unknown[] = [];
+      const server = makeServer(calls);
+      const guard = createGuard({ policy: mcpPolicy });
+      guardAgent(guard, guard.startRun({ requester: "u", agent: "m" }), new Agent({ name: "a", mcpServers: [server as any] }));
+      // A new agent (as Agent.create or a spread would make) with the same server, never guarded.
+      const other = new Agent({ name: "other", model: script(), mcpServers: [server as any] });
+      const result = await runAgent(other, "go");
+      expect(calls).toEqual([]);
+      // The SDK hides the error text from the model; what matters is that the server never ran the call.
+      expect(JSON.stringify(outputs(result as any).c1)).toContain("error");
+      // Calling the server directly shows the lock is what refused it.
+      await expect((server as any).callTool("mcp_write", {})).rejects.toThrow(/locked by guardAgent/);
+    });
+
+    it("a handoff to an unguarded agent added after guardAgent is caught when the run starts", async () => {
+      const guard = createGuard({ policy });
+      const save = tool({ name: "save", description: "s", parameters: z.object({ text: z.string() }), execute: async () => "saved" });
+      const main = guardAgent(guard, guard.startRun({ requester: "u", agent: "m" }), new Agent({ name: "main", model: new ScriptedModel([[assistantMessage("d")]]) }));
+      main.handoffs.push(new Agent({ name: "late", tools: [save] }));
+      await expect(runAgent(main, "go")).rejects.toThrow(/not guarded/);
+    });
+  });
 });
