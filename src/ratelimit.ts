@@ -1,5 +1,5 @@
 // Per-tool rate limits: an extra brake on a looping or manipulated model. They never approve anything; they only
-// refuse when a kind of action happens too often. Ported from Nat (lib/ratelimit.ts).
+// refuse when a kind of action happens too often. Ported from Nat.
 import type { RateStore } from "./stores/types.js";
 import type { Level } from "./types.js";
 import { DAY, HOUR, MINUTE } from "./util.js";

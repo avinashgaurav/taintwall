@@ -1,6 +1,5 @@
 // "What left my system": a per-day count of everything sent out (model calls, web fetches, API calls) and how many
-// sensitive values were redacted on the way. Counts and token totals only, never content. Ported from Nat
-// (lib/egress.ts).
+// sensitive values were redacted on the way. Counts and token totals only, never content. Ported from Nat.
 import type { RedactionCounts } from "./redact.js";
 import type { EgressStore } from "./stores/types.js";
 

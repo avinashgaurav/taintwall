@@ -1,6 +1,5 @@
 // Approvals. A critical call never runs inside the agent loop: it becomes a request, a person sees it on a screen you
-// build (phone, Slack, web), and the stored call runs only after a valid answer for that exact call. Ported from Nat
-// (lib/approvals.ts).
+// build (phone, Slack, web), and the stored call runs only after a valid answer for that exact call. Ported from Nat.
 //
 // The answer is bound to the exact action: it carries the hash of the tool and arguments, and the approver's proof
 // signs that hash. If the arguments change after the person looked, the hash no longer matches and nothing runs. The

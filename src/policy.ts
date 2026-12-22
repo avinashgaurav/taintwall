@@ -1,6 +1,6 @@
 // Taint gating. Text from outside (emails, web pages, files, tickets, chat messages) can try to talk the agent into
 // doing things. Once a run has read such text it is "tainted", and from then on every tool that could carry data out
-// or plant something lasting needs a person's approval, whatever the model says. Ported from Nat (lib/policy.ts),
+// or plant something lasting needs a person's approval, whatever the model says. Ported from Nat,
 // with Nat's own tool lists replaced by configuration.
 import type { Level, Run, TaintState } from "./types.js";
 import { headTail, stableStringify, toText } from "./util.js";

@@ -1,7 +1,6 @@
 // Safe fetch: fetch public web pages without letting anyone reach private networks (your cloud metadata service,
 // localhost, the office LAN). Every address a name resolves to is checked, the connection is pinned to the checked
-// address (no second DNS lookup to rebind), every redirect hop is checked again, and the body is capped. Ported from
-// Nat (lib/netguard.ts).
+// address (no second DNS lookup to rebind), every redirect hop is checked again, and the body is capped. Ported from Nat.
 import { BlockList, isIP } from "node:net";
 import { lookup as dnsLookup } from "node:dns";
 import { Agent, fetch as ufetch } from "undici";

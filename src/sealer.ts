@@ -1,6 +1,6 @@
 // Field encryption at rest (AES-256-GCM). Seal private text before it reaches your database, so a copy of the
 // database alone reveals nothing readable. You bring the keys: load them from your key store (KMS, Vault, env) and
-// pass them in. Ported from Nat (lib/fieldcrypt.ts).
+// pass them in. Ported from Nat.
 //
 // Each value is `v<version>:<iv>.<ciphertext+tag>` (base64url) with a fresh 96-bit IV, and the column name as
 // additional data, so a value copied into another column fails to open. Old key versions stay readable until you
