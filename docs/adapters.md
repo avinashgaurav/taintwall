@@ -209,12 +209,13 @@ the stored call outside the agent, so send its result back as a new message if t
   It gets the tool's context (`sessionId`, `userId`, `invocationId`). A call it finds no run for is blocked.
 - **It must be first in `plugins`.** ADK stops at the first plugin that returns a value, and runs plugins before an
   agent's own callbacks. First in the list, the guard sees every call and every raw result. A run where it is not
-  first fails at the start with an error.
+  first fails at the start with an error. With an ADK `App`, put the guard first in `app.plugins`: ADK runs the
+  App's plugins before the Runner's, so a guard in the Runner's list is not first when the App has plugins too.
 - **Input is frozen once a call is allowed.** ADK gives the same input object to later plugins, the agent's own
   callbacks and the tool. So the guard freezes it after the check: a change made later throws, and the call fails
   instead of running with input the check did not see. This includes harmless changes, such as adding a `user_id`:
-  make them in a plugin placed before the guard, or copy the input first. A tool that changes its own input fails
-  the same way.
+  work on a copy of the input instead. A tool that changes its own input (one with no zod schema, which would
+  otherwise hand it a fresh copy) now throws too, and the call comes back as a tool error.
 - **Many sessions, helper agents.** An `AgentTool` runs its agent in a session of its own, so a getter keyed on
   `ctx.sessionId` finds no run there and its calls are blocked. Key on `ctx.userId`, or return the parent's run for
   those sessions.
