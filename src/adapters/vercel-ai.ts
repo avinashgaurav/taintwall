@@ -6,6 +6,7 @@
 //   await generateText({ model, tools, prompt });
 import type { Guard } from "../guard.js";
 import { toModel } from "../guard.js";
+import { anySignal } from "../util.js";
 import type { Run } from "../types.js";
 
 type AnyTool = { execute?: (input: any, options?: any) => unknown } & Record<string, unknown>;
@@ -20,7 +21,7 @@ export function guardVercelTools<T extends Record<string, AnyTool>>(guard: Guard
       execute: async (input: unknown, options?: unknown) => toModel(await guard.call(run, { tool: name, args: input }, (a, signal) => {
         // Abort when either the SDK's own signal or the guard's (time limit, kill switch) fires.
         const own = (options as { abortSignal?: AbortSignal } | undefined)?.abortSignal;
-        return execute(a, { ...(options as object), abortSignal: own ? AbortSignal.any([own, signal]) : signal });
+        return execute(a, { ...(options as object), abortSignal: own ? anySignal([own, signal]) : signal });
       })),
     };
   }

@@ -8,7 +8,7 @@ import { hmacApprover, signAnswerHmac } from "../src/approvals.js";
 import { redactDeep, redactText } from "../src/redact.js";
 import { checkPath, globToRegExp } from "../src/paths.js";
 import { guardedFetch } from "../src/netguard.js";
-import { stableStringify } from "../src/util.js";
+import { stableStringify, withTimeout, anySignal, ToolStoppedError, ToolTimeoutError } from "../src/util.js";
 import { postgresStores, migrate } from "../src/stores/postgres.js";
 import { scoreInjection } from "../src/injection.js";
 import type { KillStore } from "../src/stores/types.js";
@@ -293,6 +293,9 @@ describe("second review (commit d96fcd6)", () => {
     const run = guard.startRun({ requester: "u1", agent: "a" });
     expect(await guard.call(run, { tool: "x", args: { n: 10n } }, () => 1)).toMatchObject({ code: "policy" });
     expect(() => createGuard({ paths: { deny: ["**/a/**/b/**/c/**"] } })).toThrow(/three/);
+  });
+});
+
 describe("tool time limits", () => {
   it("stops waiting for a hung tool, frees the run, and tells the tool to stop", async () => {
     let aborted = false;
@@ -316,13 +319,88 @@ describe("tool time limits", () => {
     expect(await guard.decide(sign(p!))).toMatchObject({ ok: false, status: "unknown" });
     expect((await guard.approvals.store.get(p!.id))!.status).toBe("unknown");
   });
-  it("the kill switch stops a running tool", async () => {
-    const guard = createGuard({ tools: [defineTool({ name: "slow", level: "read", taints: false, run: () => new Promise(() => {}) })] });
+  it("the kill switch stops a running tool and says it may have finished", async () => {
+    let started!: () => void;
+    const begun = new Promise<void>((r) => { started = r; });
+    const guard = createGuard({ tools: [defineTool({ name: "slow", level: "read", taints: false, run: () => { started(); return new Promise(() => {}); } })] });
     const run = guard.startRun({ requester: "u1", agent: "a" });
     const p = guard.run(run, "slow", {});
-    await new Promise((r) => setTimeout(r, 10));
+    await begun;
     await guard.kill();
-    expect(await p).toMatchObject({ status: "error" });
+    const r = await p;
+    expect(r).toMatchObject({ status: "error", stopped: true });
+    expect(r.status === "error" && r.error).toMatch(/may or may not have done its work/);
+  });
+});
+
+describe("PR #1 review", () => {
+  it("a huge or infinite time limit means no limit, not an instant timeout", async () => {
+    const guard = createGuard({ toolTimeoutMs: 3e9, tools: [
+      defineTool({ name: "slowish", level: "read", taints: false, run: () => new Promise((r) => setTimeout(() => r("done"), 20)) }),
+      defineTool({ name: "forever", level: "read", taints: false, timeoutMs: Infinity, run: () => new Promise((r) => setTimeout(() => r("done"), 20)) }),
+    ] });
+    const run = guard.startRun({ requester: "u1", agent: "a" });
+    expect(await guard.run(run, "slowish", {})).toMatchObject({ status: "ok", output: "done" });
+    expect(await guard.run(run, "forever", {})).toMatchObject({ status: "ok", output: "done" });
+  });
+  it("withTimeout never starts the work when already stopped, and cleans up after itself", async () => {
+    const ctrl = new AbortController();
+    ctrl.abort(new Error("kill switch"));
+    let ran = false;
+    await expect(withTimeout(1000, ctrl.signal, () => { ran = true; return 1; })).rejects.toBeInstanceOf(ToolStoppedError);
+    expect(ran).toBe(false);
+    const live = new AbortController();
+    expect(await withTimeout(1000, live.signal, async () => 7)).toBe(7);
+    await expect(withTimeout(10, undefined, () => new Promise(() => {}))).rejects.toBeInstanceOf(ToolTimeoutError);
+  });
+  it("a second answer to an 'unknown' approval runs nothing", async () => {
+    let calls = 0;
+    const guard = createGuard({ toolTimeoutMs: 30, approvals: { approver: hmacApprover(SECRET) },
+      tools: [defineTool({ name: "pay", level: "critical", run: () => { calls++; return new Promise(() => {}); } })] });
+    const run = guard.startRun({ requester: "u1", agent: "a" });
+    await guard.run(run, "pay", {});
+    const [p] = await guard.pending();
+    expect(await guard.decide(sign(p!))).toMatchObject({ status: "unknown" });
+    expect(await guard.decide(sign(p!))).toMatchObject({ code: "not_waiting", error: expect.stringMatching(/may or may not have run/) });
+    expect(calls).toBe(1);
+  });
+  it("the kill switch also stops an approved call that is running", async () => {
+    let started!: () => void;
+    const begun = new Promise<void>((r) => { started = r; });
+    let aborted = false;
+    const guard = createGuard({ approvals: { approver: hmacApprover(SECRET) },
+      tools: [defineTool({ name: "pay", level: "critical", run: (_a, ctx) => { started(); ctx.signal!.addEventListener("abort", () => { aborted = true; }); return new Promise(() => {}); } })] });
+    const run = guard.startRun({ requester: "u1", agent: "a" });
+    await guard.run(run, "pay", {});
+    const [p] = await guard.pending();
+    const d = guard.decide(sign(p!));
+    await begun;
+    await guard.kill();
+    expect(await d).toMatchObject({ status: "unknown" });
+    expect(aborted).toBe(true);
+  });
+  it("a timed-out tool that reads outside text taints the run", async () => {
+    const guard = createGuard({ toolTimeoutMs: 20, tools: [
+      defineTool({ name: "fetch_page", level: "read", run: () => new Promise(() => {}) }),
+      defineTool({ name: "save", level: "write", run: async () => 1 }),
+    ] });
+    const run = guard.startRun({ requester: "u1", agent: "a" });
+    expect(await guard.run(run, "fetch_page", {})).toMatchObject({ timedOut: true });
+    expect((await guard.run(run, "save", {})).status).toBe("needs_approval");
+  });
+  it("anySignal works with and without AbortSignal.any", () => {
+    const a = new AbortController(), b = new AbortController();
+    const s = anySignal([a.signal, b.signal]);
+    b.abort("x");
+    expect(s.aborted).toBe(true);
+    const original = (AbortSignal as any).any;
+    (AbortSignal as any).any = undefined;
+    try {
+      const c = new AbortController();
+      const s2 = anySignal([c.signal, new AbortController().signal]);
+      c.abort("y");
+      expect(s2.aborted).toBe(true);
+    } finally { (AbortSignal as any).any = original; }
   });
 });
 

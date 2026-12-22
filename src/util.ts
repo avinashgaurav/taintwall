@@ -64,24 +64,48 @@ export class ToolTimeoutError extends Error {
   }
 }
 
+/** Thrown when the run (or the whole guard) is stopped while a tool is running. The tool may have done its work. */
+export class ToolStoppedError extends Error {
+  readonly stopped = true;
+  constructor(reason: unknown) {
+    super(`stopped before it finished (${reason instanceof Error ? reason.message : String(reason ?? "stopped")}); it may or may not have done its work, so check before trying again`);
+  }
+}
+
+/** The longest delay setTimeout accepts (about 24.8 days). Longer delays would fire at once, so they mean "no limit". */
+export const MAX_TIMER_MS = 2_147_483_647;
+
 /** Runs fn with a signal that aborts when `parent` aborts or after `ms`, and stops waiting at that point. The work
- *  itself keeps going unless fn listens to the signal. */
+ *  itself keeps going unless fn listens to the signal. If `parent` is already aborted, fn never starts. A delay of
+ *  Infinity, or anything over MAX_TIMER_MS, means no time limit. */
 export async function withTimeout<T>(ms: number, parent: AbortSignal | undefined, fn: (signal: AbortSignal) => Promise<T> | T): Promise<T> {
+  if (parent?.aborted) throw new ToolStoppedError(parent.reason);
   const ctrl = new AbortController();
-  const onParent = () => ctrl.abort(parent!.reason);
-  if (parent?.aborted) ctrl.abort(parent.reason); else parent?.addEventListener("abort", onParent, { once: true });
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const stop = new Promise<never>((_, reject) => {
-    if (Number.isFinite(ms) && ms > 0) timer = setTimeout(() => { const e = new ToolTimeoutError(ms); ctrl.abort(e); reject(e); }, ms);
-    ctrl.signal.addEventListener("abort", () => reject(ctrl.signal.reason instanceof Error ? ctrl.signal.reason : new Error("stopped")), { once: true });
-  });
+  let rejectStop!: (e: Error) => void;
+  const stop = new Promise<never>((_, reject) => { rejectStop = reject; });
   stop.catch(() => {});
+  const onParent = () => { const e = new ToolStoppedError(parent!.reason); ctrl.abort(e); rejectStop(e); };
+  parent?.addEventListener("abort", onParent, { once: true });
+  if (Number.isFinite(ms) && ms > 0 && ms <= MAX_TIMER_MS) timer = setTimeout(() => { const e = new ToolTimeoutError(ms); ctrl.abort(e); rejectStop(e); }, ms);
   try {
     return await Promise.race([Promise.resolve().then(() => fn(ctrl.signal)), stop]);
   } finally {
     if (timer) clearTimeout(timer);
     parent?.removeEventListener("abort", onParent);
   }
+}
+
+/** A signal that aborts when any of the given signals aborts (AbortSignal.any, with a fallback for older Node). */
+export function anySignal(signals: AbortSignal[]): AbortSignal {
+  const any = (AbortSignal as unknown as { any?: (s: AbortSignal[]) => AbortSignal }).any;
+  if (typeof any === "function") return any.call(AbortSignal, signals);
+  const ctrl = new AbortController();
+  for (const s of signals) {
+    if (s.aborted) { ctrl.abort(s.reason); break; }
+    s.addEventListener("abort", () => ctrl.abort(s.reason), { once: true });
+  }
+  return ctrl.signal;
 }
 
 export const MINUTE = 60_000;

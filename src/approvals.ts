@@ -9,11 +9,11 @@ import { createHmac, createPublicKey, sign as cryptoSign, verify as cryptoVerify
 import type { ApprovalRecord, ApprovalStore } from "./stores/types.js";
 import type { AuditSink, InjectionScore, Level, Run, ToolCall } from "./types.js";
 import { redactDeep, redactText } from "./redact.js";
+import { callHash, MINUTE, randomId, safeEqual, ToolStoppedError, ToolTimeoutError } from "./util.js";
 
 /** Longest approval card text. Anything longer is cut with a visible marker. */
 export const MAX_SUMMARY = 2000;
 const cutSummary = (t: string) => (t.length <= MAX_SUMMARY ? t : `${t.slice(0, MAX_SUMMARY)} [+${t.length - MAX_SUMMARY} more characters not shown: open the full request before approving]`);
-import { callHash, MINUTE, randomId, safeEqual } from "./util.js";
 
 /** What the approval screen sends back. */
 export interface ApprovalAnswer {
@@ -267,10 +267,10 @@ export class Approvals {
       result = await execute(moved);
     } catch (e) {
       const error = (e as Error)?.message ?? String(e);
-      if ((e as { timedOut?: boolean })?.timedOut) {
+      if (e instanceof ToolTimeoutError || e instanceof ToolStoppedError) {
         // It may have done its work: never "failed", which would invite a second try.
         await this.store.transition(moved.id, ["running"], "unknown", { error: redactText(error).text }).catch(() => null);
-        await this.log({ ...base, at: this.now(), outcome: "failed", reason: "timed out; may or may not have run" });
+        await this.log({ ...base, at: this.now(), outcome: "unknown", reason: e instanceof ToolTimeoutError ? "timed out; may or may not have run" : "stopped; may or may not have run" });
         return { ok: false, status: "unknown", error };
       }
       await this.store.transition(moved.id, ["running"], "failed", { error: redactText(error.slice(0, 2000)).text }).catch(() => null);

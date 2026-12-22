@@ -16,7 +16,7 @@ import { redactDeep, type RedactionCounts } from "./redact.js";
 import { memoryStores } from "./stores/memory.js";
 import type { ApprovalRecord, Stores } from "./stores/types.js";
 import type { AuditEvent, AuditSink, BudgetLimits, Decision, InjectionScore, Run, TaintState, ToolCall } from "./types.js";
-import { randomId, ToolTimeoutError, withTimeout } from "./util.js";
+import { MAX_TIMER_MS, randomId, ToolStoppedError, ToolTimeoutError, withTimeout } from "./util.js";
 
 export interface ToolContext {
   run: Run | null;
@@ -75,7 +75,7 @@ export type GuardedResult<R = unknown> =
   | { status: "ok"; output: R; tainted: boolean }
   | { status: "needs_approval"; approvalId: string; reason: string; injection: InjectionScore | null }
   | { status: "blocked"; code: string; reason: string }
-  | { status: "error"; error: string; timedOut?: boolean };
+  | { status: "error"; error: string; timedOut?: boolean; stopped?: boolean };
 
 /** What to hand back to the model for a result that is not "ok". */
 export function toModel(r: GuardedResult): unknown {
@@ -301,6 +301,7 @@ export class Guard {
   private timeoutFor(tool: string): number {
     const own = this.policy.tool(tool)?.timeoutMs;
     const t = own ?? this.opts.toolTimeoutMs ?? 120_000;
+    if (t === Infinity || (Number.isFinite(t) && t > MAX_TIMER_MS)) return Infinity;   // "no limit"
     return Number.isFinite(t) && t > 0 ? t : 120_000;
   }
 
@@ -310,11 +311,13 @@ export class Guard {
     if (d.action === "approve") return { status: "needs_approval", approvalId: d.approvalId, reason: d.reason, injection: d.injection };
     let raw: unknown;
     try {
-      raw = await withTimeout(this.timeoutFor(call.tool), run.signal, async (signal) => drain(await exec(call.args, signal)));
+      raw = await withTimeout(this.timeoutFor(call.tool), run.signal, async (signal) => drain(await exec(call.args, signal), signal));
     } catch (e) {
-      if (e instanceof ToolTimeoutError) {
-        await this.audit(run, { tool: call.tool, outcome: "failed", reason: "timed out" });
-        return { status: "error", error: e.message, timedOut: true };
+      if (e instanceof ToolTimeoutError || e instanceof ToolStoppedError) {
+        // Its result was never seen: a tool that reads outside text may still have brought some in, so fail closed.
+        if (this.policy.isTaintSource(call.tool)) this.failSafe(run, call);
+        await this.audit(run, { tool: call.tool, outcome: "unknown", reason: e instanceof ToolTimeoutError ? "timed out" : "stopped" });
+        return e instanceof ToolTimeoutError ? { status: "error", error: e.message, timedOut: true } : { status: "error", error: e.message, stopped: true };
       }
       const msg = String((e as Error)?.message ?? e).slice(0, 2000);
       // An error from an outside-data tool can quote outside text, so it taints like a result would.
@@ -374,7 +377,8 @@ export class Guard {
       tool = rec.tool;
       const ex = (typeof executors === "function" ? executors(rec.tool) : Object.prototype.hasOwnProperty.call(executors, rec.tool) ? executors[rec.tool] : undefined) ?? this.defs.get(rec.tool)?.run;
       if (!ex) throw new Error(`no executor for ${rec.tool}`);
-      return withTimeout(this.timeoutFor(rec.tool), undefined, async (signal) => drain(await ex(rec.args, { run: null, requester: rec.requester, agent: rec.agent, approvalId: rec.id, signal })));
+      // Approved calls have no run: the guard's own signal lets the kill switch stop them too.
+      return withTimeout(this.timeoutFor(rec.tool), this.approvedCtrl.signal, async (signal) => drain(await ex(rec.args, { run: null, requester: rec.requester, agent: rec.agent, approvalId: rec.id, signal }), signal));
     });
     if (!(r.ok && r.status === "executed")) return r;
     const tainted = this.policy.taints(tool, r.result);
@@ -388,6 +392,7 @@ export class Guard {
   // ---------- kill switch ----------
 
   private killHandlers: (() => unknown)[] = [];
+  private approvedCtrl = new AbortController();
 
   /** Adds something to do when the kill switch is pulled (stop a queue, revoke tokens). */
   onKill(fn: () => unknown): void {
@@ -406,6 +411,8 @@ export class Guard {
       void this.audit(run, { tool: "*", outcome: "killed" });
     }
     this.active.clear();
+    this.approvedCtrl.abort(new Error("kill switch"));
+    this.approvedCtrl = new AbortController();
     const storeErrors: string[] = [];
     const [killed, expired, revoked] = await Promise.allSettled([
       this.stores.kill.setKilled(true),
@@ -433,10 +440,12 @@ export class Guard {
 
 /** Collects a streamed tool result (an async generator) into an array, so it can be checked and redacted like any
  *  other. At most 1,000 pieces; if there were more, the last item is "[truncated]". */
-async function drain(v: unknown): Promise<unknown> {
+async function drain(v: unknown, signal?: AbortSignal): Promise<unknown> {
   if (v === null || typeof v !== "object" || typeof (v as AsyncIterable<unknown>)[Symbol.asyncIterator] !== "function") return v;
   const parts: unknown[] = [];
+  // Breaking out of for-await calls the generator's return(), so a stopped or timed-out stream is closed, not left running.
   for await (const p of v as AsyncIterable<unknown>) {
+    if (signal?.aborted) break;
     if (parts.length >= 1000) { parts.push("[truncated]"); break; }
     parts.push(p);
   }

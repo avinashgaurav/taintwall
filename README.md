@@ -35,7 +35,7 @@ taintwall came out of [Nat](#where-it-comes-from), a personal voice agent with a
 npm install taintwall
 ```
 
-Node 20.3 or later.
+Node 20 or later.
 
 ## Quick start
 
@@ -195,7 +195,7 @@ A tool that hangs would hold its run, because calls in one run go one at a time.
 createGuard({ toolTimeoutMs: 30_000, tools: [defineTool({ name: "crawl", level: "read", timeoutMs: 120_000, run: crawl })] });
 ```
 
-The tool gets an `AbortSignal` (`ctx.signal` in `defineTool`, the second argument of an `exec` function). It fires on the time limit, the kill switch, or the end of the run. Listen to it to really stop the work. A call that times out returns `{ status: "error", timedOut: true }` and says it may or may not have finished. An approved call that times out is marked "unknown", never "failed", so nobody retries it blindly.
+The tool gets an `AbortSignal` (`ctx.signal` in `defineTool`, the second argument of an `exec` function). It fires on the time limit, the kill switch, or the end of the run, and for approved calls on the time limit or the kill switch. **Stopping is cooperative:** a tool that ignores the signal keeps working in the background, and the next call in the run goes ahead. A call that times out returns `{ status: "error", timedOut: true }`, one that is stopped returns `stopped: true`, and both say it may or may not have finished. If the tool reads outside text, the run is treated as tainted, since its result was never seen. An approved call that times out or is stopped is marked "unknown", never "failed", so nobody retries it blindly. `Infinity` (or anything over about 24 days) means no limit.
 
 ## Path rules
 
