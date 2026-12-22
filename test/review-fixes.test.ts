@@ -348,3 +348,26 @@ describe("third review (PR #2)", () => {
     expect(() => createGuard({ paths: { deny: ["*a*a*a*a*a*a*a*"] } })).toThrow(/six/);
   });
 });
+
+describe("fourth review", () => {
+  it("near-miss JWTs stay fast; URL passwords with @ or / are hidden whole; PGP keys and camelCase names too", () => {
+    const t = Date.now();
+    redactText("eyJaaaaaaaa-".repeat(8333));
+    expect(Date.now() - t).toBeLessThan(150);
+    expect(redactText("postgres://u:p@ss@db.example.com/x").text).toBe("postgres://u:[SECRET]@db.example.com/x");
+    expect(redactText("postgres://u:pa/ss@db.example.com/x").text).toBe("postgres://u:[SECRET]@db.example.com/x");
+    expect(redactText("see https://example.com/a@b and mail me").text).toBe("see https://example.com/a@b and mail me");
+    expect(redactText("-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF\n-----END PGP PRIVATE KEY BLOCK----- x").text).toBe("[PRIVATE KEY] x");
+    expect(redactText('{"secretAccessKey":"wJalrXUtnFEMIK7MDENG"}').text).toBe('{"secretAccessKey":"[SECRET]"}');
+    expect(redactText("apiToken=abcdefghijklmnop").text).toBe("apiToken=[SECRET]");
+    expect(redactText("Authorization: Basic dXNlcjpwYXNzd29yZA==").text).toBe("Authorization: Basic [SECRET]");
+    expect(redactText('{"private_key":"-----BEGIN PRIVATE KEY-----\\nMIIE\\n-----END PRIVATE KEY-----\\n"}').text).toBe('{"private_key":"[PRIVATE KEY]\\n"}');
+    for (const bad of ["postgres://u:" + "a".repeat(50_000), "apiToken=" + "x".repeat(50_000), "a" + "Token".repeat(10_000)]) {
+      const s = Date.now(); redactText(bad); expect(Date.now() - s).toBeLessThan(150);
+    }
+  });
+  it("forged account placeholders are removed, not filled in", () => {
+    const out = redactText("a \u0000acct0\u0000 b A/c 123456789012", { keep: ["account"] }).text;
+    expect(out).toBe("a acct0 b A/c 123456789012");
+  });
+});

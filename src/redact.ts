@@ -80,14 +80,14 @@ const PAN_ONE = /(?<![A-Za-z0-9])[A-Z]{3}[ABCFGHLJPTK][A-Z]\d{4}[A-Z](?![A-Za-z0
 const IFSC_ONE = /(?<![A-Za-z0-9])[A-Z]{4}0[A-Z0-9]{6}(?![A-Za-z0-9])/i;
 
 // Secrets that can sit in notes and documents.
-const PEM_BEGIN = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----/g;
-const PEM_END = /-----END [A-Z ]{0,40}PRIVATE KEY-----/y;
+const PEM_BEGIN = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----/g;
+const PEM_END = /-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----/y;
 
 /** Hides every private key from its BEGIN line to its END line, whatever is in between: plain, JSON-escaped ("\\n"),
  *  or the older encrypted form with Proc-Type and DEK-Info lines. A key with no END line is hidden to the end of the
  *  text. One pass, linear in the text length. */
 function hidePrivateKeys(s: string): { text: string; count: number } {
-  if (!s.includes("PRIVATE KEY-----")) return { text: s, count: 0 };
+  if (!s.includes("PRIVATE KEY")) return { text: s, count: 0 };
   let out = "", last = 0, count = 0;
   PEM_BEGIN.lastIndex = 0;
   for (let m = PEM_BEGIN.exec(s); m; m = PEM_BEGIN.exec(s)) {
@@ -110,11 +110,16 @@ function hidePrivateKeys(s: string): { text: string; count: number } {
 
 const BEARER = /\b(authorization\s{0,3}[:=]\s{0,3})?bearer\s{1,3}[A-Za-z0-9._~+/=-]{16,}/gi;
 // The key name may have a prefix ("AWS_SECRET_ACCESS_KEY=", "DB_PASSWORD:", "x-api-key:").
-const ASSIGNED = /(?<![A-Za-z0-9])((?:[A-Za-z0-9]{1,40}[_-]){0,4}(?:pass(?:word|wd|phrase)?|pwd|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key)(?:[_-][A-Za-z0-9]{1,40}){0,3})(["']?\s{0,3}[:=]\s{0,3}["']?)[^\s"',;]{8,}/gi;
+const ASSIGNED = /(?<![A-Za-z0-9])((?:[A-Za-z0-9]{1,40}[_-]){0,4}(?:pass(?:word|wd|phrase)?|pwd|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key)(?:[_-][A-Za-z0-9]{1,40}){0,3})(["']?\s{0,3}[:=]\s{0,3}["']?)(?!\[)[^\s"',;]{8,}/gi;
+// camelCase names: secretAccessKey, apiToken, dbPassword, clientSecret.
+const ASSIGNED_CAMEL = /(?<![A-Za-z0-9])([a-z][a-z0-9]{0,30}(?:Secret|Token|Password|Passwd|ApiKey|AccessKey|PrivateKey|AuthKey)[A-Za-z0-9]{0,30}|secret[A-Z][A-Za-z0-9]{0,40})(["']?\s{0,3}[:=]\s{0,3}["']?)(?!\[)[^\s"',;]{8,}/g;
+const BASIC_AUTH = /\b(authorization\s{0,3}[:=]\s{0,3})basic\s{1,3}[A-Za-z0-9+/=]{8,}/gi;
 // A password inside a web address: postgres://user:pass@host, https://u:p@site.
-const URL_CREDS = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:/@]{1,100}:)[^\s@/]{1,200}@/gi;
+// The password runs to the last "@" before the host, so one containing "@" or "/" is hidden whole.
+const URL_CREDS = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:/@]{1,100}:)[^\s]{1,200}@(?=[^\s@]*(?:[\s"'<>]|$))/gi;
 // JSON Web Tokens (three base64url parts, the first starting with {" ).
-const JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
+// Each part is bounded and a match cannot start after a "-", so a long run of near-misses stays linear.
+const JWT = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{8,4000}/g;
 const KNOWN_KEYS = /\b(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{20,})\b/g;
 
 /** Hides private keys, bearer tokens, `password: ...` style assignments and well-known API key shapes. */
@@ -126,6 +131,8 @@ export function redactSecrets(input: string): { text: string; count: number } {
     .replace(JWT, () => { n++; return "[SECRET]"; })
     .replace(BEARER, (_m, pre?: string) => { n++; return `${pre ?? ""}Bearer [SECRET]`; })
     .replace(ASSIGNED, (_m, k: string, sep: string) => { n++; return `${k}${sep}[SECRET]`; })
+    .replace(ASSIGNED_CAMEL, (_m, k: string, sep: string) => { n++; return `${k}${sep}[SECRET]`; })
+    .replace(BASIC_AUTH, (_m, pre: string) => { n++; return `${pre}Basic [SECRET]`; })
     .replace(KNOWN_KEYS, () => { n++; return "[SECRET]"; });
   return { text: s, count: n };
 }
@@ -158,7 +165,8 @@ export function redactText(input: string, opts: RedactOptions = {}): { text: str
   const keep = new Set(opts.keep ?? []);
   const counts: RedactionCounts = {};
   const bump = (k: RedactionKind) => { counts[k] = (counts[k] ?? 0) + 1; };
-  let s = String(input ?? "");
+  // NUL never belongs in text, and removing it keeps the account placeholders below from being forged.
+  let s = String(input ?? "").replace(/\u0000/g, "");
   if (!s) return { text: s, counts };
   if (s.length > MAX_REDACT_LEN) s = `${s.slice(0, MAX_REDACT_LEN)} [truncated]`;
   // Secrets first, so their digits are never mistaken for anything else.
