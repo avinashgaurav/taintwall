@@ -27,6 +27,9 @@ describe("redaction (India-first)", () => {
   it("UPI ids of known handles, but not ordinary email", () => {
     expect(redactText("pay avi@okhdfcbank now").text).toBe("pay [UPI] now");
     expect(redactText("mail avi@example.com").text).toBe("mail avi@example.com");
+    expect(redactText("from kyc@sbi-secure-update.com").text).toBe("from kyc@sbi-secure-update.com");
+    expect(redactText("to a@ybl.example.com").text).toBe("to a@ybl.example.com");
+    expect(redactText("upi: avi@ybl.").text).toBe("upi: [UPI].");
   });
   it("one-time codes near code words", () => {
     expect(redactText("Your OTP is 482193").text).toBe("Your OTP is [code hidden]");

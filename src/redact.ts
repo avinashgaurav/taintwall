@@ -63,12 +63,13 @@ export function verhoeff(digits: string): boolean {
 
 // ---------- patterns ----------
 
-// UPI handles of the main payment apps and banks. A handle outside this list is treated as an email address.
+// UPI handles of the main payment apps and banks. A handle outside this list is treated as an email address, and so is
+// a known handle that continues as a domain (kyc@sbi-secure.com, a@ybl.example.com).
 const UPI_HANDLES = ["okaxis", "okhdfcbank", "oksbi", "okicici", "ybl", "ibl", "axl", "paytm", "upi", "apl", "yapl", "ptyes", "ptaxis",
   "pthdfc", "ptsbi", "ikwik", "freecharge", "kotak", "kmbl", "icici", "hdfcbank", "sbi", "axisbank", "axisb", "pnb", "boi", "barodampay",
   "unionbank", "cnrb", "idfcbank", "indus", "yesbank", "fbl", "federal", "rbl", "aubank", "jupiteraxis", "fam", "slice", "waaxis",
   "wahdfcbank", "wasbi", "waicici", "naviaxis", "abfspay", "postbank", "dbs", "hsbc", "sc", "citi", "idbi", "jio", "airtel", "mbk"];
-const UPI = new RegExp(`(?<![A-Za-z0-9._-])[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}@(?:${UPI_HANDLES.join("|")})\\b(?![.@][a-zA-Z])`, "gi");
+const UPI = new RegExp(`(?<![A-Za-z0-9._-])[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}@(?:${UPI_HANDLES.join("|")})\\b(?![.@-][a-zA-Z0-9])`, "gi");
 // PAN and IFSC, any case (transcribed speech is often lower case).
 const PAN = /(?<![A-Za-z0-9])[A-Z]{3}[ABCFGHLJPTK][A-Z]\d{4}[A-Z](?![A-Za-z0-9])/gi;
 const IFSC = /(?<![A-Za-z0-9])[A-Z]{4}0[A-Z0-9]{6}(?![A-Za-z0-9])/gi;

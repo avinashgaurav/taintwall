@@ -1,0 +1,307 @@
+# taintwall
+
+A safety layer between an AI agent and its tools.
+
+For every tool call, taintwall decides one of three things: **allow it**, **ask a person**, or **block it**. After each call it records what the agent has read and hides sensitive numbers before the result goes back to the model.
+
+The core idea is **taint gating**. Once your agent reads text written by someone else (an email, a web page, a ticket), that run is marked "tainted". From then on, anything that could send data out or change something lasting needs a person's approval, whatever the model says. A hidden instruction in an email can still fool the model, but it can no longer act on its own.
+
+taintwall came out of [Nat](#where-it-comes-from), a personal voice agent with access to mail, calendar and money. It is plain TypeScript with one runtime dependency (`undici`, for safe fetch).
+
+## What's in it
+
+| Part | What it does |
+|---|---|
+| **Taint gating** | Marks a run tainted after it reads outside text, then sends risky tools for approval. Helpers share their parent's taint. |
+| **Approvals** | A risky call waits for a person. The answer must carry a hash of the exact tool and arguments, plus a proof checked by your approver. The stored call runs at most once. |
+| **Approver plug-in point** | Bring your own check: a device key, an HMAC from your Slack handler, a voice check, or several together with `allOf()`. |
+| **Injection score** | A 0 to 1 risk score with plain reasons ("asks to hide something from you"), shown on the approval card. A warning only: it never unlocks anything. |
+| **Rate limits** | Caps per tool, per group of tools, for approval requests, and for all calls. |
+| **Run budgets** | Limits on tool calls, helper depth, agent-to-agent hops, tokens and time, with a ledger per run. |
+| **Path rules** | Stops coding agents from touching protected files (tests, CI, `.env`). Refuses `../` escapes. |
+| **Redaction (India-first)** | Hides card numbers, Aadhaar and VID, PAN, UPI IDs, IFSC, bank accounts, one-time codes and secrets (API keys, tokens, private keys) before they reach the model. Every pattern stays fast on hostile input. |
+| **Safe fetch** | Fetches public pages without reaching private networks (cloud metadata, localhost, LAN), with DNS pinning and redirect checks. |
+| **Audit log** | Every line records who asked and which agent acted. Arguments are left out unless you turn them on, and are redacted when included. |
+| **Egress log** | A daily count of what left your system and what was redacted. Counts only, never content. |
+| **Kill switch** | One call stops every run, expires waiting approvals, revokes devices and runs your own clean-up. |
+| **Field encryption** | AES-256-GCM sealing for database columns, key rotation and blind indexes. You bring the keys. |
+| **Device keys** | Only signed, registered devices can send requests or approvals. Stops replays. |
+| **Stores** | In memory (default) or Postgres (`taintwall/postgres`). Or write your own. |
+| **Adapters** | Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini. |
+
+## Install
+
+```bash
+npm install taintwall
+```
+
+Node 20 or later.
+
+## Quick start
+
+```ts
+import { createGuard, defineTool, hmacApprover } from "taintwall";
+
+const guard = createGuard({
+  tools: [
+    defineTool({ name: "read_inbox", level: "read", taints: true, run: readInbox }),
+    defineTool({ name: "save_note", level: "write", run: saveNote }),
+    defineTool({ name: "send_email", level: "critical", summarize: (a) => `Email ${a.to}`, run: sendEmail }),
+  ],
+  approvals: { approver: hmacApprover({ "user-1": process.env.APPROVAL_SECRET! }) },
+});
+
+// One run per agent turn.
+const run = guard.startRun({ requester: "user-1", agent: "assistant", userText: "summarise my inbox" });
+
+await guard.run(run, "read_inbox", {});            // ok, and the run is now tainted
+await guard.run(run, "save_note", { text: "..." }); // needs_approval: the run has read outside text
+await guard.run(run, "send_email", { to: "x" });    // needs_approval: always
+
+guard.endRun(run);
+```
+
+Each call returns one of:
+
+```ts
+{ status: "ok", output, tainted }
+{ status: "needs_approval", approvalId, reason, injection }
+{ status: "blocked", code, reason }
+{ status: "error", error }
+```
+
+Use `toModel(result)` to turn it into something you can hand back to the model.
+
+### Levels
+
+- **read**: runs freely.
+- **write**: runs and is logged. Needs approval once the run is tainted, unless you mark it `safeWhenTainted` (it can't send data out or plant anything, like starting a timer).
+- **critical**: never runs on its own. It always waits for a person.
+
+A tool that isn't in your policy is treated as **critical**. You can change that with `policy.defaultLevel`.
+
+## Approvals
+
+Your app shows the waiting requests to a person, then sends back their answer.
+
+```ts
+const waiting = await guard.pending();
+// [{ id, tool, args, summary, callHash, requester, agent, tainted, injection, ... }]
+
+// On the approval screen, sign the answer. With hmacApprover, your server signs after it has checked the user:
+import { signAnswerHmac } from "taintwall";
+const answer = { approvalId: req.id, callHash: req.callHash, approve: true, approver: "user-1", at: Date.now() };
+const proof = signAnswerHmac(answer, process.env.APPROVAL_SECRET!);
+
+const result = await guard.decide({ ...answer, proof });
+// { ok: true, status: "executed", result } or { ok: true, status: "denied" } or { ok: false, code, error }
+```
+
+What `decide` checks:
+
+1. The request exists and is still waiting (30 minutes by default).
+2. `callHash` matches the stored call exactly. If the arguments changed after the person looked, nothing runs.
+3. The answer is recent (5 minutes by default).
+4. Your approver accepts the proof.
+5. The request moves from "pending" to "running" in one step, so the same answer can never run it twice.
+
+Then it runs **the stored call**, not anything the model sends later.
+
+If no approver is set up, nothing can be approved. That's on purpose. For local development only, you can pass `allowUnverified: true`.
+
+### The approver plug-in point
+
+An approver is anything with a name and a `verify` function:
+
+```ts
+interface Approver {
+  name: string;
+  verify(answer, request): boolean | Promise<boolean>;
+}
+```
+
+Built in:
+
+- `hmacApprover(secrets)`: a shared secret per approver.
+- `signatureApprover(lookupPublicKey)`: Ed25519 or P-256 signatures, for example from a phone key that needs a fingerprint.
+- `deviceApprover(guard.devices)`: signatures from a registered device's approval key.
+- `allOf(a, b)` and `anyOf(a, b)`: combine them. Each one reads its own part of the proof.
+
+Example: a phone signature **and** a voice check.
+
+```ts
+const voiceCheck: Approver = {
+  name: "voice",
+  verify: async (answer) => myVoiceService.check(answer.approver, answer.proof),
+};
+
+createGuard({ approvals: { approver: allOf(deviceApprover(devices), voiceCheck) } });
+
+// The answer then carries one proof per approver:
+guard.decide({ ...answer, proof: { device: phoneSignature, voice: voiceToken } });
+```
+
+## Taint rules
+
+```ts
+createGuard({
+  policy: {
+    tools: {
+      read_inbox: { level: "read", taints: true },
+      search_web: { level: "read", taints: true },
+      open_url: { level: "write", urlArgs: ["url"] },
+      start_timer: { level: "write", safeWhenTainted: true },
+      pay: { level: (args) => (args.amount > 0 ? "critical" : "read") },
+    },
+    // Every connector's output is outside text, and every connector call is sensitive once tainted:
+    isTaintSource: (name) => name.startsWith("mcp_"),
+    sensitiveWhenTainted: (name) => name.startsWith("mcp_"),
+  },
+});
+```
+
+- An empty result (`null`, `[]`, `""`) does not taint the run: nothing from outside reached the model.
+- An error from a tool that reads outside text also taints the run, because error messages can quote that text.
+- `urlArgs`: opening or fetching a web address needs approval when the address could carry data out (a query, a fragment, a login part) or when the user didn't name the site themselves in `userText`.
+- Calls in one run go one at a time, even when the model asks for several at once. Otherwise a write could be checked before a parallel read had tainted the run.
+
+## Run budgets
+
+```ts
+createGuard({ budget: { maxSteps: 50, maxDepth: 3, maxHops: 20, maxDurationMs: 30 * 60_000, maxTokens: 2_000_000 },
+  onBudgetExceeded: (run, reason) => alert(reason) });
+
+const helper = guard.childRun(run, "researcher"); // shares taint, ledger and clock; one level deeper
+guard.hop(run);                                   // count a message between agents
+await guard.recordTokens(run, usage.inputTokens, usage.outputTokens);
+run.ledger;                                       // { steps, hops, inputTokens, outputTokens }
+```
+
+The numbers above are the defaults.
+
+## Path rules
+
+```ts
+createGuard({
+  tools: [defineTool({ name: "write_file", level: "write", pathArgs: ["path"], run: writeFile })],
+  paths: { root: "/work/repo", allow: ["src/**", "docs/**"], deny: ["test/**", ".github/**", "**/*.env"] },
+});
+```
+
+Paths are resolved against `root` first, so `../` and absolute paths outside it are refused. `deny` wins over `allow`.
+
+## Rate limits
+
+```ts
+createGuard({
+  rateLimits: {
+    approvals: { n: 10, per: "hour" },                    // default
+    perTool: { search_web: { n: 100, per: "day" } },
+    groups: { email: { tools: ["gmail_draft", "outlook_draft"], limit: { n: 5, per: "hour" } } },
+    allCalls: { n: 500, per: "hour" },
+  },
+});
+```
+
+A refused call is not counted. An approval request that matches one already waiting reuses it and isn't counted again.
+
+## Redaction
+
+On by default for every tool result. Use it directly too:
+
+```ts
+import { redactText, redactDeep } from "taintwall";
+
+redactText("Pay to avi@okhdfcbank, PAN ABCPE1234F, card 4111 1111 1111 1111").text;
+// "Pay to [UPI], PAN [PAN], card [CARD]"
+
+redactDeep({ card_number: "4111111111111111", name: "Avi" });
+// { card_number: "[CARD]", name: "Avi" }
+```
+
+Phone numbers, order IDs, PNRs and amounts are kept. Card numbers must pass the Luhn check, and Aadhaar numbers must pass the Verhoeff check, so ordinary numbers aren't hidden by mistake. Turn it off with `redactOutputs: false`.
+
+## Safe fetch
+
+```ts
+import { safeFetchText, guardedFetch } from "taintwall/fetch";
+
+const page = await safeFetchText("https://example.com/pricing");   // throws for private addresses
+const mcp = new SomeClient({ fetch: guardedFetch });                // public HTTPS only, no redirects
+```
+
+## Adapters
+
+```ts
+// Vercel AI SDK
+import { guardVercelTools } from "taintwall/adapters/vercel-ai";
+await generateText({ model, tools: guardVercelTools(guard, run, tools), prompt });
+
+// Claude Tool Runner
+import { guardClaudeTools } from "taintwall/adapters/claude";
+await client.beta.messages.toolRunner({ model, messages, tools: guardClaudeTools(guard, run, tools) });
+
+// Claude, your own loop
+import { claudeToolResult } from "taintwall/adapters/claude";
+const result = await claudeToolResult(guard, run, toolUseBlock, handlers);
+
+// Gemini
+import { geminiFunctionResponses } from "taintwall/adapters/gemini";
+const parts = await geminiFunctionResponses(guard, run, response.functionCalls ?? [], handlers);
+```
+
+For any other framework, use `guard.check(run, call)` before the tool and `guard.observe(run, call, output)` after, or `guard.hooks(run)`.
+
+## Postgres
+
+```ts
+import { Pool } from "pg";
+import { postgresStores, migrate } from "taintwall/postgres";
+
+const sql = new Pool({ connectionString: process.env.DATABASE_URL });
+await migrate(sql); // or run schema.sql
+const guard = createGuard({ stores: postgresStores(sql), ... });
+```
+
+Use a shared store whenever you run more than one server. The kill switch, approvals and rate limits then work across all of them.
+
+## Kill switch
+
+```ts
+guard.onKill(() => queue.pause());
+await guard.kill();   // { expiredApprovals, abortedRuns, revokedDevices, handlersFailed }
+await guard.revive(); // revoked devices stay revoked
+```
+
+## Field encryption and device keys
+
+```ts
+import { Sealer, newKey } from "taintwall";
+const sealer = new Sealer({ keys: { "1": process.env.DATA_KEY_1! }, blindKey: process.env.BLIND_KEY! });
+const stored = sealer.seal("users.phone", "+91 98765 43210");
+sealer.open("users.phone", stored);
+```
+
+```ts
+await guard.devices.register({ id: "phone-1", name: "My phone", publicJwk, approveJwk });
+const device = await guard.devices.verify({ deviceId, timestamp, method, path, body, signature });
+```
+
+## What taintwall does not do
+
+- **It is not a classifier.** The injection score is a set of patterns that warn the approver. The protection comes from taint gating and approvals, not from detecting attacks.
+- **It doesn't build your approval screen.** You show `guard.pending()` to a person on your phone app, Slack or web page, and send back a signed answer.
+- **It doesn't make a "read" tool safe.** If a read tool can send data out (a search query to a third party), mark it `sensitiveWhenTainted` or make it `write`.
+- **It trusts your tool levels.** A tool marked "read" that actually sends email will run freely.
+
+## Status
+
+Version 0.1. Every module has tests (`npm test`). An [AgentDojo](https://github.com/ethz-spylab/agentdojo) benchmark run is planned, so the protection can be measured against a standard set of attacks.
+
+## Where it comes from
+
+taintwall is pulled out of Nat, a private voice agent that reads mail, calendar, bank texts and health data, and was built with these protections from the start. The ideas behind taint gating also appear in Google DeepMind's [CaMeL](https://arxiv.org/abs/2503.18813) research. The run budgets and path rules follow lessons the AWS software factory teams shared in public.
+
+## License
+
+MIT
