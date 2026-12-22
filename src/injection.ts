@@ -1,7 +1,7 @@
 // Prompt-injection score for approval cards. When a run has read outside text (an email, a web page, a file) and then
 // asks for something that needs approval, the card shows how suspicious that outside text looked, with the top
 // reasons. This is a warning for the person approving only: it NEVER lowers or skips any gate. Taint gating and the
-// approval still apply whatever the score is. Ported from Nat (lib/injection.ts).
+// approval still apply whatever the score is. Ported from Nat.
 import type { InjectionScore } from "./types.js";
 
 export interface InjectionOptions {

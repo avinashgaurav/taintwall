@@ -1,7 +1,7 @@
 // Device keys: only signed, approved devices can send commands or approvals. Each device keeps its private key in its
 // own secure hardware (or a non-extractable browser key); the server checks the signature, the time window and that
 // the same signed request was never seen before, so a captured request cannot be replayed. A device can have a
-// second key just for approvals (on a phone, one that needs a fingerprint). Ported from Nat (lib/auth.ts).
+// second key just for approvals (on a phone, one that needs a fingerprint). Ported from Nat.
 import type { Approver } from "./approvals.js";
 import { canonicalAnswer, verifySignature } from "./approvals.js";
 import type { DeviceRecord, DeviceStore } from "./stores/types.js";

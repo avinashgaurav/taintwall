@@ -7,7 +7,7 @@
 //
 // Every pattern is linear-time on hostile input: no two adjacent quantifiers can match the same characters without a
 // bound, and every string is capped before matching. test/redact.test.ts runs each one against 50,000 characters of
-// adversarial filler. Ported from Nat (lib/redactCore.mjs).
+// adversarial filler. Ported from Nat.
 
 export type RedactionKind = "secret" | "otp" | "card" | "aadhaar" | "pan" | "ifsc" | "upi" | "account";
 export type RedactionCounts = Partial<Record<RedactionKind, number>>;
