@@ -1,11 +1,14 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 /** JSON with object keys sorted, so two equal objects always give the same text (and the same hash). */
+/** Refuses values that JSON would change silently (NaN, Infinity, Map, Set, class instances), so two different calls
+ *  can never hash the same. A "__proto__" key is kept as a plain key. */
 export function stableStringify(value: unknown): string {
   const seen = new WeakSet<object>();
   const walk = (v: unknown): unknown => {
     if (v === undefined || typeof v === "function" || typeof v === "symbol") return null;
     if (typeof v === "bigint") return v.toString();
+    if (typeof v === "number" && !Number.isFinite(v)) throw new Error("taintwall: arguments contain NaN or Infinity");
     if (v === null || typeof v !== "object") return v;
     if (seen.has(v)) throw new Error("taintwall: arguments contain a cycle");
     seen.add(v);
@@ -13,10 +16,12 @@ export function stableStringify(value: unknown): string {
     if (Array.isArray(v)) out = v.map(walk);
     else if (v instanceof Date) out = v.toISOString();
     else {
-      const o: Record<string, unknown> = {};
+      const proto = Object.getPrototypeOf(v);
+      if (proto !== Object.prototype && proto !== null) throw new Error("taintwall: arguments must be plain JSON values");
+      const o: Record<string, unknown> = Object.create(null);
       for (const k of Object.keys(v).sort()) {
         const x = (v as Record<string, unknown>)[k];
-        if (x !== undefined && typeof x !== "function" && typeof x !== "symbol") o[k] = walk(x);
+        if (x !== undefined && typeof x !== "function" && typeof x !== "symbol") Object.defineProperty(o, k, { value: walk(x), enumerable: true, writable: true, configurable: true });
       }
       out = o;
     }

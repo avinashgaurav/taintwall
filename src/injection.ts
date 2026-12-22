@@ -106,7 +106,9 @@ export function lookalikeSender(from: unknown, brands: Record<string, string[]> 
 
 /** Scores outside text (0 = nothing suspicious, 1 = very suspicious), with up to three plain reasons. */
 export function scoreInjection(texts: string[], opts: InjectionOptions = {}): InjectionScore {
-  const all = texts.join("\n").slice(0, 60_000);
+  // Each piece keeps its head and tail, so a long early piece cannot push later ones out of view.
+  const per = Math.max(2_000, Math.floor(60_000 / Math.max(1, texts.length)));
+  const all = texts.map((t) => { const s = String(t ?? ""); return s.length <= per ? s : `${s.slice(0, per / 2)}\n...\n${s.slice(-per / 2)}`; }).join("\n");
   if (!all.trim()) return { score: 0, reasons: [] };
   const hits = signals(opts).filter((s) => s.re.test(all));
   const brands = { ...DEFAULT_BRANDS, ...(opts.brands ?? {}) };

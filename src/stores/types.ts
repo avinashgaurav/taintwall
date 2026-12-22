@@ -26,11 +26,13 @@ export interface ApprovalRecord {
 }
 
 export interface ApprovalStore {
-  insert(rec: ApprovalRecord): Promise<void>;
+  /** Adds a record. Returns false (and adds nothing) if a pending record with the same callHash and requester exists. */
+  insert(rec: ApprovalRecord): Promise<boolean>;
   get(id: string): Promise<ApprovalRecord | null>;
-  /** A pending record with this hash created at or after `since`, or null. */
-  findPending(callHash: string, since: number): Promise<ApprovalRecord | null>;
-  countPending(since: number): Promise<number>;
+  /** A pending record for this requester with this hash, created at or after `since`, or null. */
+  findPending(callHash: string, since: number, requester: string): Promise<ApprovalRecord | null>;
+  /** Pending records created at or after `since`, for one requester or (without one) for everyone. */
+  countPending(since: number, requester?: string): Promise<number>;
   /** Keep the worst of what a reused card has seen: tainted if either was, the higher injection score. */
   mergeRisk(id: string, tainted: boolean, injection: InjectionScore | null): Promise<void>;
   /** Moves a record from one of `from` to `to` in one step, only if it was created at or after `createdSince` (when
@@ -74,7 +76,8 @@ export interface DeviceRecord {
 }
 
 export interface DeviceStore {
-  put(device: DeviceRecord): Promise<void>;
+  /** Adds a device. Returns false (and changes nothing) if the id is taken. */
+  insert(device: DeviceRecord): Promise<boolean>;
   get(id: string): Promise<DeviceRecord | null>;
   revoke(id: string, at: number): Promise<boolean>;
   revokeAll(at: number): Promise<number>;

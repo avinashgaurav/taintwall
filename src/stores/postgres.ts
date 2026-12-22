@@ -35,6 +35,7 @@ create table if not exists taintwall_approvals (
   error text
 );
 create index if not exists taintwall_approvals_pending on taintwall_approvals (status, call_hash, created_at);
+create unique index if not exists taintwall_approvals_one_pending on taintwall_approvals (call_hash, requester) where status = 'pending';
 
 create table if not exists taintwall_rate_events (
   id bigserial primary key,
@@ -77,7 +78,8 @@ export async function migrate(sql: SqlClient): Promise<void> {
 }
 
 const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
-const json = (v: unknown) => (typeof v === "string" ? JSON.parse(v) : v ?? null);
+// node-postgres and PGlite already parse jsonb: never parse again (a stored string result would break or change).
+const json = (v: unknown): any => (v === undefined ? null : v);
 
 function row(r: any): ApprovalRecord {
   return {
@@ -90,22 +92,24 @@ function row(r: any): ApprovalRecord {
 export class PgApprovalStore implements ApprovalStore {
   constructor(private readonly sql: SqlClient) {}
   async insert(a: ApprovalRecord) {
-    await this.sql.query(
+    // The partial unique index on pending (call_hash, requester) makes this atomic across servers.
+    const r = await this.sql.query(
       `insert into taintwall_approvals (id, run_id, requester, agent, tool, args, call_hash, summary, level, tainted, injection, status, created_at, decided_at, decided_by, result, error)
-       values ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16::jsonb,$17)`,
+       values ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16::jsonb,$17) on conflict do nothing returning id`,
       [a.id, a.runId, a.requester, a.agent, a.tool, JSON.stringify(a.args ?? null), a.callHash, a.summary, a.level, a.tainted,
         a.injection ? JSON.stringify(a.injection) : null, a.status, a.createdAt, a.decidedAt, a.decidedBy, a.result === null ? null : JSON.stringify(a.result), a.error]);
+    return r.rows.length > 0;
   }
   async get(id: string) {
     const r = await this.sql.query(`select * from taintwall_approvals where id = $1`, [id]);
     return r.rows[0] ? row(r.rows[0]) : null;
   }
-  async findPending(hash: string, since: number) {
-    const r = await this.sql.query(`select * from taintwall_approvals where status = 'pending' and call_hash = $1 and created_at >= $2 order by created_at limit 1`, [hash, since]);
+  async findPending(hash: string, since: number, requester: string) {
+    const r = await this.sql.query(`select * from taintwall_approvals where status = 'pending' and call_hash = $1 and requester = $3 and created_at >= $2 order by created_at limit 1`, [hash, since, requester]);
     return r.rows[0] ? row(r.rows[0]) : null;
   }
-  async countPending(since: number) {
-    const r = await this.sql.query(`select count(*)::int as n from taintwall_approvals where status = 'pending' and created_at >= $1`, [since]);
+  async countPending(since: number, requester?: string) {
+    const r = await this.sql.query(`select count(*)::int as n from taintwall_approvals where status = 'pending' and created_at >= $1 and ($2::text is null or requester = $2::text)`, [since, requester ?? null]);
     return Number(r.rows[0]?.n ?? 0);
   }
   async mergeRisk(id: string, tainted: boolean, injection: ApprovalRecord["injection"]) {
@@ -194,11 +198,12 @@ function deviceRow(r: any): DeviceRecord {
 
 export class PgDeviceStore implements DeviceStore {
   constructor(private readonly sql: SqlClient) {}
-  async put(d: DeviceRecord) {
-    await this.sql.query(
+  async insert(d: DeviceRecord) {
+    const r = await this.sql.query(
       `insert into taintwall_devices (id, name, public_jwk, approve_jwk, created_at, revoked_at) values ($1, $2, $3::jsonb, $4::jsonb, $5, $6)
-       on conflict (id) do update set name = excluded.name, public_jwk = excluded.public_jwk, approve_jwk = excluded.approve_jwk, revoked_at = excluded.revoked_at`,
+       on conflict (id) do nothing returning id`,
       [d.id, d.name, JSON.stringify(d.publicJwk), d.approveJwk ? JSON.stringify(d.approveJwk) : null, d.createdAt, d.revokedAt]);
+    return r.rows.length > 0;
   }
   async get(id: string) {
     const r = await this.sql.query(`select * from taintwall_devices where id = $1`, [id]);

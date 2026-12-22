@@ -61,7 +61,7 @@ describe("postgres stores (PGlite)", () => {
 
   it("devices and replay guard", async () => {
     const s = postgresStores(db).devices;
-    await s.put({ id: "d1", name: "Phone", publicJwk: { kty: "OKP", crv: "Ed25519", x: "abc" }, approveJwk: null, createdAt: 1, revokedAt: null });
+    expect(await s.insert({ id: "d1", name: "Phone", publicJwk: { kty: "OKP", crv: "Ed25519", x: "abc" }, approveJwk: null, createdAt: 1, revokedAt: null })).toBe(true);
     expect((await s.get("d1"))!.publicJwk).toEqual({ kty: "OKP", crv: "Ed25519", x: "abc" });
     expect(await s.remember("k", 1)).toBe(true);
     expect(await s.remember("k", 2)).toBe(false);

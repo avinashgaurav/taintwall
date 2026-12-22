@@ -2,6 +2,9 @@
 // numbers and secrets (API keys, bearer tokens, private keys, `password: ...`) are replaced with typed tokens before
 // text reaches a model. Phone numbers, order ids, PNRs and amounts stay.
 //
+// A single character class with an open-ended quantifier is still linear, so secret values are matched to their end
+// (a 2,000 character token is hidden whole, not just its first part).
+//
 // Every pattern is linear-time on hostile input: no two adjacent quantifiers can match the same characters without a
 // bound, and every string is capped before matching. test/redact.test.ts runs each one against 50,000 characters of
 // adversarial filler. Ported from Nat (lib/redactCore.mjs).
@@ -77,9 +80,9 @@ const PAN_ONE = /(?<![A-Za-z0-9])[A-Z]{3}[ABCFGHLJPTK][A-Z]\d{4}[A-Z](?![A-Za-z0
 const IFSC_ONE = /(?<![A-Za-z0-9])[A-Z]{4}0[A-Z0-9]{6}(?![A-Za-z0-9])/i;
 
 // Secrets that can sit in notes and documents. Every quantifier is bounded.
-const PEM_BLOCK = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]{0,8000}?-----END [A-Z ]{0,40}PRIVATE KEY-----/g;
-const BEARER = /\b(authorization\s{0,3}[:=]\s{0,3})?bearer\s{1,3}[A-Za-z0-9._~+/=-]{16,600}/gi;
-const ASSIGNED = /\b(pass(?:word|wd|phrase)?|pwd|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key)(["']?\s{0,3}[:=]\s{0,3}["']?)[^\s"',;]{8,300}/gi;
+const PEM_BLOCK = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]{0,20000}?-----END [A-Z ]{0,40}PRIVATE KEY-----/g;
+const BEARER = /\b(authorization\s{0,3}[:=]\s{0,3})?bearer\s{1,3}[A-Za-z0-9._~+/=-]{16,}/gi;
+const ASSIGNED = /\b(pass(?:word|wd|phrase)?|pwd|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key)(["']?\s{0,3}[:=]\s{0,3}["']?)[^\s"',;]{8,}/gi;
 const KNOWN_KEYS = /\b(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{30,255}|github_pat_[A-Za-z0-9_]{30,255}|xox[abprs]-[A-Za-z0-9-]{10,200}|sk-[A-Za-z0-9_-]{20,200}|sk_live_[A-Za-z0-9]{16,200}|rk_live_[A-Za-z0-9]{16,200}|glpat-[A-Za-z0-9_-]{20,100})\b/g;
 
 /** Hides private keys, bearer tokens, `password: ...` style assignments and well-known API key shapes. */
@@ -163,7 +166,9 @@ const TOKEN: Record<KeyKind, string> = { card: "[CARD]", account: "[ACCOUNT]", u
 /** Redacts every string inside a JSON-like value (a tool result), keeping its shape. Values under a sensitive key are
  *  redacted whole when they carry 3+ digits or match the identifier. Returns a copy; the input is not changed. */
 export function redactDeep<T>(v: T, counts: RedactionCounts = {}, depth = 0, kindHint: KeyKind | null = null): T {
-  if (depth > 12) return v;
+  // Real API results can nest deeply, so the walk goes 64 levels down. Anything deeper is removed, never passed through
+  // untouched (flattening it to text would miss secrets inside quoted values).
+  if (depth > 64) return (v !== null && typeof v === "object" ? "[nested data removed]" : typeof v === "string" ? redactText(v).text : v) as T;
   if (kindHint && (typeof v === "string" || typeof v === "number" || typeof v === "bigint")) {
     const s = String(v);
     const looks = /\d{3}/.test(s.replace(/[\s-]/g, "")) || (kindHint === "upi" && /@/.test(s)) || (kindHint === "pan" && PAN_ONE.test(s)) || (kindHint === "ifsc" && IFSC_ONE.test(s));

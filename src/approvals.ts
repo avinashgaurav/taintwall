@@ -8,6 +8,7 @@
 import { createHmac, createPublicKey, sign as cryptoSign, verify as cryptoVerify, type KeyObject } from "node:crypto";
 import type { ApprovalRecord, ApprovalStore } from "./stores/types.js";
 import type { AuditSink, InjectionScore, Level, Run, ToolCall } from "./types.js";
+import { redactDeep, redactText } from "./redact.js";
 import { callHash, MINUTE, randomId, safeEqual } from "./util.js";
 
 /** What the approval screen sends back. */
@@ -80,7 +81,7 @@ export function hmacApprover(secrets: Record<string, string | Buffer> | string |
     name,
     verify(answer) {
       const secret = lookup(answer.approver);
-      if (!secret || (typeof secret === "string" && secret.length < 16)) return false;
+      if (!secret || secret.length < 16) return false;   // string characters or Buffer bytes
       return safeEqual(signAnswerHmac(answer, secret), answer.proof);
     },
   };
@@ -132,15 +133,18 @@ export interface ApprovalsOptions {
   approver?: Approver;
   /** A request expires after this long. Default 30 minutes. */
   ttlMs?: number;
-  /** At most this many requests wait at once, so a looping or injected model cannot flood the person. Default 10. */
+  /** At most this many requests wait at once per requester, so a looping or injected model cannot flood the person.
+   *  Default 10. */
   maxPending?: number;
+  /** At most this many requests wait at once across all requesters. Default: no overall cap. */
+  maxPendingTotal?: number;
   /** Key for the call hash (recommended when the store is shared). */
   hashKey?: string | Buffer;
   /** An answer must be at most this old. Default 5 minutes. */
   answerWindowMs?: number;
   /** A run that was approved but never finished is marked "unknown" after this long. Default 5 minutes. */
   stuckAfterMs?: number;
-  /** Only for local development: accept answers without checking a proof. */
+  /** Only for local development: accept answers without checking a proof. Refused when NODE_ENV is "production". */
   allowUnverified?: boolean;
   audit?: AuditSink;
   now?: () => number;
@@ -167,30 +171,46 @@ export class Approvals {
     this.window = opts.answerWindowMs ?? 5 * MINUTE;
     this.stuckAfter = opts.stuckAfterMs ?? 5 * MINUTE;
     this.now = opts.now ?? Date.now;
+    if (opts.allowUnverified && process.env.NODE_ENV === "production") throw new Error("taintwall: allowUnverified cannot be used when NODE_ENV is production");
+  }
+
+  private async log(e: Parameters<AuditSink["write"]>[0]) {
+    try { await this.opts.audit?.write(e); } catch { /* auditing must not break a decision */ }
   }
 
   hashOf(tool: string, args: unknown): string {
     return callHash(tool, args, this.opts.hashKey);
   }
 
-  /** Creates a request, or reuses an identical one that is still waiting (a reused card keeps the worst risk). */
+  /** A waiting request from this requester for the exact same call, or null. */
+  async findReusable(run: Pick<Run, "requester">, call: ToolCall): Promise<ApprovalRecord | null> {
+    return this.store.findPending(this.hashOf(call.tool, call.args), this.now() - this.ttl, run.requester);
+  }
+
+  /** Creates a request, or reuses an identical one from the same requester that is still waiting (a reused card keeps
+   *  the worst risk). Requests are never shared between requesters. */
   async request(run: Run, call: ToolCall, level: Level, summary: string, injection: InjectionScore | null): Promise<RequestResult> {
     const now = this.now();
     const hash = this.hashOf(call.tool, call.args);
     const since = now - this.ttl;
     await this.store.expire(since);
-    const same = await this.store.findPending(hash, since);
-    if (same) {
-      await this.store.mergeRisk(same.id, run.taint.tainted, injection);
-      return { ok: true, id: same.id, callHash: hash, reused: true };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const same = await this.store.findPending(hash, since, run.requester);
+      if (same) {
+        await this.store.mergeRisk(same.id, run.taint.tainted, injection);
+        return { ok: true, id: same.id, callHash: hash, reused: true };
+      }
+      if ((await this.store.countPending(since, run.requester)) >= this.maxPending) return { ok: false, reason: `${this.maxPending} approvals are already waiting; clear them first` };
+      if (this.opts.maxPendingTotal !== undefined && (await this.store.countPending(since)) >= this.opts.maxPendingTotal) return { ok: false, reason: "too many approvals are waiting across all users; try again later" };
+      const rec: ApprovalRecord = {
+        id: randomId(), runId: run.id, requester: run.requester, agent: run.agent, tool: call.tool, args: call.args, callHash: hash,
+        // The card text can quote outside text and private numbers: stored redacted. The args stay exact, to run.
+        summary: redactText(summary).text, level, tainted: run.taint.tainted, injection, status: "pending", createdAt: now, decidedAt: null, decidedBy: null, result: null, error: null,
+      };
+      if (await this.store.insert(rec)) return { ok: true, id: rec.id, callHash: hash, reused: false };
+      // Another server inserted the same request a moment ago: reuse it.
     }
-    if ((await this.store.countPending(since)) >= this.maxPending) return { ok: false, reason: `${this.maxPending} approvals are already waiting; clear them first` };
-    const rec: ApprovalRecord = {
-      id: randomId(), runId: run.id, requester: run.requester, agent: run.agent, tool: call.tool, args: call.args, callHash: hash,
-      summary, level, tainted: run.taint.tainted, injection, status: "pending", createdAt: now, decidedAt: null, decidedBy: null, result: null, error: null,
-    };
-    await this.store.insert(rec);
-    return { ok: true, id: rec.id, callHash: hash, reused: false };
+    return { ok: false, reason: "could not create the approval request; try again" };
   }
 
   /** Requests waiting for a person, oldest first. Also expires old ones and marks stuck runs "unknown". */
@@ -207,6 +227,11 @@ export class Approvals {
     const rec = await this.store.get(answer.approvalId);
     if (!rec) return { ok: false, code: "unknown_request", error: "No such approval request." };
     if (rec.status !== "pending") return { ok: false, code: "not_waiting", error: notWaiting(rec.status) };
+    if (typeof answer.approve !== "boolean") return { ok: false, code: "bad_proof", error: "The answer must say approve true or false." };
+    // Defence in depth: the stored arguments must still hash to the stored hash (catches a tampered database row).
+    let storedHash: string;
+    try { storedHash = this.hashOf(rec.tool, rec.args); } catch { storedHash = ""; }
+    if (!safeEqual(storedHash, rec.callHash)) return { ok: false, code: "wrong_action", error: "The stored request no longer matches its hash. Nothing was run." };
     if (rec.createdAt < now - this.ttl) return { ok: false, code: "not_waiting", error: "This request expired. Ask the agent again if you still want it." };
     if (!safeEqual(String(answer.callHash ?? ""), rec.callHash)) return { ok: false, code: "wrong_action", error: "This answer is for a different action than the one waiting. Nothing was run." };
     if (!Number.isFinite(answer.at) || answer.at > now + MINUTE || answer.at < now - this.window || answer.at < rec.createdAt - MINUTE) return { ok: false, code: "stale", error: "This answer is too old or has the wrong time." };
@@ -225,21 +250,24 @@ export class Approvals {
     }
     const base = { at: now, runId: moved.runId, requester: moved.requester, agent: moved.agent, tool: moved.tool, level: moved.level, approvalId: moved.id };
     if (!answer.approve) {
-      await this.opts.audit?.write({ ...base, outcome: "denied", reason: `denied by ${answer.approver}` });
+      await this.log({ ...base, outcome: "denied", reason: `denied by ${answer.approver}` });
       return { ok: true, status: "denied" };
     }
-    await this.opts.audit?.write({ ...base, outcome: "approved", reason: `approved by ${answer.approver}` });
+    await this.log({ ...base, outcome: "approved", reason: `approved by ${answer.approver}` });
+    let result: unknown;
     try {
-      const result = await execute(moved);
-      await this.store.transition(moved.id, ["running"], "executed", { result: safeJson(result) });
-      await this.opts.audit?.write({ ...base, at: this.now(), outcome: "executed" });
-      return { ok: true, status: "executed", result };
+      result = await execute(moved);
     } catch (e) {
       const error = (e as Error)?.message ?? String(e);
-      await this.store.transition(moved.id, ["running"], "failed", { error: error.slice(0, 2000) });
-      await this.opts.audit?.write({ ...base, at: this.now(), outcome: "failed", reason: error.slice(0, 300) });
+      await this.store.transition(moved.id, ["running"], "failed", { error: redactText(error.slice(0, 2000)).text }).catch(() => null);
+      await this.log({ ...base, at: this.now(), outcome: "failed", reason: redactText(error.slice(0, 300)).text });
       return { ok: false, status: "failed", error };
     }
+    // The tool has run. A bookkeeping failure from here on must not be reported as "failed", or someone retries it.
+    // (If the record cannot be updated it stays "running", and pending() later marks it "unknown".)
+    await this.store.transition(moved.id, ["running"], "executed", { result: safeJson(redactDeep(result)) }).catch(() => null);
+    await this.log({ ...base, at: this.now(), outcome: "executed" });
+    return { ok: true, status: "executed", result };
   }
 }
 

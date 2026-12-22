@@ -76,11 +76,15 @@ export interface SafeFetchOptions {
 export async function safeFetchText(raw: string, opts: SafeFetchOptions = {}): Promise<{ status: number; ok: boolean; url: string; text: string; truncated: boolean }> {
   const maxBytes = opts.maxBytes ?? 2_000_000;
   let url = raw;
+  let origin: string | null = null;
   for (let hop = 0; hop <= (opts.maxRedirects ?? 5); hop++) {
     const u = safePublicUrl(url);
     if (!u) throw new Error("not a public web address");
+    origin ??= u.origin;
     opts.onRequest?.(u);
-    const r = await ufetch(u, { dispatcher: dispatcher(), redirect: "manual", signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000), headers: { "user-agent": "taintwall-safe-fetch/0.1", ...(opts.headers ?? {}) } });
+    // Your own headers (an Authorization token, say) go only to the first site, never to a site it redirects to.
+    const headers = { "user-agent": "taintwall-safe-fetch/0.1", ...(u.origin === origin ? opts.headers ?? {} : {}) };
+    const r = await ufetch(u, { dispatcher: dispatcher(), redirect: "manual", signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000), headers });
     const loc = r.headers.get("location");
     if (r.status >= 300 && r.status < 400 && loc) { await r.body?.cancel(); url = new URL(loc, u).toString(); continue; }
     let text = "", size = 0, truncated = false;
@@ -104,7 +108,8 @@ export async function safeFetchText(raw: string, opts: SafeFetchOptions = {}): P
 /** A fetch for third-party servers (MCP connectors, webhooks) that must only reach public HTTPS hosts: same address
  *  checks, connection pinned to a checked address, redirects refused. Shaped like the standard fetch. */
 export async function guardedFetch(input: string | URL | Request, init?: RequestInit & { onRequest?: (url: URL) => void }): Promise<Response> {
-  const raw = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+  if (typeof input !== "string" && !(input instanceof URL)) throw new Error("guardedFetch takes a URL string or URL, not a Request (its method, body and headers would be lost)");
+  const raw = typeof input === "string" ? input : input.toString();
   const u = safePublicUrl(raw);
   if (!u || u.protocol !== "https:") throw new Error("address must be a public https address");
   init?.onRequest?.(u);

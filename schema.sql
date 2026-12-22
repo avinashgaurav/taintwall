@@ -21,6 +21,7 @@ create table if not exists taintwall_approvals (
   error text
 );
 create index if not exists taintwall_approvals_pending on taintwall_approvals (status, call_hash, created_at);
+create unique index if not exists taintwall_approvals_one_pending on taintwall_approvals (call_hash, requester) where status = 'pending';
 
 create table if not exists taintwall_rate_events (
   id bigserial primary key,

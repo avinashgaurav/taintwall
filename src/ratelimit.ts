@@ -18,6 +18,11 @@ export interface RateLimitConfig {
   groups?: Record<string, { tools: string[]; limit: Limit }>;
   /** Every tool call, across tools. */
   allCalls?: Limit;
+  /** "requester" (default): every requester has their own counters, so one user (or one injected loop) cannot use up
+   *  everyone's limits. "global": one set of counters for everyone. */
+  scope?: "requester" | "global";
+  /** With scope "requester", also cap approval requests across everyone. */
+  globalApprovals?: Limit;
 }
 
 export const windowMs = (l: Limit) => (l.per === "minute" ? MINUTE : l.per === "hour" ? HOUR : DAY);
@@ -40,17 +45,31 @@ export function bucketsFor(cfg: RateLimitConfig, tool: string, level: Level): { 
   return out;
 }
 
+/** Checks every configured limit up front, so a bad one fails when the guard is created, not on first use. */
+export function validateRateLimits(cfg: RateLimitConfig): void {
+  const all: [string, unknown][] = [["approvals", cfg.approvals], ["allCalls", cfg.allCalls], ["globalApprovals", cfg.globalApprovals]];
+  for (const [k, v] of Object.entries(cfg.perTool ?? {})) all.push([`perTool.${k}`, v]);
+  for (const [k, v] of Object.entries(cfg.groups ?? {})) all.push([`groups.${k}`, v?.limit]);
+  for (const [name, l] of all) if (l !== undefined && l !== null && !validLimit(l)) throw new Error(`taintwall: invalid rate limit for ${name}`);
+  if (cfg.scope !== undefined && cfg.scope !== "requester" && cfg.scope !== "global") throw new Error("taintwall: rate limit scope must be requester or global");
+}
+
 export class RateLimiter {
-  constructor(private readonly store: RateStore, private readonly cfg: RateLimitConfig = {}, private readonly now: () => number = Date.now) {}
+  constructor(private readonly store: RateStore, private readonly cfg: RateLimitConfig = {}, private readonly now: () => number = Date.now) {
+    validateRateLimits(cfg);
+  }
 
   /** Counts this call. Returns a plain refusal when a bucket is full (nothing is counted then), or null. */
-  async take(tool: string, level: Level): Promise<string | null> {
-    const buckets = bucketsFor(this.cfg, tool, level);
+  async take(tool: string, level: Level, requester = ""): Promise<string | null> {
+    const own = bucketsFor(this.cfg, tool, level);
+    const perRequester = (this.cfg.scope ?? "requester") === "requester";
+    const buckets = own.map((b) => ({ ...b, key: perRequester ? `r:${requester}|${b.name}` : b.name }));
+    if (perRequester && level === "critical" && this.cfg.globalApprovals) buckets.push({ name: "approvals", limit: this.cfg.globalApprovals, key: "approvals" });
     if (!buckets.length) return null;
-    const full = await this.store.take(buckets.map((b) => ({ name: b.name, limit: b.limit.n, windowMs: windowMs(b.limit) })), this.now());
+    const full = await this.store.take(buckets.map((b) => ({ name: b.key, limit: b.limit.n, windowMs: windowMs(b.limit) })), this.now());
     if (!full) return null;
-    const b = buckets.find((x) => x.name === full)!;
-    const what = full === "approvals" ? "approval requests" : full === "all" ? "tool calls" : full.startsWith("tool:") ? `${tool} calls` : `${full.slice(6)} actions`;
+    const b = buckets.find((x) => x.key === full)!;
+    const what = b.name === "approvals" ? "approval requests" : b.name === "all" ? "tool calls" : b.name.startsWith("tool:") ? `${tool} calls` : `${b.name.slice(6)} actions`;
     return `Safety limit reached: ${b.limit.n} ${what} per ${b.limit.per}. Try again later.`;
   }
 }

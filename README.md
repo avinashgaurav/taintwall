@@ -40,7 +40,7 @@ Node 20 or later.
 ## Quick start
 
 ```ts
-import { createGuard, defineTool, hmacApprover } from "taintwall";
+import { createGuard, defineTool, hmacApprover, newTaint } from "taintwall";
 
 const guard = createGuard({
   tools: [
@@ -51,8 +51,10 @@ const guard = createGuard({
   approvals: { approver: hmacApprover({ "user-1": process.env.APPROVAL_SECRET! }) },
 });
 
-// One run per agent turn.
-const run = guard.startRun({ requester: "user-1", agent: "assistant", userText: "summarise my inbox" });
+// One taint state per conversation, one run per turn. The model remembers outside text from earlier turns, so the
+// taint must too.
+const convo = newTaint();
+const run = guard.startRun({ requester: "user-1", agent: "assistant", userText: "summarise my inbox", taint: convo });
 
 await guard.run(run, "read_inbox", {});            // ok, and the run is now tainted
 await guard.run(run, "save_note", { text: "..." }); // needs_approval: the run has read outside text
@@ -97,6 +99,10 @@ const result = await guard.decide({ ...answer, proof });
 // { ok: true, status: "executed", result } or { ok: true, status: "denied" } or { ok: false, code, error }
 ```
 
+Requests are never shared between requesters. Each requester has their own limit of waiting requests (`maxPending`, default 10). `maxPendingTotal` adds an overall cap.
+
+The approval card text (`summary`) is never cut silently. Without a `summarize` function it shows every argument. Text over 2,000 characters ends with a visible "[+N more characters not shown]" marker. **Escape it when you show it** (it can contain text from outside), and offer the full `args`.
+
 What `decide` checks:
 
 1. The request exists and is still waiting (30 minutes by default).
@@ -105,7 +111,7 @@ What `decide` checks:
 4. Your approver accepts the proof.
 5. The request moves from "pending" to "running" in one step, so the same answer can never run it twice.
 
-Then it runs **the stored call**, not anything the model sends later.
+Then it runs **the stored call**, not anything the model sends later. The result comes back redacted. If the tool reads outside text, pass the conversation's taint so it is marked: `guard.decide(answer, {}, { taint: convo })`.
 
 If no approver is set up, nothing can be approved. That's on purpose. For local development only, you can pass `allowUnverified: true`.
 
@@ -160,7 +166,9 @@ createGuard({
 });
 ```
 
-- An empty result (`null`, `[]`, `""`) does not taint the run: nothing from outside reached the model.
+- **Read tools taint by default.** Most reads bring in text someone else wrote. Set `taints: false` on a read of your own trusted data (the user's settings). Write and critical tools don't taint unless you set `taints: true`.
+- An empty result (`null`, `[]`, `""`, `{}`) does not taint the run. Anything else does, including a "no results for ..." message, which can echo the search text.
+- **Carry taint across turns.** Keep one `newTaint()` per conversation and pass it to every `startRun`. A fresh run without it starts clean, but the model still remembers what it read.
 - An error from a tool that reads outside text also taints the run, because error messages can quote that text.
 - `urlArgs`: opening or fetching a web address needs approval when the address could carry data out (a query, a fragment, a login part) or when the user didn't name the site themselves in `userText`.
 - Calls in one run go one at a time, even when the model asks for several at once. Otherwise a write could be checked before a parallel read had tainted the run.
@@ -171,7 +179,7 @@ createGuard({
 createGuard({ budget: { maxSteps: 50, maxDepth: 3, maxHops: 20, maxDurationMs: 30 * 60_000, maxTokens: 2_000_000 },
   onBudgetExceeded: (run, reason) => alert(reason) });
 
-const helper = guard.childRun(run, "researcher"); // shares taint, ledger and clock; one level deeper
+const helper = guard.childRun(run, "researcher"); // shares taint, ledger, clock and the user's words; one level deeper
 guard.hop(run);                                   // count a message between agents
 await guard.recordTokens(run, usage.inputTokens, usage.outputTokens);
 run.ledger;                                       // { steps, hops, inputTokens, outputTokens }
@@ -188,7 +196,7 @@ createGuard({
 });
 ```
 
-Paths are resolved against `root` first, so `../` and absolute paths outside it are refused. `deny` wins over `allow`.
+Paths are resolved against `root` first, so `../` and absolute paths outside it are refused. Paths starting with `~` or containing `$` are refused too. `deny` wins over `allow`. Matching ignores case on macOS and Windows (set `caseInsensitive` to change it). Symbolic links are not followed: if your tool can follow a link out of the folder, resolve the real path in the tool.
 
 ## Rate limits
 
@@ -203,7 +211,7 @@ createGuard({
 });
 ```
 
-A refused call is not counted. An approval request that matches one already waiting reuses it and isn't counted again.
+Limits are per requester by default, so one user (or one looping agent) can't use up everyone's. Set `scope: "global"` for one shared set of counters, or add `globalApprovals` for an overall cap. A refused call is not counted. An approval request that matches one already waiting reuses it and isn't counted again.
 
 ## Redaction
 
@@ -269,7 +277,7 @@ Use a shared store whenever you run more than one server. The kill switch, appro
 
 ```ts
 guard.onKill(() => queue.pause());
-await guard.kill();   // { expiredApprovals, abortedRuns, revokedDevices, handlersFailed }
+await guard.kill();   // { expiredApprovals, abortedRuns, revokedDevices, handlersFailed, storeErrors }
 await guard.revive(); // revoked devices stay revoked
 ```
 
@@ -293,6 +301,12 @@ const device = await guard.devices.verify({ deviceId, timestamp, method, path, b
 - **It doesn't build your approval screen.** You show `guard.pending()` to a person on your phone app, Slack or web page, and send back a signed answer.
 - **It doesn't make a "read" tool safe.** If a read tool can send data out (a search query to a third party), mark it `sensitiveWhenTainted` or make it `write`.
 - **It trusts your tool levels.** A tool marked "read" that actually sends email will run freely.
+- **It stores the exact arguments of waiting requests**, because those are what run. Use the Postgres store with care, or seal the args yourself.
+- **A tool that hangs holds its run.** Calls in one run go one at a time; pass `run.signal` to your tools and set your own timeouts.
+
+## Security review
+
+Version 0.1 had an independent review before release: no way was found to run a critical call without a valid approval. Its findings (taint gaps, card truncation, per-user scoping, a Postgres bug, redaction limits, a slow path pattern) are fixed, with a regression test each in `test/review-fixes.test.ts`.
 
 ## Status
 

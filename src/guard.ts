@@ -3,6 +3,7 @@
 //
 //   check order: kill switch -> run budget -> path rules -> level (with taint and web addresses) -> rate limits ->
 //   approval request for critical calls -> audit
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Approvals, type ApprovalAnswer, type ApprovalsOptions, type DecideResult } from "./approvals.js";
 import { checkBudget, DEFAULT_LIMITS, emptyLedger, mergeLimits } from "./budget.js";
 import { DeviceRegistry } from "./devices.js";
@@ -14,7 +15,7 @@ import { RateLimiter, type Limit, type RateLimitConfig } from "./ratelimit.js";
 import { redactDeep, type RedactionCounts } from "./redact.js";
 import { memoryStores } from "./stores/memory.js";
 import type { ApprovalRecord, Stores } from "./stores/types.js";
-import type { AuditEvent, AuditSink, BudgetLimits, Decision, InjectionScore, Run, ToolCall } from "./types.js";
+import type { AuditEvent, AuditSink, BudgetLimits, Decision, InjectionScore, Run, TaintState, ToolCall } from "./types.js";
 import { randomId } from "./util.js";
 
 export interface ToolContext {
@@ -118,27 +119,30 @@ export class Guard {
 
   // ---------- runs ----------
 
-  /** Starts a top-level run for one turn. End it with endRun(). */
-  startRun(o: { requester: string; agent: string; userText?: string; limits?: BudgetLimits; signal?: AbortSignal }): Run {
+  /** Starts a top-level run for one turn. End it with endRun().
+   *  Pass `taint` to carry taint across turns of one conversation (keep one newTaint() per conversation): the model
+   *  still remembers outside text it read in an earlier turn. Without it, each run starts clean. */
+  startRun(o: { requester: string; agent: string; userText?: string; limits?: BudgetLimits; signal?: AbortSignal; taint?: TaintState }): Run {
     const ctrl = new AbortController();
     if (o.signal) o.signal.aborted ? ctrl.abort(o.signal.reason) : o.signal.addEventListener("abort", () => ctrl.abort(o.signal!.reason), { once: true });
     const id = randomId();
     const run: Run = {
       id, rootId: id, parentId: null, requester: String(o.requester), agent: String(o.agent), userText: String(o.userText ?? ""), depth: 0,
       startedAt: this.now(), limits: mergeLimits(DEFAULT_LIMITS, this.opts.budget, o.limits),
-      taint: { tainted: false, sources: [], outside: [] }, ledger: emptyLedger(), signal: ctrl.signal,
+      taint: o.taint ?? { tainted: false, sources: [], outside: [] }, ledger: emptyLedger(), signal: ctrl.signal,
     };
     this.active.set(id, { run, ctrl });
     return run;
   }
 
-  /** Starts a helper run. It shares the parent's taint, ledger, clock and limits, one level deeper. */
-  childRun(parent: Run, agent: string, o: { userText?: string } = {}): Run {
+  /** Starts a helper run. It shares the parent's taint, ledger, clock, limits and the user's own words (never the
+   *  task text the parent wrote, which could name a site the user never named), one level deeper. */
+  childRun(parent: Run, agent: string): Run {
     const ctrl = new AbortController();
     parent.signal.aborted ? ctrl.abort(parent.signal.reason) : parent.signal.addEventListener("abort", () => ctrl.abort(parent.signal.reason), { once: true });
     const run: Run = {
       id: randomId(), rootId: parent.rootId, parentId: parent.id, requester: parent.requester, agent: String(agent),
-      userText: o.userText ?? parent.userText, depth: parent.depth + 1, startedAt: parent.startedAt, limits: parent.limits,
+      userText: parent.userText, depth: parent.depth + 1, startedAt: parent.startedAt, limits: parent.limits,
       taint: parent.taint, ledger: parent.ledger, signal: ctrl.signal,
     };
     this.active.set(run.id, { run, ctrl });
@@ -203,31 +207,33 @@ export class Guard {
       for (const key of pathArgs) {
         const v = (call.args as Record<string, unknown> | null)?.[key];
         for (const p of Array.isArray(v) ? v : v === undefined || v === null ? [] : [v]) {
-          const why = checkPath(String(p), rules);
+          if (typeof p !== "string") return this.block(run, call, "path", `the ${key} argument must be a plain text path`);
+          const why = checkPath(p, rules);
           if (why) return this.block(run, call, "path", why);
         }
       }
     }
 
+    // Arguments must be plain JSON, so the approval hash covers exactly what will run.
+    try { this.approvals.hashOf(call.tool, call.args); } catch (e) { return this.block(run, call, "policy", (e as Error).message.replace(/^taintwall: /, "")); }
+
     const { level, reason } = this.policy.effectiveLevel(call.tool, call.args, run);
     if (level !== "critical") {
-      const limited = await this.rate.take(call.tool, level);
+      const limited = await this.rate.take(call.tool, level, run.requester);
       if (limited) return this.block(run, call, "rate_limit", limited);
       await this.audit(run, { tool: call.tool, level, outcome: "allowed" }, call.args);
       return { action: "allow", level };
     }
 
     const injection = run.taint.tainted && run.taint.outside.length ? scoreInjection(run.taint.outside, this.opts.injection) : null;
-    // An identical request that is still waiting is reused, and does not count against the rate limit again.
-    const hash = this.approvals.hashOf(call.tool, call.args);
-    const ttl = this.opts.approvals?.ttlMs ?? 30 * 60_000;
-    const same = await this.stores.approvals.findPending(hash, this.now() - ttl);
+    // An identical request from the same requester that is still waiting is reused, and is not counted again.
+    const same = await this.approvals.findReusable(run, call);
     if (same) {
       await this.stores.approvals.mergeRisk(same.id, run.taint.tainted, injection);
       await this.audit(run, { tool: call.tool, level, outcome: "needs_approval", reason, approvalId: same.id }, call.args);
       return { action: "approve", level: "critical", approvalId: same.id, reason, injection };
     }
-    const limited = await this.rate.take(call.tool, "critical");
+    const limited = await this.rate.take(call.tool, "critical", run.requester);
     if (limited) return this.block(run, call, "rate_limit", limited);
     const req = await this.approvals.request(run, call, "critical", this.policy.summarize(call.tool, call.args), injection);
     if (!req.ok) return this.block(run, call, "approvals_full", req.reason);
@@ -246,12 +252,16 @@ export class Guard {
   }
 
   private readonly locks = new Map<string, Promise<void>>();
+  private readonly inCall = new AsyncLocalStorage<Set<string>>();
 
   /** check, run, observe in one go. `exec` runs only when the call is allowed.
    *  Calls in the same run go one at a time, even when the model asks for several at once: otherwise a write could be
    *  checked before a parallel read's outside text had tainted the run. (Helper runs have their own queue, so a tool
    *  that starts a helper does not deadlock; they still share taint.) */
   async call<R>(run: Run, call: ToolCall, exec: (args: any) => Promise<R> | R): Promise<GuardedResult<R>> {
+    const held = this.inCall.getStore();
+    // A tool calling back into its own run would wait for itself forever: refuse, and point to childRun.
+    if (held?.has(run.id)) return { status: "blocked", code: "policy", reason: "a tool cannot call another tool in its own run; start a helper with childRun" };
     const prev = this.locks.get(run.id) ?? Promise.resolve();
     let release!: () => void;
     const mine = new Promise<void>((r) => { release = r; });
@@ -259,7 +269,7 @@ export class Guard {
     this.locks.set(run.id, tail);
     await prev;
     try {
-      return await this.callNow(run, call, exec);
+      return await this.inCall.run(new Set([...(held ?? []), run.id]), () => this.callNow(run, call, exec));
     } finally {
       release();
       if (this.locks.get(run.id) === tail) this.locks.delete(run.id);
@@ -270,17 +280,30 @@ export class Guard {
     const d = await this.check(run, call);
     if (d.action === "block") return { status: "blocked", code: d.code, reason: d.reason };
     if (d.action === "approve") return { status: "needs_approval", approvalId: d.approvalId, reason: d.reason, injection: d.injection };
+    let raw: unknown;
     try {
-      const raw = await exec(call.args);
-      const o = await this.observe(run, call, raw);
-      return { status: "ok", output: o.output, tainted: o.tainted };
+      raw = await drain(await exec(call.args));
     } catch (e) {
       const msg = String((e as Error)?.message ?? e).slice(0, 2000);
       // An error from an outside-data tool can quote outside text, so it taints like a result would.
-      await this.observe(run, call, this.policy.isTaintSource(call.tool) ? msg : null);
+      await this.observe(run, call, this.policy.isTaintSource(call.tool) ? msg : null).catch(() => this.failSafe(run, call));
       await this.audit(run, { tool: call.tool, outcome: "failed", reason: "the tool threw an error" });
       return { status: "error", error: this.opts.redactOutputs === false ? msg : redactDeep(msg) };
     }
+    // The tool has run. If recording fails now, fail safe (taint, redact) rather than report a failure, which would
+    // make the model try the action again.
+    try {
+      const o = await this.observe(run, call, raw as R);
+      return { status: "ok", output: o.output, tainted: o.tainted };
+    } catch {
+      this.failSafe(run, call);
+      return { status: "ok", output: redactDeep(raw) as R, tainted: true };
+    }
+  }
+
+  private failSafe(run: Run, call: ToolCall) {
+    run.taint.tainted = true;
+    run.taint.sources.push(call.tool);
   }
 
   /** Runs a tool defined with defineTool, through the guard. */
@@ -307,13 +330,27 @@ export class Guard {
 
   /** Checks a person's answer and runs the exact stored call. Tools from defineTool run by themselves; pass
    *  `executors` for anything else. */
-  async decide(answer: ApprovalAnswer, executors: Record<string, Executor> | ((tool: string) => Executor | undefined) = {}): Promise<DecideResult> {
+  /** Checks a person's answer and runs the exact stored call. Tools from defineTool run by themselves; pass
+   *  `executors` for anything else.
+   *  The result is redacted, like any tool result. If the tool reads outside text, `tainted` is true: pass the
+   *  conversation's taint (the same object you give startRun) as `taint` and it is marked, so the next run that sees
+   *  this result is gated. */
+  async decide(answer: ApprovalAnswer, executors: Record<string, Executor> | ((tool: string) => Executor | undefined) = {}, o: { taint?: TaintState } = {}): Promise<DecideResult & { tainted?: boolean }> {
     if (await this.isKilled()) return { ok: false, code: "not_waiting", error: "The kill switch is on; nothing runs until it is reset." };
-    return this.approvals.decide(answer, async (rec) => {
+    let tool = "";
+    const r = await this.approvals.decide(answer, async (rec) => {
+      tool = rec.tool;
       const ex = (typeof executors === "function" ? executors(rec.tool) : Object.prototype.hasOwnProperty.call(executors, rec.tool) ? executors[rec.tool] : undefined) ?? this.defs.get(rec.tool)?.run;
       if (!ex) throw new Error(`no executor for ${rec.tool}`);
-      return ex(rec.args, { run: null, requester: rec.requester, agent: rec.agent, approvalId: rec.id });
+      return drain(await ex(rec.args, { run: null, requester: rec.requester, agent: rec.agent, approvalId: rec.id }));
     });
+    if (!(r.ok && r.status === "executed")) return r;
+    const tainted = this.policy.taints(tool, r.result);
+    if (tainted && o.taint) this.policy.observe({ taint: o.taint } as Run, tool, r.result);
+    const redactions: RedactionCounts = {};
+    const result = this.opts.redactOutputs === false ? r.result : redactDeep(r.result, redactions);
+    if (Object.keys(redactions).length) await this.egress.recordRedactions(redactions);
+    return { ...r, result, tainted };
   }
 
   // ---------- kill switch ----------
@@ -327,10 +364,9 @@ export class Guard {
 
   /** Stops everything: no tool call runs, waiting approvals expire, active runs are aborted, devices are revoked,
    *  and your onKill handlers run. Stays on (across servers, with a shared store) until revive(). */
-  async kill(): Promise<{ expiredApprovals: number; abortedRuns: number; revokedDevices: number; handlersFailed: number }> {
+  async kill(): Promise<{ expiredApprovals: number; abortedRuns: number; revokedDevices: number; handlersFailed: number; storeErrors: string[] }> {
+    // Local steps first: they cannot fail, and they must happen even if the database is down.
     this.killedLocal = true;
-    await this.stores.kill.setKilled(true);
-    const expiredApprovals = await this.stores.approvals.expireAll();
     let abortedRuns = 0;
     for (const { run, ctrl } of this.active.values()) {
       ctrl.abort(new Error("kill switch"));
@@ -338,10 +374,21 @@ export class Guard {
       void this.audit(run, { tool: "*", outcome: "killed" });
     }
     this.active.clear();
-    const revokedDevices = this.opts.killRevokesDevices === false ? 0 : await this.devices.revokeAll();
+    const storeErrors: string[] = [];
+    const [killed, expired, revoked] = await Promise.allSettled([
+      this.stores.kill.setKilled(true),
+      this.stores.approvals.expireAll(),
+      this.opts.killRevokesDevices === false ? Promise.resolve(0) : this.devices.revokeAll(),
+    ]);
+    if (killed.status === "rejected") storeErrors.push(`kill flag not saved: ${String((killed.reason as Error)?.message ?? killed.reason)}`);
+    if (expired.status === "rejected") storeErrors.push(`approvals not expired: ${String((expired.reason as Error)?.message ?? expired.reason)}`);
+    if (revoked.status === "rejected") storeErrors.push(`devices not revoked: ${String((revoked.reason as Error)?.message ?? revoked.reason)}`);
     let handlersFailed = 0;
     for (const h of this.killHandlers) { try { await h(); } catch { handlersFailed++; } }
-    return { expiredApprovals, abortedRuns, revokedDevices, handlersFailed };
+    return {
+      expiredApprovals: expired.status === "fulfilled" ? expired.value : 0, abortedRuns,
+      revokedDevices: revoked.status === "fulfilled" ? revoked.value : 0, handlersFailed, storeErrors,
+    };
   }
 
   /** Turns the kill switch off. Revoked devices stay revoked: register them again. */
@@ -350,6 +397,15 @@ export class Guard {
     this.killedLocal = false;
     this.killCache = null;
   }
+}
+
+/** Collects a streamed tool result (an async generator) so it can be checked and redacted like any other. At most
+ *  1,000 pieces; the last piece is the result if the tool streams progress updates. */
+async function drain(v: unknown): Promise<unknown> {
+  if (v === null || typeof v !== "object" || typeof (v as AsyncIterable<unknown>)[Symbol.asyncIterator] !== "function") return v;
+  const parts: unknown[] = [];
+  for await (const p of v as AsyncIterable<unknown>) { parts.push(p); if (parts.length >= 1000) break; }
+  return parts;
 }
 
 export function createGuard(opts: GuardOptions = {}): Guard {

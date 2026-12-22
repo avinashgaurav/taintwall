@@ -6,15 +6,20 @@ const clone = <T>(v: T): T => structuredClone(v);
 
 export class MemoryApprovalStore implements ApprovalStore {
   private rows = new Map<string, ApprovalRecord>();
-  async insert(rec: ApprovalRecord) { this.rows.set(rec.id, clone(rec)); }
+  async insert(rec: ApprovalRecord) {
+    if (rec.status === "pending") for (const r of this.rows.values()) if (r.status === "pending" && r.callHash === rec.callHash && r.requester === rec.requester) return false;
+    if (this.rows.has(rec.id)) return false;
+    this.rows.set(rec.id, clone(rec));
+    return true;
+  }
   async get(id: string) { const r = this.rows.get(id); return r ? clone(r) : null; }
-  async findPending(hash: string, since: number) {
-    for (const r of this.rows.values()) if (r.status === "pending" && r.callHash === hash && r.createdAt >= since) return clone(r);
+  async findPending(hash: string, since: number, requester: string) {
+    for (const r of this.rows.values()) if (r.status === "pending" && r.callHash === hash && r.requester === requester && r.createdAt >= since) return clone(r);
     return null;
   }
-  async countPending(since: number) {
+  async countPending(since: number, requester?: string) {
     let n = 0;
-    for (const r of this.rows.values()) if (r.status === "pending" && r.createdAt >= since) n++;
+    for (const r of this.rows.values()) if (r.status === "pending" && r.createdAt >= since && (requester === undefined || r.requester === requester)) n++;
     return n;
   }
   async mergeRisk(id: string, tainted: boolean, injection: ApprovalRecord["injection"]) {
@@ -85,7 +90,11 @@ export class MemoryKillStore implements KillStore {
 export class MemoryDeviceStore implements DeviceStore {
   private devices = new Map<string, DeviceRecord>();
   private seen = new Map<string, number>();
-  async put(d: DeviceRecord) { this.devices.set(d.id, clone(d)); }
+  async insert(d: DeviceRecord) {
+    if (this.devices.has(d.id)) return false;
+    this.devices.set(d.id, clone(d));
+    return true;
+  }
   async get(id: string) { const d = this.devices.get(id); return d ? clone(d) : null; }
   async revoke(id: string, at: number) {
     const d = this.devices.get(id);
