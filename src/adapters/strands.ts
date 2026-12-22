@@ -10,23 +10,27 @@
 //   const agent = new Agent({ model, tools, plugins: [strandsGuard(guard, () => run)] });
 //
 // A call that needs approval or is blocked does not run: the SDK's `cancel` turns it into an error result that tells
-// the model it is waiting for a person (or was refused). Reads taint the run, and results are redacted.
-//
-// No import of the SDK at build time: it is loaded when the plugin attaches, so it stays an optional peer.
+// the model it is waiting for a person (or was refused). Results from tools that read outside text taint the run, and
+// text and JSON results are redacted block by block (other blocks, like images, are kept as they are).
 //
 // Parallel calls: the SDK's default executor runs a turn's tool calls at once, and a hook must not wait for another
 // call (the agent waits for each hook). So when a call is checked while a call that reads outside text is still
 // running in the same run, the run is treated as tainted right away. That fails closed: the result is the same as
 // checking them one after another.
+//
+// The guard must be the last hook to change a call: its hooks run at order 1000, after the SDK's own (SDK_LAST is
+// 100). A hook with a higher order that changes the tool name or input after the check is not covered. A call whose
+// `selectedTool` does not match its tool name is blocked, since the check would not cover the tool that runs.
 import type { Guard } from "../guard.js";
 import { toModel } from "../guard.js";
+import { redactDeep } from "../redact.js";
 import type { Run, ToolCall } from "../types.js";
 
 type EventClass = abstract new (...args: any[]) => unknown;
 interface ToolUse { name: string; toolUseId: string; input: unknown }
-interface ResultContent { type?: string; text?: string; json?: unknown }
-interface ResultBlock { status: "success" | "error"; content: ResultContent[]; with(o: { content: unknown[] }): ResultBlock }
-interface BeforeEvent { toolUse: ToolUse; cancel: boolean | string }
+interface Block { type?: string; text?: string; json?: unknown }
+interface ResultBlock { toolUseId: string; status: "success" | "error"; content: Block[]; with(o: { content: unknown[] }): ResultBlock }
+interface BeforeEvent { toolUse: ToolUse; cancel: boolean | string; selectedTool?: { name?: string } }
 interface AfterEvent { toolUse: ToolUse; result: ResultBlock }
 interface StrandsAgent { addHook(event: EventClass, callback: (e: any) => void | Promise<void>, options?: { order?: number }): unknown }
 
@@ -34,35 +38,60 @@ interface StrandsAgent { addHook(event: EventClass, callback: (e: any) => void |
 export interface StrandsSdk {
   BeforeToolCallEvent: EventClass;
   AfterToolCallEvent: EventClass;
+  BeforeInvocationEvent?: EventClass;
+  AfterInvocationEvent?: EventClass;
   TextBlock: new (text: string) => unknown;
+  JsonBlock: new (data: { json: any }) => unknown;
+  ToolResultBlock: new (data: { toolUseId: string; status: "success" | "error"; content: any[] }) => unknown;
 }
 
 export interface StrandsGuardOptions {
   sdk?: StrandsSdk;
 }
 
-// Runs after the SDK's own hooks (SDK_LAST is 100), so the guard checks the final tool name and input, and its
-// redaction is the last change to a result.
 const ORDER = 1000;
-const SDK = "@strands-agents/sdk";
+const NON_TEXT = "[non-text content]";
+const WITHHELD = "[result withheld: it could not be checked]";
+
+const isText = (b: Block) => typeof b.text === "string";
+const isJson = (b: Block) => !isText(b) && b.json !== undefined;
 
 export function strandsGuard(guard: Guard, runOrGet: Run | (() => Run), o: StrandsGuardOptions = {}) {
   const current = typeof runOrGet === "function" ? runOrGet : () => runOrGet;
   const running = new Map<string, { call: ToolCall; run: Run }>();     // allowed calls whose result is not recorded yet
 
+  const taint = (run: Run, tool: string) => { run.taint.tainted = true; run.taint.sources.push(tool); };
+
+  // Calls that never reported back (the invocation ended or was interrupted first): a read among them may have brought
+  // outside text in, so its run is treated as tainted.
+  const prune = () => {
+    for (const { call, run } of running.values()) if (guard.policy.isTaintSource(call.tool)) taint(run, call.tool);
+    running.clear();
+  };
+
   return {
     name: "taintwall",
     async initAgent(agent: StrandsAgent) {
-      const sdk = o.sdk ?? ((await import(SDK)) as StrandsSdk);
+      const sdk = o.sdk ?? ((await import("@strands-agents/sdk")) as unknown as StrandsSdk);
+
+      // Rebuilds a result's blocks: text and JSON blocks from `values`, every other block as it was.
+      const rebuild = (blocks: Block[], values: unknown[]) => blocks.map((b, i) =>
+        isText(b) ? new sdk.TextBlock(String(values[i])) : isJson(b) ? new sdk.JsonBlock({ json: values[i] }) : b);
+
+      if (sdk.BeforeInvocationEvent) agent.addHook(sdk.BeforeInvocationEvent, prune);
+      if (sdk.AfterInvocationEvent) agent.addHook(sdk.AfterInvocationEvent, prune);
 
       agent.addHook(sdk.BeforeToolCallEvent, async (e: BeforeEvent) => {
+        if (e.cancel) return;                        // another hook already stopped it
         const call: ToolCall = { tool: e.toolUse.name, args: e.toolUse.input };
         const run = current();
         for (const other of running.values()) {
-          if (other.run.taint === run.taint && guard.policy.isTaintSource(other.call.tool) && !run.taint.tainted) {
-            run.taint.tainted = true;                // a read is still running: its text may come back first
-            run.taint.sources.push(other.call.tool);
-          }
+          // A read is still running in this run: its text may come back before this call's effects.
+          if (other.run.taint === run.taint && guard.policy.isTaintSource(other.call.tool) && !run.taint.tainted) taint(run, other.call.tool);
+        }
+        if (e.selectedTool && e.selectedTool.name !== e.toolUse.name) {
+          e.cancel = JSON.stringify(toModel({ status: "blocked", code: "policy", reason: "another hook swapped the tool, so the safety check does not cover it" }));
+          return;
         }
         try {
           const d = await guard.check(run, call);
@@ -81,24 +110,31 @@ export function strandsGuard(guard: Guard, runOrGet: Run | (() => Run), o: Stran
 
       agent.addHook(sdk.AfterToolCallEvent, async (e: AfterEvent) => {
         const entry = running.get(e.toolUse.toolUseId);
-        if (!entry) return;                  // cancelled above, or not ours
+        if (!entry) return;                          // cancelled above, or not ours
         running.delete(e.toolUse.toolUseId);
         const { call, run } = entry;
+        const blocks = e.result.content ?? [];
         try {
-          const blocks = e.result.content ?? [];
-          const text = blocks.map((b) => (typeof b.text === "string" ? b.text : b.json !== undefined ? JSON.stringify(b.json) : "")).join("\n");
-          // Errors are recorded too: an error from a tool that reads outside text can quote that text, so it taints
-          // like a result (other tools never taint), and both are redacted.
-          const seen = await guard.observe(run, call, text);
-          // Replace the result with its redacted text when it is all text or JSON. Other content (images, documents)
-          // is left as it is.
-          const plain = blocks.every((b) => typeof b.text === "string" || b.json !== undefined);
-          if (plain && typeof seen.output === "string" && seen.output !== text) {
-            e.result = e.result.with({ content: [new sdk.TextBlock(seen.output)] });
+          // One value per block, so the guard sees structure (JSON keys) and anything that is not text (an image can
+          // carry text too) counts as outside content. Errors are recorded the same way: an error from a tool that
+          // reads outside text can quote it. Other tools never taint.
+          const values = blocks.map((b) => (isText(b) ? b.text : isJson(b) ? b.json : NON_TEXT));
+          // A result with nothing in it (no blocks, or only empty text) is recorded as empty, so it does not taint.
+          const empty = values.every((v) => v === "");
+          const seen = await guard.observe(run, call, empty ? "" : values);
+          const out = seen.output;
+          if (Array.isArray(out) && blocks.some((b, i) => (isText(b) || isJson(b)) && JSON.stringify(out[i]) !== JSON.stringify(values[i]))) {
+            e.result = e.result.with({ content: rebuild(blocks, out) });
           }
         } catch {
-          run.taint.tainted = true;          // could not record it: fail closed
-          run.taint.sources.push(call.tool);
+          // Could not record it: fail safe, as the guard does for its own calls. Taint the run, and redact the result
+          // here; if even that fails, withhold it.
+          taint(run, call.tool);
+          try {
+            e.result = e.result.with({ content: rebuild(blocks, redactDeep(blocks.map((b) => (isText(b) ? b.text : isJson(b) ? b.json : null))) as unknown[]) });
+          } catch {
+            e.result = new sdk.ToolResultBlock({ toolUseId: e.result.toolUseId, status: "error", content: [new sdk.TextBlock(WITHHELD)] }) as ResultBlock;
+          }
         }
       }, { order: ORDER });
     },

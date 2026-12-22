@@ -276,10 +276,21 @@ import { strandsGuard } from "taintwall/adapters/strands";
 const agent = new Agent({ model, tools, plugins: [strandsGuard(guard, run)] });
 ```
 
-With Strands, a call that needs approval is cancelled before it runs and the model is told it is waiting for a person.
-After the person approves, `guard.decide` runs the stored call: pass the tool's function in `executors`.
-For an agent that lives across turns, pass `() => run` instead of `run` and start a new run each turn with the
-conversation's taint.
+With Strands, a call that needs approval is cancelled before it runs: its tool call is closed with an error result
+that tells the model it is waiting for a person. When the person approves, `guard.decide` runs the stored call
+outside the agent, and its result is not sent to the agent by itself: give it back as a new message if the agent
+should see it. Executors take the guard's `(args, ctx)` signature, not a Strands tool's `(input, toolContext)`. Pass
+the conversation's taint, so a result that brings in outside text taints the next turn. For an agent that lives across
+turns, pass `() => run` instead of `run` and start a new run each turn with that taint.
+
+```ts
+const result = await guard.decide(answer, { save_note: (args) => saveNote(args) }, { taint: convo });
+if (result.ok && result.status === "executed") await agent.invoke(`The approved action finished: ${JSON.stringify(result.result)}`);
+```
+
+Text and JSON results are redacted block by block; images and other blocks are passed through, but they taint the run
+when they come from a tool that reads outside text. The guard's hooks run last (order 1000): a hook of yours that
+changes a call's tool or input must run before it.
 
 For any other framework, use `guard.check(run, call)` before the tool and `guard.observe(run, call, output)` after, or `guard.hooks(run)`.
 
