@@ -1,5 +1,9 @@
 # taintwall
 
+[![CI](https://github.com/avinashgaurav/taintwall/actions/workflows/ci.yml/badge.svg)](https://github.com/avinashgaurav/taintwall/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/taintwall)](https://www.npmjs.com/package/taintwall)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/avinashgaurav/taintwall/blob/main/LICENSE)
+
 A safety layer between an AI agent and its tools.
 
 For every tool call, taintwall decides one of three things: **allow it**, **ask a person**, or **block it**. After each call it records what the agent has read and hides sensitive numbers before the result goes back to the model.
