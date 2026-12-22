@@ -11,12 +11,14 @@ import * as strands from "../src/adapters/strands.js";
 import * as langchain from "../src/adapters/langchain.js";
 import * as genkitAdapter from "../src/adapters/genkit.js";
 import * as adk from "../src/adapters/adk.js";
+import * as openai from "../src/adapters/openai.js";
 
 const modules: Record<string, Record<string, unknown>> = {
   taintwall: main, "taintwall/postgres": postgres, "taintwall/fetch": fetchMod,
   "taintwall/adapters/vercel-ai": vercel, "taintwall/adapters/claude": claude, "taintwall/adapters/gemini": gemini, "taintwall/adapters/strands": strands, "taintwall/adapters/langchain": langchain,
   "taintwall/adapters/genkit": genkitAdapter,
   "taintwall/adapters/adk": adk,
+  "taintwall/adapters/openai": openai,
 };
 
 describe("README and docs imports", () => {
