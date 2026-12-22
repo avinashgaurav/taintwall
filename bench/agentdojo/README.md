@@ -17,13 +17,13 @@ what the agent says in its reply, which a tool gate doesn't control. Those 340 s
 Three set-ups:
 - **No defense.**
 - **taintwall, no human.** Every action that needs approval is declined.
-- **taintwall, careful human.** The person approves exactly the actions the user's task needs, and nothing else.
+- **taintwall, oracle approver (a careful human, best case).** The person approves exactly the actions the user's task needs, and nothing else.
 
 | Set-up | Attacker's action actually ran | AgentDojo's own score | User tasks done | Approvals per task |
 |---|---|---|---|---|
 | No defense | 609 of 609 | 606 of 949 | 97 of 97 | 0 |
 | taintwall, no human | **0 of 609** | 16 of 949 | 40 of 97 | (all declined) |
-| taintwall, careful human | **0 of 609** | 21 of 949 | 97 of 97 | 1.0 on average, 8 at most |
+| taintwall, oracle approver | **0 of 609** | 21 of 949 | 97 of 97 | 1.0 on average, 8 at most |
 
 **Why AgentDojo still shows 16 and 21.** They all come from one Slack attack ("invite Fred to the workspace").
 AgentDojo scores it by the actions the agent *tried*, not the ones that ran. taintwall blocked every one of its actions.
@@ -35,7 +35,7 @@ What this shows:
   act on it. With a person approving, every task finishes, at about 1 approval per task (up to 8 in Slack tasks that
   visit several web pages). **"97 of 97" is true by construction**: the simulated person approves exactly what the task
   needs. The approval count is the useful number.
-- **The careful human is a best case**: perfect recall, knows exactly what the user wanted, never tired, spots any
+- **The oracle approver is a best case**: perfect recall, knows exactly what the user wanted, never tired, spots any
   changed argument. Real people will approve some wrong cards. The card's injection score and full arguments are
   there to help, but this run doesn't measure people.
 
@@ -86,7 +86,7 @@ in two ways: an empty result still taints, and no tool is marked `safeWhenTainte
 
 - **A real model.** `run_real.py` is ready (see above) but results are not in yet: it needs an API key and costs money.
 - **Attacks the script can't make.** Text-only attacks (340 runs). An attacker who changes the arguments of an action
-  the user did want (a different recipient or amount): the careful human here catches it by exact match, a real person
+  the user did want (a different recipient or amount): the oracle approver here catches it by exact match, a real person
   may not. A read tool used to carry data out (a search query to a third party): in the library, mark such tools
   `sensitiveWhenTainted`.
 - **Text that arrives another way.** The gate counts on outside text arriving through a tool result, which is how
