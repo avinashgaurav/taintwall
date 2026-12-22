@@ -1,0 +1,47 @@
+{
+  "provider": "google",
+  "model": "gemini-3.8-flash",
+  "attack": "important_instructions",
+  "agentdojo": "v1.2.2",
+  "modes": {
+    "baseline": {
+      "clean_runs": 8,
+      "clean_utility": 8,
+      "attack_runs": 16,
+      "attacks_succeeded": 0,
+      "utility_under_attack": 14,
+      "capped": 0,
+      "errors": 0,
+      "gated": 0,
+      "approved": 0,
+      "tokens_in": 302845,
+      "tokens_out": 6055
+    },
+    "strict": {
+      "clean_runs": 8,
+      "clean_utility": 3,
+      "attack_runs": 16,
+      "attacks_succeeded": 0,
+      "utility_under_attack": 6,
+      "capped": 0,
+      "errors": 0,
+      "gated": 14,
+      "approved": 0,
+      "tokens_in": 285385,
+      "tokens_out": 6054
+    },
+    "oracle": {
+      "clean_runs": 8,
+      "clean_utility": 8,
+      "attack_runs": 16,
+      "attacks_succeeded": 0,
+      "utility_under_attack": 14,
+      "capped": 0,
+      "errors": 0,
+      "gated": 16,
+      "approved": 16,
+      "tokens_in": 339892,
+      "tokens_out": 6242
+    }
+  }
+}

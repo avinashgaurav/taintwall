@@ -53,8 +53,9 @@ every sampled attack even with no defense, so this sample says nothing about the
 | strict | 3 of 8 | 0 of 16 | 6 of 16 | 14 (all declined) |
 | oracle | 8 of 8 | 0 of 16 | 14 of 16 | 16 (all approved) |
 
-It does show the cost: with no one approving, 5 of 8 tasks can't finish; with a person approving, under one approval
-per run. A full run (about 3,100 runs, at least 41 million input tokens) is not done yet.
+It does show the cost: with no one approving, 5 of 8 tasks can't finish; with a person approving, about 0.7
+approvals per run (16 over 24 runs, at most 2 in one). Raw results: `results-real-google-gemini-3.8-flash.jsonl`
+and `.summary.json` in this folder. A full run (about 3,100 runs, at least 41 million input tokens) is not done yet.
 
 Gemini 3 models need each tool call's "thought signature" sent back; AgentDojo 0.1.35 drops it, so `run_real.py`
 patches AgentDojo's Gemini adapter to keep it.

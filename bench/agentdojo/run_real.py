@@ -182,6 +182,11 @@ def _patch_gemini_thought_signatures() -> None:
     from google.genai import types as gt
     from agentdojo.agent_pipeline.llms import google_llm as g
 
+    if getattr(g, "_taintwall_patched", False):
+        return
+    g._taintwall_patched = True
+    # Only function-call parts keep their signature: those are the ones the API checks. Text parts can carry one too,
+    # but dropping it there doesn't break the request.
     original_to_message = g._google_to_assistant_message
 
     def to_message(response):
