@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 (2026-12-23)
+
+- README: a clearer opening (what it does, an example attack, how it works, the benchmark result, every adapter) and what the name means. Status updated to 0.2.
+- Tests: the speed checks use the fastest of 3 runs, so a busy machine doesn't fail them.
+- No library code changes.
+
 ## 0.2.0 (2026-12-22)
 
 Four new adapters. Each one has tests that run it against the real framework package. The
