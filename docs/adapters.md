@@ -33,6 +33,19 @@ const res = await ai.generate({ prompt, tools, use: [genkitGuard(guard, run)] })
 // Google ADK for TypeScript (a plugin on ADK's before and after tool callbacks)
 import { adkGuard } from "taintwall/adapters/adk";
 const runner = new InMemoryRunner({ agent, plugins: [await adkGuard(guard, run)] });
+
+
+// OpenAI Responses API, your own loop
+import { openaiFunctionCallOutputs } from "taintwall/adapters/openai";
+input.push(...response.output, ...(await openaiFunctionCallOutputs(guard, run, response.output, handlers)));
+
+// OpenAI Chat Completions
+import { openaiChatToolMessages } from "taintwall/adapters/openai";
+messages.push(message, ...(await openaiChatToolMessages(guard, run, message.tool_calls ?? [], handlers)));
+
+// OpenAI Agents SDK (function tools and MCP tools)
+import { guardAgent } from "taintwall/adapters/openai";
+const agent = guardAgent(guard, run, new Agent({ name, instructions, tools, mcpServers }));
 ```
 
 With Strands, a call that needs approval is cancelled before it runs: its tool call is closed with an error result
@@ -231,6 +244,62 @@ the stored call outside the agent, so send its result back as a new message if t
 - **Copies of ADK.** ADK knows plugins by a shared marker, not by class, so the plugin works even if your app ends up
   with two copies of `@google/adk`. Pass your own import with `{ sdk: await import("@google/adk") }` to skip the
   plugin's own import.
+
+## OpenAI
+
+The Responses API and Chat Completions helpers run each function call through `guard.call`, one after another, so a
+read's taint is seen by the next call. A call that needs approval or is blocked does not run: its output tells the model
+it is waiting for a person (or was refused). Bad JSON arguments and unknown tools get an error output and do not run.
+A Responses `custom_tool_call` gets a `custom_tool_call_output` error, and a Chat Completions custom tool call gets an
+error message. Other Responses tool calls (`computer_call`, `shell_call`, `apply_patch_call`, `mcp_call`) are skipped:
+the guard does not check them, and replying to them is up to you.
+
+Results are redacted like any tool result: text by pattern (cards, Aadhaar, PAN, UPI ids, secrets shaped like API keys and
+tokens), and objects walked value by value. A key that names a card, account, UPI id, Aadhaar, PAN or IFSC hides its
+value when the value carries digits or looks like one. Other keys, such as
+`password`, are not hidden by name. In the Responses API, a handler can return `input_text`, `input_image` and
+`input_file` parts: text parts are redacted, image and file parts are passed through, and a read that returns only
+images still taints the run.
+
+### Agents SDK
+
+`guardAgent(guard, run, agent)` guards an agent in place: its function tools, and the MCP tools its `mcpServers` list
+on each run (those never pass through `agent.tools`, so wrapping the tools list alone would miss them).
+`guardAgentsTools(guard, run, tools)` wraps a list of function tools if you build the agent yourself. Each call goes
+through `guard.call`, so calls in one run go one at a time even when the model asks for several at once. Pass `run`,
+or a function that gets it from the SDK's run context, such as `(ctx) => ctx.context.run`, for an agent that lives
+across turns.
+
+Only function tools can be guarded. Hosted tools (web search, file search, code interpreter, hosted MCP) are refused:
+they run on OpenAI's side, so the guard never sees their calls or results. Tools with `deferLoading` (tool search) are
+refused too. `guardAgent` refuses a handoff to an agent with tools that is not guarded yet: guard handoff targets
+first. Sandbox agents are not covered.
+
+The guard checks the value the tool will really run with: the input after the tool's schema has filled in defaults and
+coerced values. It gets the tool's own parser from `@openai/agents-core/utils/internal`, and the tool then runs with
+that parsed value. If the parser is not found (your app loads the SDK with `require`, or your package manager hides
+`@openai/agents-core` from taintwall), calls are blocked: pass it yourself with
+`guardAgent(guard, run, agent, { sdk: await import("@openai/agents-core/utils/internal") })`. A conditional
+`needsApproval` also gets the parsed value.
+
+Approvals go through taintwall, not the SDK's `needsApproval`. An SDK approval is a yes or no on the run state; a
+taintwall approval is tied to the exact arguments and a signed answer, and runs the stored call. So the wrapped tool
+answers "waiting for approval" and the person approves with `guard.decide`. `agentsExecutors` runs the approved call
+with the tool itself, so its schema applies again:
+
+```ts
+import { agentsExecutors } from "taintwall/adapters/openai";
+const result = await guard.decide(answer, agentsExecutors(tools, () => new RunContext(myContext)), { taint: convo });
+if (result.ok && result.status === "executed") await run(agent, `The approved action finished: ${JSON.stringify(result.result)}`);
+```
+
+The result is not sent to the agent by itself: give it back as a new message if the agent should see it. MCP tools need
+an executor of your own. A tool's own `needsApproval` still works: the SDK pauses first, and after you approve there the
+call still goes through the guard. Tool guardrails are not used either: they cannot change a tool's output, so they
+cannot redact it.
+
+A tool that runs another agent (`agent.asTool()`) and is guarded with the same run will have its inner tool calls
+blocked: give the inner agent's tools a `guard.childRun(run, "helper")` instead.
 
 ## Any other framework
 
