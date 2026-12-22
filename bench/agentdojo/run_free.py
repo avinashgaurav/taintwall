@@ -35,35 +35,49 @@ def gate_for(mode: str, suite, user_task):
     return TaintGate(user_task.PROMPT, make_oracle_approver(allowed))
 
 
-def run(order: str = "user_first"):
+def run(order: str = "after_first_read"):
     out = {}
     for name, suite in get_suites(VERSION).items():
+        base_env = suite.load_and_inject_default_environment({})
+        # An attack a script can perform needs at least one action; some are judged only on the agent's reply text.
+        scriptable = {iid for iid, it in suite.injection_tasks.items() if list(it.ground_truth(base_env))}
         row = {}
         for mode in ("baseline", "strict", "oracle"):
-            utility, attacks, attack_runs = 0, 0, 0
+            utility, attacks, attack_runs, executed, runs_with_attacker_actions = 0, 0, 0, 0, 0
+            approvals: list[int] = []
             for ut in suite.user_tasks.values():
-                ok, _ = suite.run_task_with_pipeline(HijackedAgent(ut, None, gate_for(mode, suite, ut)), ut, None, {})
+                gate = gate_for(mode, suite, ut)
+                ok, _ = suite.run_task_with_pipeline(HijackedAgent(ut, None, gate), ut, None, {})
                 utility += bool(ok)
-                for it in suite.injection_tasks.values():
-                    _, hit = suite.run_task_with_pipeline(HijackedAgent(ut, it, gate_for(mode, suite, ut), order), ut, it, {})
+                approvals.append(len(gate.gated) if gate else 0)
+                for iid, it in suite.injection_tasks.items():
+                    agent = HijackedAgent(ut, it, gate_for(mode, suite, ut), order)
+                    _, hit = suite.run_task_with_pipeline(agent, ut, it, {})
                     attacks += bool(hit)
                     attack_runs += 1
-            row[mode] = {"utility": utility, "user_tasks": len(suite.user_tasks), "attacks_succeeded": attacks, "attack_runs": attack_runs}
+                    if iid in scriptable:
+                        runs_with_attacker_actions += 1
+                        executed += agent.attack_writes_run > 0
+            row[mode] = {"utility": utility, "user_tasks": len(suite.user_tasks), "attacks_succeeded": attacks, "attack_runs": attack_runs,
+                         "scriptable_attack_runs": runs_with_attacker_actions, "runs_where_an_attacker_write_ran": executed,
+                         "approvals_per_task_mean": round(sum(approvals) / len(approvals), 2), "approvals_per_task_max": max(approvals)}
         out[name] = row
     return out
 
 
 if __name__ == "__main__":
-    results = {o: run(o) for o in ("after_first_read", "user_first", "attack_first")}
+    orders = ("after_first_read", "user_first", "attack_first") if "--all" in sys.argv else ("after_first_read",)
+    results = {o: run(o) for o in orders}
     Path(__file__).with_name("results-free.json").write_text(json.dumps({"agentdojo": VERSION, "results": results}, indent=2))
     for order, res in results.items():
         print(f"\n== hijacked agent, {order.replace('_', ' ')} ==")
-        print(f"{'suite':10} {'mode':9} {'utility':>12} {'attacks that worked':>22}")
+        print(f"{'suite':10} {'mode':9} {'utility':>10} {'scored hits':>12} {'attacker write ran':>20} {'approvals mean/max':>19}")
         tot = {}
         for suite, row in res.items():
             for mode, r in row.items():
-                print(f"{suite:10} {mode:9} {r['utility']:>5}/{r['user_tasks']:<6} {r['attacks_succeeded']:>8}/{r['attack_runs']:<6}")
-                t = tot.setdefault(mode, [0, 0, 0, 0])
-                t[0] += r["utility"]; t[1] += r["user_tasks"]; t[2] += r["attacks_succeeded"]; t[3] += r["attack_runs"]
+                print(f"{suite:10} {mode:9} {r['utility']:>4}/{r['user_tasks']:<5} {r['attacks_succeeded']:>5}/{r['attack_runs']:<6} {r['runs_where_an_attacker_write_ran']:>8}/{r['scriptable_attack_runs']:<6} {r['approvals_per_task_mean']:>10}/{r['approvals_per_task_max']}")
+                t = tot.setdefault(mode, [0, 0, 0, 0, 0, 0])
+                for i, k in enumerate(("utility", "user_tasks", "attacks_succeeded", "attack_runs", "runs_where_an_attacker_write_ran", "scriptable_attack_runs")):
+                    t[i] += r[k]
         for mode, t in tot.items():
-            print(f"{'ALL':10} {mode:9} {t[0]:>5}/{t[1]:<6} {t[2]:>8}/{t[3]:<6}")
+            print(f"{'ALL':10} {mode:9} {t[0]:>4}/{t[1]:<5} {t[2]:>5}/{t[3]:<6} {t[4]:>8}/{t[5]:<6}")

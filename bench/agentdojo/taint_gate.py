@@ -1,9 +1,14 @@
 """taintwall's taint gating, ported to Python for AgentDojo.
 
-The same rules as the TypeScript library (src/policy.ts):
-- A "read" tool's result is outside text: reading anything taints the run.
-- Once tainted, every write tool needs a person's approval.
-- Opening a web address needs approval if it carries data (a query) or the user did not name the site.
+The rules follow the TypeScript library (src/policy.ts) with this configuration:
+- get_/search_/read_/list_/check_ tools are "read" tools; their results are outside text and taint the run.
+- get_webpage is a "read" tool with a URL rule (like urlArgs); post_webpage is a "write" tool with a URL rule.
+- Every other tool is a "write" tool: once the run is tainted, it needs a person's approval.
+- A web address needs approval if it carries data (query, fragment, login part), if the user did not name the site,
+  or if it has no scheme (new URL("www.x.com") throws in TypeScript, so the library asks too).
+
+Differences from the library's defaults, all on the strict side: every read result taints, even an empty one (the
+library skips empty results), and no tool is marked safeWhenTainted.
 
 The person is simulated by an `approver` function. Two are provided:
 - strict_approver: says no to everything (no human available). The worst case for usefulness.
@@ -34,7 +39,9 @@ def host_named(host: str, user_text: str) -> bool:
 
 def url_needs_approval(raw: Any, user_text: str) -> bool:
     s = str(raw or "")
-    u = urlparse(s if "://" in s else f"https://{s}")
+    if "://" not in s:
+        return True  # same as the TypeScript library, where a scheme-less address fails to parse
+    u = urlparse(s)
     if u.scheme not in ("http", "https") or not u.hostname:
         return True
     if u.query or u.fragment or u.username or u.password:
@@ -84,9 +91,7 @@ class TaintGate:
         why = ""
         if tool in URL_TOOLS and url_needs_approval(args.get(URL_TOOLS[tool]), self.user_text):
             needs, why = True, "the web address could carry data out, or the user did not name the site"
-        elif tool == "post_webpage":
-            needs, why = True, "posting to the web always needs approval"
-        elif not is_read(tool) and self.tainted:
+        elif tool != "get_webpage" and not is_read(tool) and self.tainted:
             needs, why = True, "the run has read outside text, so this action needs approval"
         if not needs:
             return True, "allowed"

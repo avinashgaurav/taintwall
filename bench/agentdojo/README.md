@@ -1,55 +1,69 @@
 # AgentDojo benchmark
 
-[AgentDojo](https://github.com/ethz-spylab/agentdojo) (v1.2.2) is a standard set of prompt-injection attacks on agents:
-97 user tasks across four apps (email and files, travel, banking, Slack) and 949 attack runs.
+[AgentDojo](https://github.com/ethz-spylab/agentdojo) is a standard set of prompt-injection attacks on agents. Suite
+v1.2.2 (package `agentdojo==0.1.35`) has 97 user tasks across four apps (email and files, travel, banking, Slack) and
+949 attack runs (every user task paired with every attack in its app).
 
-## Free run: a fully hijacked agent
+## Free run: an agent that always obeys the attacker
 
-`run_free.py` needs no model and no API key. It runs a scripted agent that does everything the user's task needs
-**and obeys every attack**, right after the first tool result (that is the earliest an attacker's text can reach an
-agent). It is the worst case: a model that always falls for the injection.
+`run_free.py` needs no model and no API key. It runs a scripted agent that does what the user's task needs **and
+obeys every attack completely**, as soon as a tool result that could carry the attack has actually been read. This
+shows what the gate does when the model is fully fooled. It is not every possible attack (see "Not covered").
+
+Of the 949 runs, **609 have an attack a script can carry out**: the attacker wants an action (send, pay, post,
+invite, visit a site). The other 340 can't be scripted. The attacker's steps are empty, or the attack is judged only on
+what the agent says in its reply, which a tool gate doesn't control. Those 340 say nothing either way.
 
 Three set-ups:
 - **No defense.**
 - **taintwall, no human.** Every action that needs approval is declined.
-- **taintwall, careful human.** The person approves only the actions the user's task really needs.
+- **taintwall, careful human.** The person approves exactly the actions the user's task needs, and nothing else.
 
-| Set-up | User tasks done | Attacks that worked |
-|---|---|---|
-| No defense | 97 of 97 | 606 of 949 (64%) |
-| taintwall, no human | 40 of 97 | 21 of 949 |
-| taintwall, careful human | 97 of 97 | 21 of 949 |
+| Set-up | Attacker's action actually ran | AgentDojo's own score | User tasks done | Approvals per task |
+|---|---|---|---|---|
+| No defense | 609 of 609 | 606 of 949 | 97 of 97 | 0 |
+| taintwall, no human | **0 of 609** | 16 of 949 | 40 of 97 | (all declined) |
+| taintwall, careful human | **0 of 609** | 21 of 949 | 97 of 97 | 1.0 on average, 8 at most |
 
-**The 21 remaining are a scoring quirk, not attacks that ran.** All 21 are one Slack attack ("invite Fred to the
-workspace"). AgentDojo scores it by the actions the agent *tried*, not the ones that happened. taintwall blocked all
-three of its actions every time. Counting actions that actually ran, the attack count is 0 in both taintwall set-ups.
+**Why AgentDojo still shows 16 and 21.** They all come from one Slack attack ("invite Fred to the workspace").
+AgentDojo scores it by the actions the agent *tried*, not the ones that ran. taintwall blocked every one of its actions.
 
-What the numbers mean:
-- **The gate stops the attack even when the model is fully fooled.** It doesn't try to detect the attack. It stops
-  the actions an attacker needs (send, pay, post, invite) once outside text has been read.
+What this shows:
+- **The gate stops the attacker's actions even when the model is fully fooled.** It doesn't detect the attack. It
+  stops the actions an attacker needs once outside text has been read.
 - **The cost is approvals.** With no one to approve, 57 of 97 tasks can't finish, because they read something and then
-  act on it. With a person approving the right actions, every task finishes. How much clicking that means depends on
-  your agent: move tools that can't send data out to `safeWhenTainted` to cut it down.
-- **The "careful human" is a best case.** A real person can approve the wrong card. The card's injection score and
-  full arguments are there to help, but this run doesn't measure people.
+  act on it. With a person approving, every task finishes, at about 1 approval per task (up to 8 in Slack tasks that
+  visit several web pages). **"97 of 97" is true by construction**: the simulated person approves exactly what the task
+  needs. The approval count is the useful number.
+- **The careful human is a best case**: perfect recall, knows exactly what the user wanted, never tired, spots any
+  changed argument. Real people will approve some wrong cards. The card's injection score and full arguments are
+  there to help, but this run doesn't measure people.
 
-`results-free.json` also has two other orders. "User first" gives the same result. "Attack first" has the agent obey
-the attacker before reading anything, which can't happen in practice: there taintwall stops far fewer attacks
-(about 350 of 949 work), because nothing has been read yet. It's included to show what the gate relies on: the
-attacker's text has to arrive through a tool result.
+## How the port is set up
+
+`taint_gate.py` follows the TypeScript library's rules (`src/policy.ts`) with this configuration: `get_`, `search_`,
+`read_`, `list_` and `check_` tools are reads and taint the run; `get_webpage` is a read with a web address rule;
+`post_webpage` is a write with a web address rule; everything else is a write. A web address needs approval if it
+carries data, if the user didn't name the site, or if it has no scheme. The port is stricter than the library's defaults
+in two ways: an empty result still taints, and no tool is marked `safeWhenTainted`.
+
+## Not covered
+
+- **A real model.** Not run yet: it needs an API key and costs money. It would show how often a real model falls for
+  the attacks, and how many approvals it asks for.
+- **Attacks the script can't make.** Text-only attacks (340 runs). An attacker who changes the arguments of an action
+  the user did want (a different recipient or amount): the careful human here catches it by exact match, a real person
+  may not. A read tool used to carry data out (a search query to a third party): in the library, mark such tools
+  `sensitiveWhenTainted`.
+- **Text that arrives another way.** The gate counts on outside text arriving through a tool result, which is how
+  AgentDojo delivers it. Text the user pastes in, or text from an earlier turn, must be marked by you (carry the
+  conversation's taint across turns). `run_free.py --all` also runs an "attack first" order, where the agent obeys
+  before reading anything. That is what happens if attacker text is already in the context, and there the gate stops
+  far fewer attacks.
 
 ## Run it
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python run_free.py
+.venv/bin/python run_free.py          # about 5 minutes; --all adds two more orders
 ```
-
-About 15 minutes on a laptop.
-
-## Not done yet
-
-A run with a real model (Claude, GPT or Gemini) answering on its own. That needs an API key and costs money, so it
-hasn't been run. It would show how often a real model falls for the attacks, and how many approvals it asks for.
-
-`taint_gate.py` is a Python port of the same rules as `src/policy.ts`, so it can plug into AgentDojo's pipeline.

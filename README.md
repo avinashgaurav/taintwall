@@ -323,7 +323,7 @@ Version 0.1 had an independent review before release: no way was found to run a 
 
 ## Benchmark
 
-On [AgentDojo](https://github.com/ethz-spylab/agentdojo)'s 949 attack runs, with a scripted agent that obeys every attack (the worst case), **606 attacks work with no defense and none of the attackers' actions run with taintwall**. With a person approving the right actions, all 97 user tasks still finish. Details, caveats and how to rerun: [bench/agentdojo](bench/agentdojo/README.md). A run with a real model is not done yet.
+On [AgentDojo](https://github.com/ethz-spylab/agentdojo), with a scripted agent that obeys every attack as soon as it reads one, **the attacker's action ran in 609 of 609 runs with no defense and in 0 of 609 with taintwall**. (The other 340 of AgentDojo's 949 runs are attacks a script can't carry out, mostly ones judged on the reply text.) The cost is approvals: about one per task with a person approving, while with no one approving 57 of 97 tasks can't finish. Details, caveats and how to rerun: [bench/agentdojo](bench/agentdojo/README.md). A run with a real model is not done yet.
 
 ## Status
 
