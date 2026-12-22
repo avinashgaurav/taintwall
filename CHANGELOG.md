@@ -2,18 +2,18 @@
 
 ## 0.2.0 (2026-12-22)
 
-Four new adapters. Each one was reviewed against the real framework package, and each has tests that run it. The
+Four new adapters. Each one has tests that run it against the real framework package. The
 frameworks are optional peers: installing taintwall doesn't pull them in, and `undici` is still the only runtime
 dependency. Details and limits for each: [docs/adapters.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md).
 
 - **LangChain.js and LangGraph.js** (`taintwall/adapters/langchain`, `@langchain/core` ^1.5.0): `guardLangChainTools`
   wraps tools so every call goes through the guard. `interruptApprovals` pauses a LangGraph graph for approval and
   resumes it with the signed answer. Known limit: a tool that overrides `invoke` or `call` itself is not covered.
-- **OpenAI** (`taintwall/adapters/openai`): helpers for the Responses API and Chat Completions, plus `guardAgent`,
+- **OpenAI** (`taintwall/adapters/openai`, `openai` ^5, ^6 or ^7 and `@openai/agents` ^0.25.0; tested on `openai` 6): helpers for the Responses API and Chat Completions, plus `guardAgent`,
   `guardAgentsTools`, `agentsExecutors` and `mcpExecutors` for the Agents SDK. The guard checks the input after the
   tool's own schema has parsed it. MCP servers used by a guarded agent are locked to guarded calls. Hosted tools
   can't be guarded. Known limit: an unguarded agent run inside a guarded tool can still use its own function tools.
-- **Firebase Genkit** (`taintwall/adapters/genkit`, `genkit` ^1.45.0): generate middleware. A call that needs approval
+- **Firebase Genkit** (`taintwall/adapters/genkit`, `genkit` ^1.45.0): `genkitGuard` returns generate middleware. A call that needs approval
   becomes a Genkit interrupt. Known limit: it covers only `generate()` calls that include it in `use`.
 - **Google ADK** (`taintwall/adapters/adk`, `@google/adk` ^2.7.0): a plugin. Once a call is allowed its input is
   frozen, so nothing can change it before it runs, and the plugin must come first.
