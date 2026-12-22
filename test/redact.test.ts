@@ -1,7 +1,12 @@
 import { describe, it, expect } from "vitest";
 import { redactText, redactDeep, keyKind, stripCodes, redactSecrets, luhn, verhoeff, MAX_REDACT_LEN } from "../src/redact.js";
 
-const timed = (fn: () => unknown) => { const t = Date.now(); fn(); return Date.now() - t; };
+// The fastest of a few runs: a slow regex is slow every time, but a busy machine only slows one run now and then.
+const timed = (fn: () => unknown, tries = 3) => {
+  let best = Infinity;
+  for (let i = 0; i < tries && best >= 50; i++) { const t = performance.now(); fn(); best = Math.min(best, performance.now() - t); }
+  return best;
+};
 const FILLERS = [" ".repeat(50_000), "\t\n ".repeat(17_000), "1".repeat(50_000), "a".repeat(50_000), "-".repeat(50_000), "<!--".repeat(12_500)];
 
 describe("redaction (India-first)", () => {
