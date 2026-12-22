@@ -1,10 +1,10 @@
 export { createGuard, Guard, defineTool, toModel, memoryAudit } from "./guard.js";
 export type { GuardOptions, GuardedResult, ToolDef, ToolContext } from "./guard.js";
 
-export { Policy, emptyResult, hostNamed, urlNeedsApproval } from "./policy.js";
+export { Policy, emptyResult, hostNamed, urlNeedsApproval, newTaint } from "./policy.js";
 export type { PolicyConfig, ToolPolicy, LevelSpec } from "./policy.js";
 
-export { Approvals, allOf, anyOf, hmacApprover, signAnswerHmac, signatureApprover, signAnswer, verifySignature, canonicalAnswer } from "./approvals.js";
+export { Approvals, MAX_SUMMARY, allOf, anyOf, hmacApprover, signAnswerHmac, signatureApprover, signAnswer, verifySignature, canonicalAnswer } from "./approvals.js";
 export type { Approver, ApprovalAnswer, ApprovalsOptions, DecideResult, RequestResult } from "./approvals.js";
 
 export { scoreInjection, injectionLabel, lookalikeSender, DEFAULT_BRANDS } from "./injection.js";
@@ -15,11 +15,11 @@ export type { Limit, RateLimitConfig } from "./ratelimit.js";
 
 export { checkBudget, DEFAULT_LIMITS } from "./budget.js";
 
-export { checkPath, globToRegExp, relativeInside } from "./paths.js";
+export { checkPath, globToRegExp, relativeInside, MAX_PATH_LEN } from "./paths.js";
 export type { PathRules } from "./paths.js";
 
-export { redactText, redactDeep, redactSecrets, stripCodes, luhn, verhoeff, keyKind, MAX_REDACT_LEN } from "./redact.js";
-export type { RedactionCounts, RedactionKind } from "./redact.js";
+export { redactText, redactDeep, redactSecrets, stripCodes, luhn, verhoeff, keyKind, MAX_REDACT_LEN, MAX_REDACT_NODES } from "./redact.js";
+export type { RedactionCounts, RedactionKind, RedactOptions } from "./redact.js";
 
 export { EgressLog, mergeEgress, dayIn } from "./egress.js";
 export type { EgressItem } from "./egress.js";
