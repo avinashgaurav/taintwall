@@ -278,6 +278,8 @@ const agent = new Agent({ model, tools, plugins: [strandsGuard(guard, run)] });
 
 With Strands, a call that needs approval is cancelled before it runs and the model is told it is waiting for a person.
 After the person approves, `guard.decide` runs the stored call: pass the tool's function in `executors`.
+For an agent that lives across turns, pass `() => run` instead of `run` and start a new run each turn with the
+conversation's taint.
 
 For any other framework, use `guard.check(run, call)` before the tool and `guard.observe(run, call, output)` after, or `guard.hooks(run)`.
 

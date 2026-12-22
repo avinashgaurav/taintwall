@@ -4,6 +4,11 @@
 //   import { strandsGuard } from "taintwall/adapters/strands";
 //   const agent = new Agent({ model, tools, plugins: [strandsGuard(guard, run)] });
 //
+// An agent that lives across turns: pass a function that returns the current run, and start one run per turn with the
+// conversation's taint, as usual.
+//   let run = guard.startRun({ requester, agent: "assistant", userText, taint: convo });
+//   const agent = new Agent({ model, tools, plugins: [strandsGuard(guard, () => run)] });
+//
 // A call that needs approval or is blocked does not run: the SDK's `cancel` turns it into an error result that tells
 // the model it is waiting for a person (or was refused). Reads taint the run, and results are redacted.
 //
@@ -41,8 +46,9 @@ export interface StrandsGuardOptions {
 const ORDER = 1000;
 const SDK = "@strands-agents/sdk";
 
-export function strandsGuard(guard: Guard, run: Run, o: StrandsGuardOptions = {}) {
-  const running = new Map<string, ToolCall>();     // allowed calls whose result is not recorded yet
+export function strandsGuard(guard: Guard, runOrGet: Run | (() => Run), o: StrandsGuardOptions = {}) {
+  const current = typeof runOrGet === "function" ? runOrGet : () => runOrGet;
+  const running = new Map<string, { call: ToolCall; run: Run }>();     // allowed calls whose result is not recorded yet
 
   return {
     name: "taintwall",
@@ -51,16 +57,17 @@ export function strandsGuard(guard: Guard, run: Run, o: StrandsGuardOptions = {}
 
       agent.addHook(sdk.BeforeToolCallEvent, async (e: BeforeEvent) => {
         const call: ToolCall = { tool: e.toolUse.name, args: e.toolUse.input };
+        const run = current();
         for (const other of running.values()) {
-          if (guard.policy.isTaintSource(other.tool) && !run.taint.tainted) {
+          if (other.run.taint === run.taint && guard.policy.isTaintSource(other.call.tool) && !run.taint.tainted) {
             run.taint.tainted = true;                // a read is still running: its text may come back first
-            run.taint.sources.push(other.tool);
+            run.taint.sources.push(other.call.tool);
           }
         }
         try {
           const d = await guard.check(run, call);
           if (d.action === "allow") {
-            running.set(e.toolUse.toolUseId, call);
+            running.set(e.toolUse.toolUseId, { call, run });
             return;
           }
           const r = d.action === "approve"
@@ -73,9 +80,10 @@ export function strandsGuard(guard: Guard, run: Run, o: StrandsGuardOptions = {}
       }, { order: ORDER });
 
       agent.addHook(sdk.AfterToolCallEvent, async (e: AfterEvent) => {
-        const call = running.get(e.toolUse.toolUseId);
-        if (!call) return;                   // cancelled above, or not ours
+        const entry = running.get(e.toolUse.toolUseId);
+        if (!entry) return;                  // cancelled above, or not ours
         running.delete(e.toolUse.toolUseId);
+        const { call, run } = entry;
         try {
           const blocks = e.result.content ?? [];
           const text = blocks.map((b) => (typeof b.text === "string" ? b.text : b.json !== undefined ? JSON.stringify(b.json) : "")).join("\n");

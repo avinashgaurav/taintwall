@@ -2,6 +2,7 @@
 // then after hooks, as in @strands-agents/sdk's ToolExecutor.
 import { describe, it, expect } from "vitest";
 import { createGuard } from "../src/guard.js";
+import { newTaint } from "../src/policy.js";
 import { strandsGuard, type StrandsSdk } from "../src/adapters/strands.js";
 
 class BeforeToolCallEvent { cancel: boolean | string = false; constructor(public toolUse: { name: string; toolUseId: string; input: unknown }) {} }
@@ -106,5 +107,19 @@ describe("Strands adapter", () => {
     const { agent } = await setup();
     const w = await agent.call("save", { text: "x" }, () => new Result("success", [{ text: "ok" }]));
     expect(w.ran).toBe(true);
+  });
+
+  it("works across turns with a run getter: one run per turn, taint carried by the conversation", async () => {
+    const guard = createGuard({ policy });
+    const convo = newTaint();
+    let run = guard.startRun({ requester: "u1", agent: "main", taint: convo });
+    const agent = fakeAgent();
+    await strandsGuard(guard, () => run, { sdk }).initAgent(agent);
+    await agent.call("read_inbox", {}, () => new Result("success", [{ text: "outside text" }]));
+    guard.endRun(run);
+    run = guard.startRun({ requester: "u1", agent: "main", taint: convo });   // next turn
+    const w = await agent.call("save", {}, () => new Result("success", [{ text: "ok" }]));
+    expect(w.ran).toBe(false);
+    expect(JSON.parse(w.result.content[0]!.text!)).toMatchObject({ status: "waiting_for_approval" });
   });
 });
