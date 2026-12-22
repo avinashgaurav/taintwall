@@ -28,6 +28,8 @@ export interface ToolPolicy {
   pathArgs?: string[];
   /** One plain line for the approval card. */
   summarize?: (args: any) => string;
+  /** Stop waiting for this tool after this long. Default: the guard's toolTimeoutMs. */
+  timeoutMs?: number;
 }
 
 export interface PolicyConfig {

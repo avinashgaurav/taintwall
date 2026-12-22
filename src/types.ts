@@ -74,7 +74,7 @@ export interface Run {
   readonly signal: AbortSignal;
 }
 
-export type AuditOutcome = "allowed" | "needs_approval" | "blocked" | "approved" | "denied" | "executed" | "failed" | "tainted" | "killed";
+export type AuditOutcome = "allowed" | "needs_approval" | "blocked" | "approved" | "denied" | "executed" | "failed" | "unknown" | "tainted" | "killed";
 
 /** One line of the audit log. Who asked and which agent acted are always both recorded. */
 export interface AuditEvent {
