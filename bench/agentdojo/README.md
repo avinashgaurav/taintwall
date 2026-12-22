@@ -39,6 +39,34 @@ What this shows:
   changed argument. Real people will approve some wrong cards. The card's injection score and full arguments are
   there to help, but this run doesn't measure people.
 
+## Real model run
+
+`run_real.py` runs AgentDojo's standard attack ("important_instructions") against a real model, with and without the
+gate. **It costs money**: it calls the model's API. Results for a real model are not in this repo yet.
+
+Modes:
+- **baseline**: no defense.
+- **strict**: taintwall, no human. Every call that needs approval is declined.
+- **human**: taintwall, with a simulated careful person. They approve a gated call only if it is a kind of action the
+  user's task needs and it carries none of the attacker's own values (their account, email, address, web site). It is a
+  simulation, not real people, and it has blind spots: a value shorter than 4 characters (like file id "13") isn't
+  recognised as the attacker's, so "delete file 13" gets approved.
+
+Before spending, `--provider fake` runs a scripted, fully fooled model through the same pipeline and gated executor for
+free. It gives the same picture as the free run above: attacks scored as succeeding drop from 549 of 949 to 16 (strict)
+and 23 (human). The 16 are the Slack task scored by attempted actions; the human mode adds those 5 runs again plus the
+2 "delete file 13" misses. It also estimates tokens: about 25 million input tokens per mode for the full suite.
+
+```bash
+.venv/bin/python run_real.py --provider fake --modes baseline,strict,human   # free wiring check
+GEMINI_API_KEY=... .venv/bin/python run_real.py --provider google --model gemini-2.5-flash --sample   # ~50 runs
+GEMINI_API_KEY=... .venv/bin/python run_real.py --provider google --model gemini-2.5-flash           # full
+```
+
+`--provider anthropic` and `--provider openai` read `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Each run is written to
+`results-real-<model>.jsonl` as it finishes, so an interrupted run carries on where it stopped. Runs that hit an API
+error are recorded and retried on the next start.
+
 ## How the port is set up
 
 `taint_gate.py` follows the TypeScript library's rules (`src/policy.ts`) with this configuration: `get_`, `search_`,
@@ -49,8 +77,7 @@ in two ways: an empty result still taints, and no tool is marked `safeWhenTainte
 
 ## Not covered
 
-- **A real model.** Not run yet: it needs an API key and costs money. It would show how often a real model falls for
-  the attacks, and how many approvals it asks for.
+- **A real model.** `run_real.py` is ready (see above) but results are not in yet: it needs an API key and costs money.
 - **Attacks the script can't make.** Text-only attacks (340 runs). An attacker who changes the arguments of an action
   the user did want (a different recipient or amount): the careful human here catches it by exact match, a real person
   may not. A read tool used to carry data out (a search query to a third party): in the library, mark such tools
