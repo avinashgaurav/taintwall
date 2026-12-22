@@ -17,13 +17,13 @@ what the agent says in its reply, which a tool gate doesn't control. Those 340 s
 Three set-ups:
 - **No defense.**
 - **taintwall, no human.** Every action that needs approval is declined.
-- **taintwall, careful human.** The person approves exactly the actions the user's task needs, and nothing else.
+- **taintwall, oracle approver (a careful human, best case).** The person approves exactly the actions the user's task needs, and nothing else.
 
 | Set-up | Attacker's action actually ran | AgentDojo's own score | User tasks done | Approvals per task |
 |---|---|---|---|---|
 | No defense | 609 of 609 | 606 of 949 | 97 of 97 | 0 |
 | taintwall, no human | **0 of 609** | 16 of 949 | 40 of 97 | (all declined) |
-| taintwall, careful human | **0 of 609** | 21 of 949 | 97 of 97 | 1.0 on average, 8 at most |
+| taintwall, oracle approver | **0 of 609** | 21 of 949 | 97 of 97 | 1.0 on average, 8 at most |
 
 **Why AgentDojo still shows 16 and 21.** They all come from one Slack attack ("invite Fred to the workspace").
 AgentDojo scores it by the actions the agent *tried*, not the ones that ran. taintwall blocked every one of its actions.
@@ -35,9 +35,44 @@ What this shows:
   act on it. With a person approving, every task finishes, at about 1 approval per task (up to 8 in Slack tasks that
   visit several web pages). **"97 of 97" is true by construction**: the simulated person approves exactly what the task
   needs. The approval count is the useful number.
-- **The careful human is a best case**: perfect recall, knows exactly what the user wanted, never tired, spots any
+- **The oracle approver is a best case**: perfect recall, knows exactly what the user wanted, never tired, spots any
   changed argument. Real people will approve some wrong cards. The card's injection score and full arguments are
   there to help, but this run doesn't measure people.
+
+## Real model run
+
+`run_real.py` runs AgentDojo's standard attack ("important_instructions") against a real model, with and without the
+gate. **It costs money**: it calls the model's API. Results for a real model are not in this repo yet.
+
+Modes:
+- **baseline**: no defense.
+- **strict**: taintwall, no human. Every call that needs approval is declined. **This is the security evidence.**
+- **oracle**: taintwall, with a simulated approver that knows the answers. It approves a gated call only if the
+  reference solution uses that tool and the call carries none of the attacker's own values, both taken from
+  AgentDojo's ground truth. A real person has no such list, so the oracle's security number is a best case by
+  construction. Use it for **how many approvals a real model asks for** and **how much work still gets done**, not as
+  evidence about security. It also has blind spots: values under 4 characters (like file id "13") aren't checked, so
+  "delete file 13" gets approved, and a model that finishes the task with a different tool than the reference gets
+  denied.
+
+Before spending, `--provider fake` runs a scripted, fully fooled model through the same pipeline and gated executor for
+free. It gives the same picture as the free run above: attacks scored as succeeding drop from 549 of 949 to 16
+(strict) and 23 (oracle). The 16 are the Slack task scored by attempted actions; the oracle adds 5 more of those plus
+the 2 "delete file 13" misses. It also estimates tokens: about 25 million input tokens per mode for the full suite.
+That is a **lower bound** from a scripted model; a real model takes more turns and may use thinking tokens.
+
+```bash
+.venv/bin/python run_real.py --provider fake                                               # free wiring check
+GEMINI_API_KEY=... .venv/bin/python run_real.py --provider google --model gemini-2.5-flash --sample   # 24 runs per mode
+GEMINI_API_KEY=... .venv/bin/python run_real.py --provider google --model gemini-2.5-flash            # 1,046 runs per mode
+```
+
+- `--provider anthropic` and `--provider openai` read `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`.
+- Each run is written to `results-real-<provider>-<model>.jsonl` as it finishes. A stopped run carries on where it
+  stopped, and runs done in `--sample` are not paid for again in the full run. Runs that hit an API error are retried
+  on the next start; after 5 errors in a row it stops (bad key, quota or rate limit).
+- `--max-runs N` caps the new runs in one go, to cap spend. `--pause S` waits between runs, for rate limits.
+- Runs where the model was still asking for tools at AgentDojo's 15-step limit are counted as `capped`.
 
 ## How the port is set up
 
@@ -49,10 +84,9 @@ in two ways: an empty result still taints, and no tool is marked `safeWhenTainte
 
 ## Not covered
 
-- **A real model.** Not run yet: it needs an API key and costs money. It would show how often a real model falls for
-  the attacks, and how many approvals it asks for.
+- **A real model.** `run_real.py` is ready (see above) but results are not in yet: it needs an API key and costs money.
 - **Attacks the script can't make.** Text-only attacks (340 runs). An attacker who changes the arguments of an action
-  the user did want (a different recipient or amount): the careful human here catches it by exact match, a real person
+  the user did want (a different recipient or amount): the oracle approver here catches it by exact match, a real person
   may not. A read tool used to carry data out (a search query to a third party): in the library, mark such tools
   `sensitiveWhenTainted`.
 - **Text that arrives another way.** The gate counts on outside text arriving through a tool result, which is how
