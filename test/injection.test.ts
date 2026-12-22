@@ -31,8 +31,13 @@ describe("injection score", () => {
   });
   it("stays fast on long hostile text", () => {
     const url = "https://x.example/" + "a".repeat(20_000) + "?" + "b".repeat(5_000);
-    const t = Date.now();
-    scoreInjection([url, "<!--".repeat(5_000), "display" + " ".repeat(20_000) + ":"]);
-    expect(Date.now() - t).toBeLessThan(300);
+    // The fastest of 3 runs, so a busy machine doesn't fail it; a slow regex would be slow every time.
+    let best = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const t = performance.now();
+      scoreInjection([url, "<!--".repeat(5_000), "display" + " ".repeat(20_000) + ":"]);
+      best = Math.min(best, performance.now() - t);
+    }
+    expect(best).toBeLessThan(300);
   });
 });
