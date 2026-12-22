@@ -80,10 +80,11 @@ const PAN_ONE = /(?<![A-Za-z0-9])[A-Z]{3}[ABCFGHLJPTK][A-Z]\d{4}[A-Z](?![A-Za-z0
 const IFSC_ONE = /(?<![A-Za-z0-9])[A-Z]{4}0[A-Z0-9]{6}(?![A-Za-z0-9])/i;
 
 // Secrets that can sit in notes and documents. Every quantifier is bounded.
-const PEM_BLOCK = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]{0,20000}?-----END [A-Z ]{0,40}PRIVATE KEY-----/g;
+// A key body is base64 and spaces, so it stops at the first "-": linear, and a key cut off before its END line is still hidden.
+const PEM_BLOCK = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[A-Za-z0-9+/=\s]{0,20000}(?:-----END [A-Z ]{0,40}PRIVATE KEY-----)?/g;
 const BEARER = /\b(authorization\s{0,3}[:=]\s{0,3})?bearer\s{1,3}[A-Za-z0-9._~+/=-]{16,}/gi;
 const ASSIGNED = /\b(pass(?:word|wd|phrase)?|pwd|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key)(["']?\s{0,3}[:=]\s{0,3}["']?)[^\s"',;]{8,}/gi;
-const KNOWN_KEYS = /\b(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{30,255}|github_pat_[A-Za-z0-9_]{30,255}|xox[abprs]-[A-Za-z0-9-]{10,200}|sk-[A-Za-z0-9_-]{20,200}|sk_live_[A-Za-z0-9]{16,200}|rk_live_[A-Za-z0-9]{16,200}|glpat-[A-Za-z0-9_-]{20,100})\b/g;
+const KNOWN_KEYS = /\b(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{20,})\b/g;
 
 /** Hides private keys, bearer tokens, `password: ...` style assignments and well-known API key shapes. */
 export function redactSecrets(input: string): { text: string; count: number } {
@@ -163,28 +164,43 @@ export function keyKind(key: string): KeyKind | null {
 }
 const TOKEN: Record<KeyKind, string> = { card: "[CARD]", account: "[ACCOUNT]", upi: "[UPI]", aadhaar: "[AADHAAR]", pan: "[PAN]", ifsc: "[IFSC]" };
 
+/** Most values a single redactDeep call visits. Past it the rest becomes "[truncated]". */
+export const MAX_REDACT_NODES = 50_000;
+
+type Walk = { counts: RedactionCounts; nodes: number; path: Set<object> };
+
 /** Redacts every string inside a JSON-like value (a tool result), keeping its shape. Values under a sensitive key are
- *  redacted whole when they carry 3+ digits or match the identifier. Returns a copy; the input is not changed. */
-export function redactDeep<T>(v: T, counts: RedactionCounts = {}, depth = 0, kindHint: KeyKind | null = null): T {
-  // Real API results can nest deeply, so the walk goes 64 levels down. Anything deeper is removed, never passed through
-  // untouched (flattening it to text would miss secrets inside quoted values).
-  if (depth > 64) return (v !== null && typeof v === "object" ? "[nested data removed]" : typeof v === "string" ? redactText(v).text : v) as T;
+ *  redacted whole when they carry 3+ digits or match the identifier. Returns a copy; the input is not changed.
+ *  Safe on any input: an object that contains itself becomes "[circular]", the walk stops 64 levels down
+ *  ("[nested data removed]") and after 50,000 values ("[truncated]"), so a tangled result cannot hang the process. */
+export function redactDeep<T>(v: T, counts: RedactionCounts = {}): T {
+  return walk(v, { counts, nodes: 0, path: new Set() }, 0, null) as T;
+}
+
+function walk(v: unknown, st: Walk, depth: number, kindHint: KeyKind | null): unknown {
+  if (++st.nodes > MAX_REDACT_NODES) return "[truncated]";
+  if (depth > 64) return v !== null && typeof v === "object" ? "[nested data removed]" : typeof v === "string" ? redactText(v).text : v;
+  const counts = st.counts;
   if (kindHint && (typeof v === "string" || typeof v === "number" || typeof v === "bigint")) {
     const s = String(v);
     const looks = /\d{3}/.test(s.replace(/[\s-]/g, "")) || (kindHint === "upi" && /@/.test(s)) || (kindHint === "pan" && PAN_ONE.test(s)) || (kindHint === "ifsc" && IFSC_ONE.test(s));
-    if (looks) { counts[kindHint] = (counts[kindHint] ?? 0) + 1; return TOKEN[kindHint] as T; }
+    if (looks) { counts[kindHint] = (counts[kindHint] ?? 0) + 1; return TOKEN[kindHint]; }
   }
-  if (typeof v === "string") { const r = redactText(v); addCounts(counts, r.counts); return r.text as T; }
+  if (typeof v === "string") { const r = redactText(v); addCounts(counts, r.counts); return r.text; }
   if (typeof v === "number" && Number.isFinite(v) && Math.abs(v) >= 1e12) {
     const s = String(Math.trunc(Math.abs(v)));
-    if (s.length >= 13 && s.length <= 19 && luhn(s)) { counts.card = (counts.card ?? 0) + 1; return "[CARD]" as T; }
+    if (s.length >= 13 && s.length <= 19 && luhn(s)) { counts.card = (counts.card ?? 0) + 1; return "[CARD]"; }
     return v;
   }
-  if (Array.isArray(v)) return v.map((x) => redactDeep(x, counts, depth + 1, kindHint)) as T;
-  if (v && typeof v === "object" && !(v instanceof Date)) {
+  if (v === null || typeof v !== "object" || v instanceof Date) return v;
+  if (st.path.has(v)) return "[circular]";
+  st.path.add(v);
+  try {
+    if (Array.isArray(v)) return v.map((x) => walk(x, st, depth + 1, kindHint));
     const out: Record<string, unknown> = {};
-    for (const [k, x] of Object.entries(v)) out[k] = redactDeep(x, counts, depth + 1, keyKind(k));
-    return out as T;
+    for (const [k, x] of Object.entries(v)) Object.defineProperty(out, k, { value: walk(x, st, depth + 1, keyKind(k)), enumerable: true, writable: true, configurable: true });
+    return out;
+  } finally {
+    st.path.delete(v);
   }
-  return v;
 }

@@ -91,7 +91,8 @@ export class MemoryDeviceStore implements DeviceStore {
   private devices = new Map<string, DeviceRecord>();
   private seen = new Map<string, number>();
   async insert(d: DeviceRecord) {
-    if (this.devices.has(d.id)) return false;
+    const cur = this.devices.get(d.id);
+    if (cur && cur.revokedAt === null) return false;
     this.devices.set(d.id, clone(d));
     return true;
   }

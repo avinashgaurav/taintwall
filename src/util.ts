@@ -7,7 +7,7 @@ export function stableStringify(value: unknown): string {
   const seen = new WeakSet<object>();
   const walk = (v: unknown): unknown => {
     if (v === undefined || typeof v === "function" || typeof v === "symbol") return null;
-    if (typeof v === "bigint") return v.toString();
+    if (typeof v === "bigint") throw new Error("taintwall: arguments contain a BigInt; send it as a string");
     if (typeof v === "number" && !Number.isFinite(v)) throw new Error("taintwall: arguments contain NaN or Infinity");
     if (v === null || typeof v !== "object") return v;
     if (seen.has(v)) throw new Error("taintwall: arguments contain a cycle");

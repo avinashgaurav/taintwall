@@ -29,6 +29,7 @@ export function globToRegExp(glob: string, caseInsensitive = false): RegExp {
   if (hit) return hit;
   // "**/**/" means the same as "**/": collapse repeats so the pattern cannot backtrack on them.
   glob = glob.replace(/(?:\*\*\/){2,}/g, "**/").replace(/\*{3,}/g, "**");
+  if ((glob.match(/\*\*/g) ?? []).length > 3) throw new Error(`taintwall: the glob ${JSON.stringify(glob)} has more than three "**"; split it into simpler rules`);
   let re = "";
   for (let i = 0; i < glob.length; i++) {
     const c = glob[i]!;

@@ -48,7 +48,7 @@ export class DeviceRegistry {
     if (!/^[\w.-]{3,64}$/.test(d.id)) throw new Error("device id must be 3 to 64 letters, digits, dots, dashes or underscores");
     for (const k of [d.publicJwk, d.approveJwk]) if (k && typeof k === "object" && "d" in k) throw new Error("that key includes private key material; send only the public key");
     const rec: DeviceRecord = { id: d.id, name: String(d.name).slice(0, 80), publicJwk: d.publicJwk, approveJwk: d.approveJwk ?? null, createdAt: this.now(), revokedAt: null };
-    if (!(await this.store.insert(rec))) throw new Error("a device with this id already exists");
+    if (!(await this.store.insert(rec))) throw new Error("a device with this id already exists (revoke it first to replace its keys)");
     return rec;
   }
 

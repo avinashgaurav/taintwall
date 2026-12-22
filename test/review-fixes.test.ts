@@ -225,3 +225,72 @@ describe("F17, F18, F24", () => {
     expect(r).toMatchObject({ status: "ok", output: "blocked" });
   });
 });
+
+describe("second review (commit d96fcd6)", () => {
+  it("M1: shared and circular references cannot hang redaction", () => {
+    let o: any = { secret: "api_key=sk-abcdefghijklmnopqrstuvwxyz" };
+    for (let i = 0; i < 40; i++) o = { a: o, b: o };
+    const t = Date.now();
+    const out = JSON.stringify(redactDeep(o));
+    expect(Date.now() - t).toBeLessThan(2000);
+    expect(out).toContain("[truncated]");
+    expect(out).not.toContain("sk-abc");
+    const c: any = { name: "x" }; c.x = c; c.y = c;
+    expect(redactDeep(c)).toEqual({ name: "x", x: "[circular]", y: "[circular]" });
+  });
+  it("M2: migrate survives duplicate pending rows left by an older version", async () => {
+    const db = new PGlite();
+    await db.query(`create table taintwall_approvals (id text primary key, run_id text not null, requester text not null, agent text not null, tool text not null, args jsonb,
+      call_hash text not null, summary text not null, level text not null, tainted boolean not null default false, injection jsonb,
+      status text not null, created_at bigint not null, decided_at bigint, decided_by text, result jsonb, error text)`);
+    for (const [id, at] of [["a", 1], ["b", 2]] as const)
+      await db.query(`insert into taintwall_approvals (id, run_id, requester, agent, tool, call_hash, summary, level, status, created_at) values ($1,'r','u','x','t','h','s','critical','pending',$2)`, [id, at]);
+    await migrate(db);
+    const rows = (await db.query<{ id: string; status: string }>(`select id, status from taintwall_approvals order by id`)).rows;
+    expect(rows).toEqual([{ id: "a", status: "pending" }, { id: "b", status: "expired" }]);
+  });
+  it("M3: a global cap protects the approver even with endless new requester ids", async () => {
+    const guard = createGuard({ approvals: { maxPendingTotal: 3 }, rateLimits: { globalApprovals: null }, tools: [defineTool({ name: "s", level: "critical", run: async () => 1 })] });
+    const statuses = [];
+    for (let i = 0; i < 5; i++) statuses.push((await guard.run(guard.startRun({ requester: `anon-${i}`, agent: "a" }), "s", {})).status);
+    expect(statuses).toEqual(["needs_approval", "needs_approval", "needs_approval", "blocked", "blocked"]);
+  });
+  it("M4: the card keeps the payee but hides secrets", async () => {
+    const guard = createGuard({ tools: [defineTool({ name: "pay", level: "critical", summarize: (a: any) => `Pay ${a.amount} to ${a.to} (key ${a.key})`, run: async () => 1 })] });
+    const run = guard.startRun({ requester: "u1", agent: "a" });
+    await guard.run(run, "pay", { amount: 5000, to: "rahul@okaxis", key: "sk-abcdefghijklmnopqrstuvwxyz" });
+    const s = (await guard.pending())[0]!.summary;
+    expect(s).toContain("rahul@okaxis");
+    expect(s).not.toContain("sk-abc");
+  });
+  it("m2, m3: long known keys and cut-off private keys are hidden", () => {
+    expect(redactText("ghp_" + "a".repeat(300)).text).toBe("[SECRET]");
+    expect(redactText("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg").text).toBe("[PRIVATE KEY]");
+    const t = Date.now();
+    redactText("-----BEGIN PRIVATE KEY-----\n".repeat(3500));
+    expect(Date.now() - t).toBeLessThan(150);
+  });
+  it("m4: a revoked device can be registered again", async () => {
+    const guard = createGuard();
+    const k = generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }) as JsonWebKey;
+    await guard.devices.register({ id: "d-1", name: "x", publicJwk: k });
+    await guard.devices.revoke("d-1");
+    await guard.devices.register({ id: "d-1", name: "new", publicJwk: k });
+    expect((await guard.devices.get("d-1"))!.name).toBe("new");
+  });
+  it("m5: calls queued behind a hung call are released by the kill switch", async () => {
+    const guard = createGuard({ tools: [defineTool({ name: "hang", level: "read", taints: false, run: () => new Promise(() => {}) })] });
+    const run = guard.startRun({ requester: "u1", agent: "a" });
+    void guard.run(run, "hang", {});
+    const queued = guard.run(run, "hang", {});
+    await new Promise((r) => setTimeout(r, 10));
+    await guard.kill();
+    expect(await queued).toMatchObject({ status: "blocked", code: "killed" });
+  });
+  it("m8, n3: BigInt arguments are blocked; overly complex globs fail at setup", async () => {
+    const guard = createGuard({ policy: { defaultLevel: "read" } });
+    const run = guard.startRun({ requester: "u1", agent: "a" });
+    expect(await guard.call(run, { tool: "x", args: { n: 10n } }, () => 1)).toMatchObject({ code: "policy" });
+    expect(() => createGuard({ paths: { deny: ["**/a/**/b/**/c/**"] } })).toThrow(/three/);
+  });
+});

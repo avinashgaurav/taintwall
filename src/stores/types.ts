@@ -76,7 +76,8 @@ export interface DeviceRecord {
 }
 
 export interface DeviceStore {
-  /** Adds a device. Returns false (and changes nothing) if the id is taken. */
+  /** Adds a device, or replaces one with the same id that was revoked. Returns false (and changes nothing) if the id
+   *  belongs to a device that is not revoked. */
   insert(device: DeviceRecord): Promise<boolean>;
   get(id: string): Promise<DeviceRecord | null>;
   revoke(id: string, at: number): Promise<boolean>;
