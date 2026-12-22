@@ -481,3 +481,25 @@ describe("fourth review", () => {
     expect(out).toBe("a acct0 b A/c 123456789012");
   });
 });
+
+describe("fourth review: kill switch and approved calls", () => {
+  it("an approved call whose answer is being checked when the kill switch is pulled never starts", async () => {
+    let calls = 0;
+    let releaseVerify!: () => void;
+    const verifying = new Promise<void>((r) => { releaseVerify = r; });
+    let entered!: () => void;
+    const inVerify = new Promise<void>((r) => { entered = r; });
+    const slowApprover = { name: "slow", verify: async () => { entered(); await verifying; return true; } };
+    const guard = createGuard({ approvals: { approver: slowApprover }, tools: [defineTool({ name: "pay", level: "critical", run: async () => { calls++; return 1; } })] });
+    const run = guard.startRun({ requester: "u1", agent: "a" });
+    await guard.run(run, "pay", {});
+    const [p] = await guard.pending();
+    const d = guard.decide({ approvalId: p!.id, callHash: p!.callHash, approve: true, approver: "x", at: Date.now(), proof: "ok" });
+    await inVerify;
+    await guard.kill();
+    releaseVerify();
+    expect(await d).toMatchObject({ ok: false });
+    expect(calls).toBe(0);
+    await guard.revive();
+  });
+});

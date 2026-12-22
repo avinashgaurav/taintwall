@@ -4,6 +4,7 @@
 //   check order: kill switch -> run budget -> path rules -> level (with taint and web addresses) -> rate limits ->
 //   approval request for critical calls -> audit
 import { AsyncLocalStorage } from "node:async_hooks";
+import { setMaxListeners } from "node:events";
 import { Approvals, type ApprovalAnswer, type ApprovalsOptions, type DecideResult } from "./approvals.js";
 import { checkBudget, DEFAULT_LIMITS, emptyLedger, mergeLimits } from "./budget.js";
 import { DeviceRegistry } from "./devices.js";
@@ -377,6 +378,8 @@ export class Guard {
       tool = rec.tool;
       const ex = (typeof executors === "function" ? executors(rec.tool) : Object.prototype.hasOwnProperty.call(executors, rec.tool) ? executors[rec.tool] : undefined) ?? this.defs.get(rec.tool)?.run;
       if (!ex) throw new Error(`no executor for ${rec.tool}`);
+      // The kill switch may have been pulled while the answer was being checked: never start after it.
+      if (this.killedLocal || this.approvedCtrl.signal.aborted || (await this.isKilled())) throw new ToolStoppedError(new Error("kill switch"));
       // Approved calls have no run: the guard's own signal lets the kill switch stop them too.
       return withTimeout(this.timeoutFor(rec.tool), this.approvedCtrl.signal, async (signal) => drain(await ex(rec.args, { run: null, requester: rec.requester, agent: rec.agent, approvalId: rec.id, signal }), signal));
     });
@@ -392,7 +395,7 @@ export class Guard {
   // ---------- kill switch ----------
 
   private killHandlers: (() => unknown)[] = [];
-  private approvedCtrl = new AbortController();
+  private approvedCtrl = newShared();
 
   /** Adds something to do when the kill switch is pulled (stop a queue, revoke tokens). */
   onKill(fn: () => unknown): void {
@@ -411,8 +414,8 @@ export class Guard {
       void this.audit(run, { tool: "*", outcome: "killed" });
     }
     this.active.clear();
+    // Stays aborted until revive(), so an approved call that was about to start cannot pick up a fresh signal.
     this.approvedCtrl.abort(new Error("kill switch"));
-    this.approvedCtrl = new AbortController();
     const storeErrors: string[] = [];
     const [killed, expired, revoked] = await Promise.allSettled([
       this.stores.kill.setKilled(true),
@@ -434,8 +437,16 @@ export class Guard {
   async revive(): Promise<void> {
     await this.stores.kill.setKilled(false);
     this.killedLocal = false;
+    this.approvedCtrl = newShared();
     this.killCache = null;
   }
+}
+
+/** One controller shared by all approved calls (many may listen at once). */
+function newShared(): AbortController {
+  const c = new AbortController();
+  setMaxListeners(0, c.signal);
+  return c;
 }
 
 /** Collects a streamed tool result (an async generator) into an array, so it can be checked and redacted like any

@@ -89,7 +89,10 @@ export async function withTimeout<T>(ms: number, parent: AbortSignal | undefined
   parent?.addEventListener("abort", onParent, { once: true });
   if (Number.isFinite(ms) && ms > 0 && ms <= MAX_TIMER_MS) timer = setTimeout(() => { const e = new ToolTimeoutError(ms); ctrl.abort(e); rejectStop(e); }, ms);
   try {
-    return await Promise.race([Promise.resolve().then(() => fn(ctrl.signal)), stop]);
+    return await Promise.race([Promise.resolve().then(() => {
+      if (ctrl.signal.aborted) throw ctrl.signal.reason instanceof Error ? ctrl.signal.reason : new ToolStoppedError(ctrl.signal.reason);
+      return fn(ctrl.signal);
+    }), stop]);
   } finally {
     if (timer) clearTimeout(timer);
     parent?.removeEventListener("abort", onParent);
@@ -101,9 +104,13 @@ export function anySignal(signals: AbortSignal[]): AbortSignal {
   const any = (AbortSignal as unknown as { any?: (s: AbortSignal[]) => AbortSignal }).any;
   if (typeof any === "function") return any.call(AbortSignal, signals);
   const ctrl = new AbortController();
+  const cleanups: (() => void)[] = [];
+  const done = () => { for (const c of cleanups) c(); };
   for (const s of signals) {
     if (s.aborted) { ctrl.abort(s.reason); break; }
-    s.addEventListener("abort", () => ctrl.abort(s.reason), { once: true });
+    const on = () => { ctrl.abort(s.reason); done(); };
+    s.addEventListener("abort", on, { once: true });
+    cleanups.push(() => s.removeEventListener("abort", on));
   }
   return ctrl.signal;
 }
