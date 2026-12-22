@@ -1,0 +1,58 @@
+-- taintwall tables for Postgres. Run once, or call migrate(sql) from taintwall/postgres.
+-- Every statement is safe to run again.
+
+create table if not exists taintwall_approvals (
+  id text primary key,
+  run_id text not null,
+  requester text not null,
+  agent text not null,
+  tool text not null,
+  args jsonb,
+  call_hash text not null,
+  summary text not null,
+  level text not null,
+  tainted boolean not null default false,
+  injection jsonb,
+  status text not null check (status in ('pending', 'running', 'executed', 'denied', 'expired', 'failed', 'unknown')),
+  created_at bigint not null,
+  decided_at bigint,
+  decided_by text,
+  result jsonb,
+  error text
+);
+create index if not exists taintwall_approvals_pending on taintwall_approvals (status, call_hash, created_at);
+
+create table if not exists taintwall_rate_events (
+  id bigserial primary key,
+  bucket text not null,
+  at bigint not null
+);
+create index if not exists taintwall_rate_events_bucket on taintwall_rate_events (bucket, at);
+
+create table if not exists taintwall_egress (
+  day text not null,
+  kind text not null,
+  count bigint not null default 0,
+  tokens bigint not null default 0,
+  primary key (day, kind)
+);
+
+create table if not exists taintwall_state (
+  name text primary key,
+  value text not null
+);
+
+create table if not exists taintwall_devices (
+  id text primary key,
+  name text not null,
+  public_jwk jsonb not null,
+  approve_jwk jsonb,
+  created_at bigint not null,
+  revoked_at bigint
+);
+
+create table if not exists taintwall_seen_requests (
+  key text primary key,
+  at bigint not null
+);
+create index if not exists taintwall_seen_requests_at on taintwall_seen_requests (at);

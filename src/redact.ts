@@ -1,0 +1,184 @@
+// India-first redaction. One-time codes, card numbers, Aadhaar and VID, PAN, UPI IDs, IFSC codes, bank account
+// numbers and secrets (API keys, bearer tokens, private keys, `password: ...`) are replaced with typed tokens before
+// text reaches a model. Phone numbers, order ids, PNRs and amounts stay.
+//
+// Every pattern is linear-time on hostile input: no two adjacent quantifiers can match the same characters without a
+// bound, and every string is capped before matching. test/redact.test.ts runs each one against 50,000 characters of
+// adversarial filler. Ported from Nat (lib/redactCore.mjs).
+
+export type RedactionKind = "secret" | "otp" | "card" | "aadhaar" | "pan" | "ifsc" | "upi" | "account";
+export type RedactionCounts = Partial<Record<RedactionKind, number>>;
+
+/** Longest string redaction will scan; anything longer is cut (and marked) first. */
+export const MAX_REDACT_LEN = 100_000;
+
+// ---------- one-time codes ----------
+
+const CODE_WORD = String.raw`(?:OTP|one[\s-]?time\s{1,3}pass(?:word|code)?|code|PIN|passcode|password|verification)`;
+// A 4 to 8 character code: digits with optional single spaces or hyphens ("482 193"), or an alphanumeric token with
+// at least one digit ("A4F9X2").
+const CODE = String.raw`(?:\d(?:[ -]?\d){3,7}|(?=[A-Za-z0-9]{4,8}\b)(?=[A-Za-z]{0,8}\d)[A-Za-z0-9]{4,8})`;
+const AFTER_WORD = new RegExp(String.raw`\b(${CODE_WORD})\b([^0-9A-Za-z]{0,6}(?:(?:is|was|:|-|of|for|to|share|use|enter|your|the|with|agent|delivery|order|parcel|login|log|sign|in|verify|account)[^0-9A-Za-z]{0,6}){0,6})(${CODE})(?![0-9A-Za-z])`, "gi");
+const BEFORE_WORD = new RegExp(String.raw`(?<![0-9A-Za-z])(${CODE})([^0-9A-Za-z]{0,6}(?:(?:is|as|your|the|delivery|login)[^0-9A-Za-z]{0,6}){0,4})(${CODE_WORD})\b`, "gi");
+const SHARE_BARE = /\b(share|tell|give)(\s{1,5}(?:the\s{1,5})?)(\d(?:[ -]?\d){3,7})(?![0-9A-Za-z])(\s{1,5}with\b)/gi;
+
+/** Removes a 4 to 8 character code near "OTP", "code", "PIN" or "password". */
+export function stripCodes(text: string): string {
+  return String(text ?? "")
+    .replace(AFTER_WORD, (_m, w: string, gap: string) => `${w}${gap}[code hidden]`)
+    .replace(BEFORE_WORD, (_m, _c, gap: string, w: string) => `[code hidden]${gap}${w}`)
+    .replace(SHARE_BARE, (_m, v: string, sp: string, _c, tail: string) => `${v}${sp}[code hidden]${tail}`);
+}
+
+// ---------- checksums ----------
+
+/** Luhn check for card numbers. */
+export function luhn(digits: string): boolean {
+  let sum = 0, alt = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let n = digits.charCodeAt(i) - 48;
+    if (n < 0 || n > 9) return false;
+    if (alt) { n *= 2; if (n > 9) n -= 9; }
+    sum += n; alt = !alt;
+  }
+  return digits.length > 0 && sum % 10 === 0;
+}
+
+const VD = [[0,1,2,3,4,5,6,7,8,9],[1,2,3,4,0,6,7,8,9,5],[2,3,4,0,1,7,8,9,5,6],[3,4,0,1,2,8,9,5,6,7],[4,0,1,2,3,9,5,6,7,8],
+  [5,9,8,7,6,0,4,3,2,1],[6,5,9,8,7,1,0,4,3,2],[7,6,5,9,8,2,1,0,4,3],[8,7,6,5,9,3,2,1,0,4],[9,8,7,6,5,4,3,2,1,0]];
+const VP = [[0,1,2,3,4,5,6,7,8,9],[1,5,7,6,2,8,3,0,9,4],[5,8,0,3,7,9,6,1,4,2],[8,9,1,6,0,4,3,5,2,7],[9,4,5,3,1,2,6,8,7,0],
+  [4,2,8,6,5,7,3,9,0,1],[2,7,9,3,8,0,6,4,1,5],[7,0,4,6,9,1,3,2,5,8]];
+
+/** Verhoeff check (Aadhaar and VID numbers carry one as their last digit). */
+export function verhoeff(digits: string): boolean {
+  let c = 0;
+  const d = String(digits).split("").reverse();
+  for (let i = 0; i < d.length; i++) {
+    const n = d[i]!.charCodeAt(0) - 48;
+    if (n < 0 || n > 9) return false;
+    c = VD[c]![VP[i % 8]![n]!]!;
+  }
+  return d.length > 0 && c === 0;
+}
+
+// ---------- patterns ----------
+
+// UPI handles of the main payment apps and banks. A handle outside this list is treated as an email address.
+const UPI_HANDLES = ["okaxis", "okhdfcbank", "oksbi", "okicici", "ybl", "ibl", "axl", "paytm", "upi", "apl", "yapl", "ptyes", "ptaxis",
+  "pthdfc", "ptsbi", "ikwik", "freecharge", "kotak", "kmbl", "icici", "hdfcbank", "sbi", "axisbank", "axisb", "pnb", "boi", "barodampay",
+  "unionbank", "cnrb", "idfcbank", "indus", "yesbank", "fbl", "federal", "rbl", "aubank", "jupiteraxis", "fam", "slice", "waaxis",
+  "wahdfcbank", "wasbi", "waicici", "naviaxis", "abfspay", "postbank", "dbs", "hsbc", "sc", "citi", "idbi", "jio", "airtel", "mbk"];
+const UPI = new RegExp(`(?<![A-Za-z0-9._-])[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}@(?:${UPI_HANDLES.join("|")})\\b(?![.@][a-zA-Z])`, "gi");
+// PAN and IFSC, any case (transcribed speech is often lower case).
+const PAN = /(?<![A-Za-z0-9])[A-Z]{3}[ABCFGHLJPTK][A-Z]\d{4}[A-Z](?![A-Za-z0-9])/gi;
+const IFSC = /(?<![A-Za-z0-9])[A-Z]{4}0[A-Z0-9]{6}(?![A-Za-z0-9])/gi;
+const PAN_ONE = /(?<![A-Za-z0-9])[A-Z]{3}[ABCFGHLJPTK][A-Z]\d{4}[A-Z](?![A-Za-z0-9])/i;
+const IFSC_ONE = /(?<![A-Za-z0-9])[A-Z]{4}0[A-Z0-9]{6}(?![A-Za-z0-9])/i;
+
+// Secrets that can sit in notes and documents. Every quantifier is bounded.
+const PEM_BLOCK = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]{0,8000}?-----END [A-Z ]{0,40}PRIVATE KEY-----/g;
+const BEARER = /\b(authorization\s{0,3}[:=]\s{0,3})?bearer\s{1,3}[A-Za-z0-9._~+/=-]{16,600}/gi;
+const ASSIGNED = /\b(pass(?:word|wd|phrase)?|pwd|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key)(["']?\s{0,3}[:=]\s{0,3}["']?)[^\s"',;]{8,300}/gi;
+const KNOWN_KEYS = /\b(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{30,255}|github_pat_[A-Za-z0-9_]{30,255}|xox[abprs]-[A-Za-z0-9-]{10,200}|sk-[A-Za-z0-9_-]{20,200}|sk_live_[A-Za-z0-9]{16,200}|rk_live_[A-Za-z0-9]{16,200}|glpat-[A-Za-z0-9_-]{20,100})\b/g;
+
+/** Hides private keys, bearer tokens, `password: ...` style assignments and well-known API key shapes. */
+export function redactSecrets(input: string): { text: string; count: number } {
+  let n = 0;
+  const s = String(input ?? "")
+    .replace(PEM_BLOCK, () => { n++; return "[PRIVATE KEY]"; })
+    .replace(BEARER, (_m, pre?: string) => { n++; return `${pre ?? ""}Bearer [SECRET]`; })
+    .replace(ASSIGNED, (_m, k: string, sep: string) => { n++; return `${k}${sep}[SECRET]`; })
+    .replace(KNOWN_KEYS, () => { n++; return "[SECRET]"; });
+  return { text: s, count: n };
+}
+
+// Aadhaar: the 4-4-4 grouped form anywhere, or 12 digits run together only next to an Aadhaar or UID word. A plain
+// 12 digit run (a phone number with 91, an order id) is left alone.
+const AADHAAR_GROUPED = /(?<![\d])([2-9]\d{3})[ -](\d{4})[ -](\d{4})(?![\d])/g;
+const AADHAAR_WORD = /(?<![A-Za-z])(aadhaa?r|uid)(?![A-Za-z])([^\n\d]{0,30})([2-9]\d{11})(?!\d)/gi;
+// VID (Aadhaar's 16 digit virtual id), next to a VID word.
+const VID = /(?<![A-Za-z])(vid|virtual\s{1,3}id)(?![A-Za-z])([^\n\d]{0,30})(\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4})(?!\d)/gi;
+// Cards: grouped 4-4-4-4(-3) / 4-6-5, or any bare run of 13 to 19 digits (not glued to letters, so "OD1234..." order
+// ids stay); both only when the Luhn check passes.
+const CARD_GROUPED = /(?<!\d)(?:\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{4}(?:[ -]\d{3})?|\d{4}[ -]\d{6}[ -]\d{5})(?!\d)/g;
+const CARD_BARE = /(?<![A-Za-z0-9_])\d{13,19}(?![A-Za-z0-9_])/g;
+// Account numbers: 9 to 18 digits after an account word, with a short, bounded gap ("A/c no.: ", "account_number=").
+const ACCOUNT = /(?<![A-Za-z0-9])(a\/c|acct|account)((?:[\s_]{0,3}(?:no\.?|num(?:ber)?|#))?[\s_]{0,3}[:.=-]?\s{0,3})(\d{9,18})(?!\d)/gi;
+
+export function addCounts(into: RedactionCounts, more: RedactionCounts | undefined): RedactionCounts {
+  for (const [k, v] of Object.entries(more ?? {})) into[k as RedactionKind] = (into[k as RedactionKind] ?? 0) + (v ?? 0);
+  return into;
+}
+
+/** Redacts one string. Returns the cleaned text and how many of each kind were removed. */
+export function redactText(input: string): { text: string; counts: RedactionCounts } {
+  const counts: RedactionCounts = {};
+  const bump = (k: RedactionKind) => { counts[k] = (counts[k] ?? 0) + 1; };
+  let s = String(input ?? "");
+  if (!s) return { text: s, counts };
+  if (s.length > MAX_REDACT_LEN) s = `${s.slice(0, MAX_REDACT_LEN)} [truncated]`;
+  // Secrets first, so their digits are never mistaken for anything else.
+  const sec = redactSecrets(s);
+  s = sec.text;
+  if (sec.count) counts.secret = sec.count;
+  // One-time codes next (they may sit next to an account or card word).
+  const before = (s.match(/\[code hidden\]/g) ?? []).length;
+  s = stripCodes(s);
+  const otp = (s.match(/\[code hidden\]/g) ?? []).length - before;
+  if (otp > 0) counts.otp = otp;
+  s = s.replace(VID, (m, w: string, gap: string, d: string) => { if (!verhoeff(d.replace(/\D/g, ""))) return m; bump("aadhaar"); return `${w}${gap}[VID]`; });
+  // Account numbers before bare cards: an account number next to "A/c" can also pass the Luhn check.
+  s = s.replace(ACCOUNT, (_m, w: string, gap: string) => { bump("account"); return `${w}${gap}[ACCOUNT]`; });
+  s = s.replace(CARD_GROUPED, (m) => { if (!luhn(m.replace(/\D/g, ""))) return m; bump("card"); return "[CARD]"; });
+  s = s.replace(CARD_BARE, (m) => { if (!luhn(m)) return m; bump("card"); return "[CARD]"; });
+  s = s.replace(AADHAAR_GROUPED, (m, a: string, b: string, c: string) => { if (!verhoeff(`${a}${b}${c}`)) return m; bump("aadhaar"); return "[AADHAAR]"; });
+  s = s.replace(AADHAAR_WORD, (m, w: string, gap: string, d: string) => { if (!verhoeff(d)) return m; bump("aadhaar"); return `${w}${gap}[AADHAAR]`; });
+  s = s.replace(PAN, () => { bump("pan"); return "[PAN]"; });
+  s = s.replace(IFSC, () => { bump("ifsc"); return "[IFSC]"; });
+  s = s.replace(UPI, () => { bump("upi"); return "[UPI]"; });
+  return { text: s, counts };
+}
+
+// A JSON key that names a sensitive field ("card_number", "accountNo", "upiId", "aadhaar"): its value is redacted
+// whole when it carries digits or looks like the identifier, even with no keyword in the value itself.
+const KEY_KIND: [RegExp, Exclude<RedactionKind, "secret" | "otp">][] = [
+  [/\bpan\b/, "pan"],
+  [/\b(card|cc|cvv|cvc)\b/, "card"],
+  [/\b(account|acct|acc|a\/c|iban)\b/, "account"],
+  [/\b(upi|vpa)\b/, "upi"],
+  [/\b(aadhaar|aadhar|uid|vid)\b/, "aadhaar"],
+  [/\bifsc\b/, "ifsc"],
+];
+type KeyKind = (typeof KEY_KIND)[number][1];
+
+/** The redaction kind a JSON key implies, or null (camelCase and snake_case aware). */
+export function keyKind(key: string): KeyKind | null {
+  const words = String(key ?? "").slice(0, 64).replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_\-.]+/g, " ").toLowerCase();
+  for (const [re, kind] of KEY_KIND) if (re.test(words)) return kind;
+  return null;
+}
+const TOKEN: Record<KeyKind, string> = { card: "[CARD]", account: "[ACCOUNT]", upi: "[UPI]", aadhaar: "[AADHAAR]", pan: "[PAN]", ifsc: "[IFSC]" };
+
+/** Redacts every string inside a JSON-like value (a tool result), keeping its shape. Values under a sensitive key are
+ *  redacted whole when they carry 3+ digits or match the identifier. Returns a copy; the input is not changed. */
+export function redactDeep<T>(v: T, counts: RedactionCounts = {}, depth = 0, kindHint: KeyKind | null = null): T {
+  if (depth > 12) return v;
+  if (kindHint && (typeof v === "string" || typeof v === "number" || typeof v === "bigint")) {
+    const s = String(v);
+    const looks = /\d{3}/.test(s.replace(/[\s-]/g, "")) || (kindHint === "upi" && /@/.test(s)) || (kindHint === "pan" && PAN_ONE.test(s)) || (kindHint === "ifsc" && IFSC_ONE.test(s));
+    if (looks) { counts[kindHint] = (counts[kindHint] ?? 0) + 1; return TOKEN[kindHint] as T; }
+  }
+  if (typeof v === "string") { const r = redactText(v); addCounts(counts, r.counts); return r.text as T; }
+  if (typeof v === "number" && Number.isFinite(v) && Math.abs(v) >= 1e12) {
+    const s = String(Math.trunc(Math.abs(v)));
+    if (s.length >= 13 && s.length <= 19 && luhn(s)) { counts.card = (counts.card ?? 0) + 1; return "[CARD]" as T; }
+    return v;
+  }
+  if (Array.isArray(v)) return v.map((x) => redactDeep(x, counts, depth + 1, kindHint)) as T;
+  if (v && typeof v === "object" && !(v instanceof Date)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, x] of Object.entries(v)) out[k] = redactDeep(x, counts, depth + 1, keyKind(k));
+    return out as T;
+  }
+  return v;
+}

@@ -1,0 +1,93 @@
+// What taintwall needs to keep between calls. Use memoryStores() for tests and single-process apps, postgresStores()
+// for anything that runs on more than one server, or write your own against these interfaces.
+import type { InjectionScore, Level } from "../types.js";
+
+export type ApprovalStatus = "pending" | "running" | "executed" | "denied" | "expired" | "failed" | "unknown";
+
+export interface ApprovalRecord {
+  id: string;
+  runId: string;
+  requester: string;
+  agent: string;
+  tool: string;
+  args: unknown;
+  /** Hash of the exact tool and arguments. An approval answer must carry the same hash. */
+  callHash: string;
+  summary: string;
+  level: Level;
+  tainted: boolean;
+  injection: InjectionScore | null;
+  status: ApprovalStatus;
+  createdAt: number;
+  decidedAt: number | null;
+  decidedBy: string | null;
+  result: unknown;
+  error: string | null;
+}
+
+export interface ApprovalStore {
+  insert(rec: ApprovalRecord): Promise<void>;
+  get(id: string): Promise<ApprovalRecord | null>;
+  /** A pending record with this hash created at or after `since`, or null. */
+  findPending(callHash: string, since: number): Promise<ApprovalRecord | null>;
+  countPending(since: number): Promise<number>;
+  /** Keep the worst of what a reused card has seen: tainted if either was, the higher injection score. */
+  mergeRisk(id: string, tainted: boolean, injection: InjectionScore | null): Promise<void>;
+  /** Moves a record from one of `from` to `to` in one step, only if it was created at or after `createdSince` (when
+   *  given). Returns the updated record, or null if it was not in one of those states. This is what makes an approval
+   *  run at most once. */
+  transition(id: string, from: ApprovalStatus[], to: ApprovalStatus, patch?: Partial<Pick<ApprovalRecord, "decidedAt" | "decidedBy" | "result" | "error">>, createdSince?: number): Promise<ApprovalRecord | null>;
+  /** Marks pending records created before `before` as expired. */
+  expire(before: number): Promise<number>;
+  /** Marks every pending record as expired (kill switch). */
+  expireAll(): Promise<number>;
+  /** Marks running records decided before `before` as unknown (they may or may not have happened). */
+  markStuck(before: number): Promise<ApprovalRecord[]>;
+  list(status: ApprovalStatus, limit?: number): Promise<ApprovalRecord[]>;
+}
+
+export interface RateStore {
+  /** Counts one event in each bucket, then returns the name of the first bucket now over its limit (its events from
+   *  this call are removed again), or null. Parallel calls may over-refuse under a race, never over-admit. */
+  take(buckets: { name: string; limit: number; windowMs: number }[], now: number): Promise<string | null>;
+}
+
+export interface EgressStore {
+  add(day: string, kind: string, count: number, tokens: number): Promise<void>;
+  report(sinceDay: string): Promise<{ day: string; kind: string; count: number; tokens: number }[]>;
+}
+
+export interface KillStore {
+  isKilled(): Promise<boolean>;
+  setKilled(killed: boolean): Promise<void>;
+}
+
+export interface DeviceRecord {
+  id: string;
+  name: string;
+  /** Public key for ordinary signed requests (JWK: EC P-256 or Ed25519). */
+  publicJwk: JsonWebKey;
+  /** Separate key that can sign approvals (on a phone, one that needs a fingerprint). Null: this device cannot approve. */
+  approveJwk: JsonWebKey | null;
+  createdAt: number;
+  revokedAt: number | null;
+}
+
+export interface DeviceStore {
+  put(device: DeviceRecord): Promise<void>;
+  get(id: string): Promise<DeviceRecord | null>;
+  revoke(id: string, at: number): Promise<boolean>;
+  revokeAll(at: number): Promise<number>;
+  /** Remembers a signed request. Returns false if it was seen before (a replay). */
+  remember(key: string, at: number): Promise<boolean>;
+  /** Forgets remembered requests older than `before`. */
+  forgetBefore(before: number): Promise<void>;
+}
+
+export interface Stores {
+  approvals: ApprovalStore;
+  rate: RateStore;
+  egress: EgressStore;
+  kill: KillStore;
+  devices: DeviceStore;
+}
