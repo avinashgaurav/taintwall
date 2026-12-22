@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.1.1
+## 0.1.2 (2026-12-22)
+
+- Shorter README: the details moved to pages in [docs/](https://github.com/avinashgaurav/taintwall/tree/main/docs). Links on
+  the npm page now work. No library code changes (the imports test now also checks the docs pages).
+
+## 0.1.1 (2026-12-22)
 
 - **Strands Agents adapter** (`taintwall/adapters/strands`): a plugin on the SDK's before and after tool-call hooks.
   A call checked while a read is still running in the same run treats the run as tainted (fail closed). Text and JSON

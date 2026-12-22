@@ -1,6 +1,6 @@
 {
   "name": "taintwall",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "A safety layer between an AI agent and its tools: taint gating, approvals bound to the exact action, injection scoring, rate limits, run budgets, India-first redaction and safe fetch.",
   "type": "module",
   "license": "MIT",
