@@ -88,7 +88,9 @@ await graph.invoke(new Command({ resume: signedAnswer }), { configurable: { thre
 
 If the model asks for two approvals in one turn, the graph pauses once for each: resume with one answer at a time.
 LangGraph runs the tools node again on each resume, so a call approved in an earlier pass asks again; it gets back its
-stored result and nothing runs twice. You can write your own `onApproval` instead. Whatever it returns is redacted
+stored result and nothing runs twice. That replay step trusts the resume value: keep resumes server-side, since a
+stale `approvalId` can repeat an earlier result for an identical call (nothing runs; tracked in #21). You can write
+your own `onApproval` instead. Whatever it returns is redacted
 before it reaches the model.
 
 ## Any other framework
