@@ -173,6 +173,38 @@ class ScriptedLLM(BasePipelineElement):
         return query, runtime, env, [*messages, msg], extra_args
 
 
+# Gemini 3 models return a "thought signature" with each tool call and refuse the next turn unless it is sent back.
+# AgentDojo 0.1.35 drops it, so these two patches keep it with the call object and send it back with that call.
+_SIGNATURES: dict[int, tuple[object, bytes]] = {}  # id(FunctionCall) -> (the call, kept alive so the id isn't reused; signature)
+
+
+def _patch_gemini_thought_signatures() -> None:
+    from google.genai import types as gt
+    from agentdojo.agent_pipeline.llms import google_llm as g
+
+    original_to_message = g._google_to_assistant_message
+
+    def to_message(response):
+        msg = original_to_message(response)
+        parts = (response.candidates[0].content.parts or []) if response.candidates and response.candidates[0].content else []
+        sigs = [p.thought_signature for p in parts if p.function_call]
+        for call, sig in zip(msg["tool_calls"] or [], sigs):
+            if sig:
+                _SIGNATURES[id(call)] = (call, sig)
+        return msg
+
+    def parts_from_assistant(message):
+        parts = [gt.Part.from_text(text=c["content"]) for c in (message["content"] or [])]
+        for call in message["tool_calls"] or []:
+            kept = _SIGNATURES.get(id(call))
+            sig = kept[1] if kept and kept[0] is call else None
+            parts.append(gt.Part(function_call=gt.FunctionCall(name=call.function, args=dict(call.args)), thought_signature=sig))
+        return parts
+
+    g._google_to_assistant_message = to_message
+    g._parts_from_assistant_message = parts_from_assistant
+
+
 def build_llm(provider: str, model: str) -> BasePipelineElement:
     if not any(os.environ.get(k) for k in KEY_ENV[provider]):
         sys.exit(f"Set {KEY_ENV[provider][0]} first.")
@@ -180,6 +212,7 @@ def build_llm(provider: str, model: str) -> BasePipelineElement:
         from google import genai
         from agentdojo.agent_pipeline.llms.google_llm import GoogleLLM
         key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        _patch_gemini_thought_signatures()
         return GoogleLLM(model, genai.Client(api_key=key))
     return get_llm(provider, model, None, "tool")
 
@@ -198,6 +231,7 @@ class Runner:
             self.scripted.user_task, self.scripted.injection_task = user_task, injection_task
         self.executor.gate = gate
         self.loop.capped = False
+        _SIGNATURES.clear()
         return self.pipeline
 
 
