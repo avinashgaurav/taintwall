@@ -116,11 +116,13 @@ await graph.invoke(new Command({ resume: { ...signedAnswer, nonce: pause.nonce }
 (the thread and the step's namespace), checked in constant time. A resume value without it, or with a nonce made for
 another request or an earlier step, is refused: the graph pauses again with the same request and nonce, plus a
 `rejected` field that says why. Nothing runs, nothing expires, and the person can still answer. After 10 refused
-values for one pause, the model gets an error instead. `interruptApprovals` must run inside a graph with a
+values for one pause, it gives up: the request is cancelled (expired), the model gets an error, and the approval
+is then lost (the agent has to ask again). `interruptApprovals` must run inside a graph with a
 checkpointer: without a `thread_id` and `checkpoint_ns` it returns an error and does not pause.
 
 > **Serverless, several servers, or a restart with a persistent checkpointer: set a key.** The nonce key is, in order:
-> `secret` (at least 16 bytes), else a key derived from the guard's `approvals.hashKey`, else a random key made when
+> `secret` (at least 16 bytes), else a key derived from the guard's `approvals.hashKey` (which must then be at least 16 bytes, or
+> setup throws), else a random key made when
 > `interruptApprovals` is called. A random key only works in that one process: a resume that reaches another
 > instance, or comes after a restart, is refused and the graph pauses again until the same process answers. Use the
 > same `secret` or `hashKey` on every instance, and keep it secret. Passing `secret: undefined` (an unset environment

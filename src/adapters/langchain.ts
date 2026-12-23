@@ -219,7 +219,7 @@ export interface InterruptApprovalsOptions {
   /** The conversation's taint, so an approved read taints the next turn. */
   taint?: TaintState;
   /** Key for the nonce in each pause (at least 16 bytes). Without it, the key is derived from the guard's
-   *  `approvals.hashKey` when one is set, and otherwise made randomly when interruptApprovals is called (so a resume
+   *  `approvals.hashKey` when one is set (it must then be at least 16 bytes), and otherwise made randomly when interruptApprovals is called (so a resume
    *  only works in that process). Set one of the two for serverless, several servers, or a restart with a persistent
    *  checkpointer. Keep it secret. */
   secret?: string | Buffer;
@@ -289,7 +289,12 @@ export function interruptApprovals(guard: Guard, o: InterruptApprovalsOptions): 
       rejected = checkResume(got, (id) => mint(id, scope));
       if (!rejected) answer = got as ApprovalResume;
     }
-    if (!answer) return refuse(`${rejected} Too many refused answers for this pause. Nothing was run.`);
+    if (!answer) {
+      // Give up, and cancel the request too: no pause is left that could answer it, so it must not sit in
+      // guard.pending() as a card nobody can act on.
+      await guard.stores.approvals.transition(info.approvalId, ["pending"], "expired").catch(() => null);
+      return refuse(`Too many refused answers for this pause, so the request was cancelled. Last reason: ${rejected ?? "unknown"} Nothing was run.`);
+    }
     const { nonce: _nonce, ...signed } = answer;
 
     if (signed.approvalId !== info.approvalId) {

@@ -17,6 +17,9 @@ This is a breaking change, so the next release should be 0.3.0 (package.json is 
 - New option `secret` (at least 16 bytes). Without it the nonce key is derived (HKDF) from the guard's
   `approvals.hashKey` when one is set, else it is random per process. Serverless, several servers, or a restart with a
   persistent checkpointer need one of the two. Pauses saved before the upgrade have no nonce and are paused again.
+- Passing `secret: undefined` explicitly (an unset environment variable, say) now throws at setup, and a `hashKey`
+  used for the nonce key must be at least 16 bytes. After 10 refused resume values for one pause, the request is
+  cancelled and the model gets an error: that approval is lost.
 
 ## 0.2.1 (2026-12-23)
 

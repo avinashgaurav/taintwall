@@ -184,10 +184,12 @@ export class Approvals {
   }
 
   /** A key derived (HKDF-SHA256) from `hashKey` for another purpose named by `label`, or null without a hashKey. The
-   *  hashKey itself is never handed out. Used by adapters that need a key every server shares. */
+   *  hashKey itself is never handed out. Used by adapters that need a key every server shares. Throws if the hashKey
+   *  is shorter than 16 bytes, which is too short to key anything else. */
   derivedKey(label: string): Buffer | null {
     const k = this.opts.hashKey;
     if (k === undefined || k.length === 0) return null;
+    if ((typeof k === "string" ? Buffer.byteLength(k) : k.length) < 16) throw new Error("taintwall: approvals.hashKey must be at least 16 bytes to derive a key from it. Use a longer hashKey, or pass the adapter its own secret.");
     return Buffer.from(hkdfSync("sha256", k, "taintwall", label, 32));
   }
 

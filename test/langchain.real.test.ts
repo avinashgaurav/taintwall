@@ -187,15 +187,17 @@ describe("LangChain adapter with the real @langchain/core", () => {
     const sendEmail = tool(async () => "sent", { name: "send_email", description: "send", schema });
     let resume: any;
     let pause: any;
-    const onApproval = interruptApprovals(t.guard, { interrupt: (v) => { pause = v; return resume; }, executors: { send_email: () => "sent" } });
+    const onApproval = interruptApprovals(t.guard, { interrupt: (v) => { pause = v; if (!resume) throw new Error("paused"); return resume; }, executors: { send_email: () => "sent" } });
     const [g] = guardLangChainTools(t.guard, t.run, [sendEmail], { onApproval });
-    await guardLangChainTools(t.guard, t.run, [sendEmail], { onApproval: () => "waiting" })[0]!.invoke({ text: "other" });
-    const other = (await t.guard.pending())[0]!;
-    // An interrupt that never pauses and keeps returning a bad answer: refused after a few tries, not a loop.
-    resume = { approvalId: other.id, callHash: other.callHash, approve: true, approver: "me", at: Date.now(), proof: "x", nonce: "x" };
-    expect(JSON.parse(await g!.invoke({ text: "mine" }, LG) as string)).toMatchObject({ status: "error", error: expect.stringMatching(/Too many refused/) });
-    expect(pause.rejected).toMatch(/does not belong to this pause/);
+    // Two pauses in the same task: "other" and "mine".
+    await expect(g!.invoke({ text: "other" }, LG)).rejects.toThrow("paused");
+    const otherPause = pause;
+    await expect(g!.invoke({ text: "mine" }, LG)).rejects.toThrow("paused");
     const mine = (await t.guard.pending()).find((p) => (p.args as any).text === "mine")!;
+    const other = (await t.guard.pending()).find((p) => (p.args as any).text === "other")!;
+    // The answer to "other", with its own valid nonce, given at the pause for "mine": refused, nothing runs.
+    resume = { approvalId: other.id, callHash: other.callHash, approve: true, approver: "me", at: Date.now(), proof: "x", nonce: otherPause.nonce };
+    expect(JSON.parse(await g!.invoke({ text: "mine" }, LG) as string)).toMatchObject({ status: "error", error: expect.stringMatching(/different request/) });
     const a = { approvalId: mine.id, callHash: mine.callHash, approve: false, approver: "me", at: Date.now() };
     resume = { ...a, proof: signAnswerHmac(a, SECRET), nonce: pause.nonce };
     expect(JSON.parse(await g!.invoke({ text: "mine" }, LG) as string)).toMatchObject({ status: "denied" });
@@ -424,6 +426,60 @@ describe("interruptApprovals: nonce key and expiry", () => {
     expect(() => interruptApprovals(t.guard, { interrupt: () => null, secret: Buffer.alloc(15) })).toThrow(/at least 16 bytes/);
     expect(() => interruptApprovals(t.guard, { interrupt: () => null, secret: "\u00e9".repeat(8) })).not.toThrow();   // 8 characters, 16 bytes
     expect(() => interruptApprovals(t.guard, { interrupt: () => null, secret: process.env.TAINTWALL_NO_SUCH_VAR })).toThrow(/undefined/);
+  });
+
+  // A stand-in interrupt that returns `bad` resume values one after another, then `good` (or pauses if there is none).
+  async function withBadAnswers(bad: number, good: boolean) {
+    const t = setup();
+    let pause: any;
+    let first = true;
+    let given = 0;
+    let ran = 0;
+    let resume: any;
+    const onApproval = interruptApprovals(t.guard, {
+      interrupt: (v) => {
+        pause = v;
+        if (first) { first = false; throw new Error(PAUSED); }
+        if (given < bad) { given++; return { approvalId: v.approvalId, nonce: "wrong" }; }
+        if (resume) return resume;
+        throw new Error(PAUSED);
+      },
+      executors: { send_email: () => { ran++; return "sent"; } },
+    });
+    const [g] = guardLangChainTools(t.guard, t.run, [sendTool()], { onApproval });
+    await expect(g!.invoke({ text: "x" }, LG)).rejects.toThrow(PAUSED);
+    const p = (await t.guard.pending())[0]!;
+    if (good) {
+      const a = { approvalId: p.id, callHash: p.callHash, approve: true, approver: "me", at: Date.now() };
+      resume = { ...a, proof: signAnswerHmac(a, SECRET), nonce: pause.nonce };
+    }
+    let out: unknown;
+    try { out = await g!.invoke({ text: "x" }, LG); } catch (e) { out = (e as Error).message; }
+    return { t, out, ran, p, given: () => given, pause, ranNow: () => ran };
+  }
+
+  it("cap boundary: 10 refused answers and then a good one still runs the call once", async () => {
+    const r = await withBadAnswers(10, true);
+    expect(r.out).toBe("sent");
+    expect(r.ranNow()).toBe(1);
+    expect(r.given()).toBe(10);
+    expect(r.pause.rejected).toMatch(/does not belong/);   // the good answer came at the last re-pause allowed
+    expect(await r.t.guard.pending()).toEqual([]);
+  });
+
+  it("cap boundary: 11 refused answers give up, cancel the request and leave nothing pending", async () => {
+    const r = await withBadAnswers(11, true);
+    expect(JSON.parse(r.out as string)).toMatchObject({ status: "error", error: expect.stringMatching(/^Too many refused answers for this pause, so the request was cancelled\. Last reason: This answer does not belong to this pause .*\. Nothing was run\.$/) });
+    expect(r.ranNow()).toBe(0);
+    expect(r.given()).toBe(11);
+    expect((await r.t.guard.stores.approvals.get(r.p.id))!.status).toBe("expired");
+    expect(await r.t.guard.pending()).toEqual([]);
+  });
+
+  it("a hashKey shorter than 16 bytes cannot key the nonce: setup throws", () => {
+    const guard = createGuard({ policy, approvals: { hashKey: "short-key" } });
+    expect(() => interruptApprovals(guard, { interrupt: () => null })).toThrow(/hashKey must be at least 16 bytes/);
+    expect(() => interruptApprovals(guard, { interrupt: () => null, secret: "a-shared-secret-16+" })).not.toThrow();
   });
 
   it("a replay of a request that failed returns an error and does not expire the new duplicate", async () => {
