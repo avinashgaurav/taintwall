@@ -101,18 +101,45 @@ import { interrupt, Command } from "@langchain/langgraph";
 import { guardLangChainTools, interruptApprovals } from "taintwall/adapters/langchain";
 
 const tools = guardLangChainTools(guard, () => run, [searchInbox, sendEmail], {
-  onApproval: interruptApprovals(guard, { interrupt, executors: { send_email: (args) => sendEmail.invoke(args) }, taint: convo }),
+  onApproval: interruptApprovals(guard, {
+    interrupt,
+    executors: { send_email: (args) => sendEmail.invoke(args) },
+    taint: convo,
+    secret: process.env.INTERRUPT_SECRET!,  // see the note below; leave the option out only for one process
+  }),
 });
-// Needs a checkpointer. Later, when the person answers:
-await graph.invoke(new Command({ resume: signedAnswer }), { configurable: { thread_id } });
+// Needs a checkpointer. The pause is in result.__interrupt__[0].value:
+// { approvalId, tool, args, reason, nonce, rejected? }. Later, when the person answers:
+await graph.invoke(new Command({ resume: { ...signedAnswer, nonce: pause.nonce } }), { configurable: { thread_id } });
 ```
 
+**The resume value must carry the pause's `nonce`.** The nonce is an HMAC of the request id and the LangGraph task
+(the thread and the step's namespace), checked in constant time. A resume value without it, or with a nonce made for
+another request or an earlier step, is refused: the graph pauses again with the same request and nonce, plus a
+`rejected` field that says why. Nothing runs, nothing expires, and the person can still answer. After 10 refused
+values for one pause, it gives up: the request is cancelled (expired), the model gets an error, and the approval
+is then lost (the agent has to ask again). `interruptApprovals` must run inside a graph with a
+checkpointer: without a `thread_id` and `checkpoint_ns` it returns an error and does not pause.
+
+> **Serverless, several servers, or a restart with a persistent checkpointer: set a key.** The nonce key is, in order:
+> `secret` (at least 16 bytes), else a key derived from the guard's `approvals.hashKey` (which must then be at least 16 bytes, or
+> setup throws), else a random key made when
+> `interruptApprovals` is called. A random key only works in that one process: a resume that reaches another
+> instance, or comes after a restart, is refused and the graph pauses again until the same process answers. Use the
+> same `secret` or `hashKey` on every instance, and keep it secret. Passing `secret: undefined` (an unset environment
+> variable) throws at setup.
+>
+> **Upgrading from 0.2.x:** pauses saved before the upgrade have no nonce, and old resume values have none either. They
+> are refused and the graph pauses again; answer the new pause with its `nonce`.
+
 If the model asks for two approvals in one turn, the graph pauses once for each: resume with one answer at a time.
-LangGraph runs the tools node again on each resume, so a call approved in an earlier pass asks again; it gets back its
-stored result and nothing runs twice. That replay step trusts the resume value: keep resumes server-side, since a
-stale `approvalId` can repeat an earlier result for an identical call (nothing runs; tracked in #21). You can write
-your own `onApproval` instead. Whatever it returns is redacted
-before it reaches the model.
+LangGraph runs the tools node again on each resume, so a call approved in an earlier pass asks again and gets its old
+answer back. Its stored result is returned (or its decline), and the new duplicate request is expired: nothing runs
+twice. This replay is accepted only when the old answer's nonce was made for the same task and the earlier request is
+for the same call and requester. An old answer from an earlier turn does not fit, so it cannot repeat an earlier
+result, expire a waiting request or decline a new one. If the earlier request failed or its outcome is unknown, the
+model gets an error and the duplicate stays waiting. You can write your own `onApproval` instead. Whatever it returns
+is redacted before it reaches the model.
 
 ## Genkit
 
