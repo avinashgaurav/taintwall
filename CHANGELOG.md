@@ -12,6 +12,8 @@
 - Hindi words count as the English ones do: "ओटीपी" / "ओटिपी", "कोड", "पिन", "पासवर्ड" (one-time codes), "आधार"
   (Aadhaar) and "खाता" with "संख्या", "नंबर", "नम्बर", "क्रमांक", "नं." or "सं." (account number). Phone numbers
   still stay, in any digits.
+  This also applies to ASCII digits: text like "कोड 2024" or "पिन 1234" now has the number hidden, as "code 2024"
+  already did. These Hindi words are new in this release.
 - Under a sensitive JSON key (`account_number`, `card`, ...), a value with three or more non-ASCII digits is now
   hidden whole, as one with ASCII digits was.
 - Known limit: which digit sets are read follows the Node runtime's Unicode tables, so Node 20 does not read digit
