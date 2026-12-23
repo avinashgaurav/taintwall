@@ -20,6 +20,12 @@ This is a breaking change, so the next release should be 0.3.0 (package.json is 
 - Passing `secret: undefined` explicitly (an unset environment variable, say) now throws at setup, and a `hashKey`
   used for the nonce key must be at least 16 bytes. After 10 refused resume values for one pause, the request is
   cancelled and the model gets an error: that approval is lost.
+- **Genkit**: `guardGenkitTools` (and `guardGenkitTool`) wrap Genkit tools so a call you make yourself, and a call from a
+  `generate()`, prompt or resume without `genkitGuard` in `use`, goes through the guard too. Use both: with the
+  middleware, each call is checked exactly once (the middleware gives the checked tool run a one-use pass, which tool
+  arguments and nested tool calls cannot get). `genkitExecutors` runs approved calls with the original tools. If the pass does not reach the tool (a middleware
+  after `genkitGuard`, or a Genkit version that copies the call), the call is refused with a "pass mismatch" reason
+  and written to the audit log. `genkitExecutors` returns only a multipart tool's `output` and drops its content parts. Closes #22.
 
 ## 0.2.1 (2026-12-23)
 
