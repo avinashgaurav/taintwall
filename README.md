@@ -111,7 +111,7 @@ import { guardVercelTools } from "taintwall/adapters/vercel-ai";
 await generateText({ model, tools: guardVercelTools(guard, run, tools), prompt });
 ```
 
-Each adapter, the Strands and ADK plugins, the Genkit middleware (it covers only `generate()` calls that include it), what each one does not cover, and the approval flow: [docs/adapters.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md). For any
+Each adapter, the Strands and ADK plugins, the Genkit middleware and guarded tools (use both), what each one does not cover, and the approval flow: [docs/adapters.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md). For any
 other framework, use `guard.check(run, call)` before the tool and `guard.observe(run, call, output)` after.
 
 ## What taintwall does not do

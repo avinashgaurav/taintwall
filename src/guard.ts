@@ -13,7 +13,7 @@ import { scoreInjection, type InjectionOptions } from "./injection.js";
 import { checkPath, globToRegExp, type PathRules } from "./paths.js";
 import { Policy, type PolicyConfig, type ToolPolicy } from "./policy.js";
 import { RateLimiter, type Limit, type RateLimitConfig } from "./ratelimit.js";
-import { redactDeep, type RedactionCounts } from "./redact.js";
+import { redactDeep, redactText, type RedactionCounts } from "./redact.js";
 import { memoryStores } from "./stores/memory.js";
 import type { ApprovalRecord, Stores } from "./stores/types.js";
 import type { AuditEvent, AuditSink, BudgetLimits, Decision, InjectionScore, Run, TaintState, ToolCall } from "./types.js";
@@ -340,6 +340,12 @@ export class Guard {
   private failSafe(run: Run, call: ToolCall) {
     run.taint.tainted = true;
     run.taint.sources.push(call.tool);
+  }
+
+  /** @internal Writes an audit event for a call an adapter refused before it reached check (a policy block). For
+   *  taintwall's own adapters only, not part of the documented API. The reason is capped, redacted and prefixed. */
+  async recordRefusal(run: Run, call: ToolCall, reason: string): Promise<void> {
+    await this.block(run, call, "policy", `adapter: ${redactText(String(reason).slice(0, 500)).text}`);
   }
 
   /** Runs a tool defined with defineTool, through the guard. */
