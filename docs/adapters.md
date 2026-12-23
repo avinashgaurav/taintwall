@@ -27,8 +27,9 @@ const agent = new Agent({ model, tools, plugins: [strandsGuard(guard, run)] });
 import { guardLangChainTools } from "taintwall/adapters/langchain";
 const tools = guardLangChainTools(guard, run, [searchInbox, sendEmail]);
 
-// Firebase Genkit (a generate middleware on Genkit's tool-call hook)
-import { genkitGuard } from "taintwall/adapters/genkit";
+// Firebase Genkit (a generate middleware on Genkit's tool-call hook, plus wrapped tools for the calls it misses)
+import { genkitGuard, guardGenkitTools } from "taintwall/adapters/genkit";
+const tools = guardGenkitTools(guard, run, [readInbox, saveNote]);
 const res = await ai.generate({ prompt, tools, use: [genkitGuard(guard, run)] });
 // Google ADK for TypeScript (a plugin on ADK's before and after tool callbacks)
 import { adkGuard } from "taintwall/adapters/adk";
@@ -115,23 +116,50 @@ before it reaches the model.
 
 ## Genkit
 
-`genkitGuard` is a Genkit generate middleware (genkit 1.45 or later). Its `tool` hook sends every tool call that
-`generate()` runs through the guard, but only in a call that has it in `use`. **A `generate()` call without it runs
-tools with no check at all**, critical ones included. See "Not covered" below. Put it last in `use`: a middleware after it could change a call after the check.
-A middleware before it must not rename a call's tool, since Genkit runs the tool the model named.
+Use both parts, the middleware and the wrapped tools:
 
-Genkit runs a turn's tool calls at once. The middleware uses `guard.call`, which runs the calls of one run one at a
+```ts
+import { genkitGuard, guardGenkitTools } from "taintwall/adapters/genkit";
+const tools = guardGenkitTools(guard, run, [readInbox, saveNote]);
+const res = await ai.generate({ prompt, tools, use: [genkitGuard(guard, run)] });
+```
+
+`genkitGuard` is a Genkit generate middleware (genkit 1.45 or later). Its `tool` hook sends every tool call that
+`generate()` runs through the guard, but only in a call that has it in `use`. Put it last in `use`: a middleware after
+it could change a call after the check. A middleware before it must not rename a call's tool, since Genkit runs the
+tool the model named.
+
+`guardGenkitTools` returns guarded copies of your tools. They cover what the middleware cannot see: a tool you call
+yourself, and a `generate()`, prompt or resume call that has no `genkitGuard` in `use`. Use the copies everywhere, and
+pass them as objects, not names: a tool given by name (`tools: ["save_note"]`) resolves to the original. A copy stands
+in for the original of the same name inside each `generate()` it is passed to; the original itself is not changed.
+
+With both, each call is checked exactly once. The middleware checks the call, then gives that one tool run a one-use
+pass, held in Node's `AsyncLocalStorage` and tied to the exact context object Genkit hands the tool, so the copy runs
+it without a second check (and without a second approval). Nothing in the tool's arguments can set the pass. A tool
+that calls a guarded copy from inside its own run does not get it either: that call is checked, and refused, since a
+tool cannot call another tool in its own run (use `guard.childRun` for helper work).
+
+Called without the middleware, a copy works like the middleware: a call that needs approval throws Genkit's
+`ToolInterruptError` with `metadata.taintwall.approvalId` (inside `generate()` that is an interrupt, as below), a
+blocked call returns the refusal instead of running, and the result comes back redacted. The tool's own input and
+output schemas still check what it gets and returns. Redaction can change a value's format, so the redacted copy is
+not checked against the output schema again.
+
+Genkit runs a turn's tool calls at once. Both parts use `guard.call`, which runs the calls of one run one at a
 time, so a write in the same turn as a read is checked after the read has tainted the run.
 
 A call that needs approval does not run. It becomes a Genkit interrupt: `generate()` stops with finishReason
 `"interrupted"`, and `res.interrupts` holds the call with `metadata.interrupt.taintwall.approvalId`. When the person
-approves, `guard.decide` runs the stored call, and you resume with its result. Executors take the guard's
-`(args, ctx)` signature, not a Genkit tool's. Pass the conversation's taint, so the result taints the next turn.
+approves, `guard.decide` runs the stored call, and you resume with its result. `genkitExecutors(tools)` gives
+`guard.decide` executors that run the original tools (a guarded copy would ask for approval again); it accepts the
+copies or the originals. Pass the conversation's taint, so the result taints the next turn.
 
 ```ts
 import { respondTool } from "genkit";
+import { genkitExecutors } from "taintwall/adapters/genkit";
 const [req] = res.interrupts;
-const done = await guard.decide(answer, { save_note: (args) => saveNote(args) }, { taint: convo });
+const done = await guard.decide(answer, genkitExecutors(tools), { taint: convo });
 if (done.ok && done.status === "executed") {
   await ai.generate({ messages: res.messages, tools, use: [genkitGuard(guard, run)], resume: { respond: [respondTool(req, done.result)] } });
 }
@@ -146,15 +174,16 @@ through. Outputs are redacted before the model sees them. For a multipart tool, 
 are redacted part by part; other parts, like media, are kept, but they taint the run when they come from a tool that
 reads outside text. Metadata on the result and its parts is redacted too. If a result cannot be checked, the run is tainted and the result is redacted, or withheld.
 
-**Not covered.** The guard only sees tool calls that go through a `generate()` call with `genkitGuard` in `use`.
-Each of these runs tools unchecked:
+**Not covered.** With the middleware alone, the guard only sees tool calls that go through a `generate()` call with
+`genkitGuard` in `use`; the guarded copies close most of the rest. Each of these still runs tools unchecked:
 
-- A `generate()`, `generateStream()`, prompt, chat or session call without `genkitGuard` in its own `use`.
-- A resume (`resume.respond` or `resume.restart`) without it: the restarted tool runs with no check.
-- A `generate()` started inside a tool: it needs its own `use` (with a helper run from `guard.childRun`).
-- A tool you call yourself (`await myTool(input)`), and `generate({ returnToolRequests: true })`, where Genkit does
-  not run tools. Use `guard.call` for those.
-- A middleware after it in `use`, or one before it that renames a call's tool.
+- A tool passed by name, or an original passed anywhere, in a call without `genkitGuard`: only the copies are guarded.
+- An original tool you call yourself (`await saveNote(input)`). Call the copy instead.
+- `generate({ returnToolRequests: true })`, where Genkit does not run tools: run the requests with the copies, or
+  `guard.call`.
+- A `generate()` started inside a tool with originals and no `use`. Give it a helper run from `guard.childRun`, with
+  copies and `genkitGuard` made for that run (copies for the tool's own run would be refused there).
+- A middleware after `genkitGuard` in `use`, or one before it that renames a call's tool.
 
 Keep `messages` and `resume` on your server. `resume.respond` puts a tool result into the conversation without any
 check: nothing runs, but a client that can send it can make up a result the model trusts. Only respond with what

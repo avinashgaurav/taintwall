@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Genkit**: `guardGenkitTools` (and `guardGenkitTool`) wrap Genkit tools so a call you make yourself, and a call from a
+  `generate()`, prompt or resume without `genkitGuard` in `use`, goes through the guard too. Use both: with the
+  middleware, each call is checked exactly once (the middleware gives the checked tool run a one-use pass, which tool
+  arguments and nested tool calls cannot get). `genkitExecutors` runs approved calls with the original tools. Closes #22.
+
 ## 0.2.1 (2026-12-23)
 
 - README: a clearer opening (what it does, an example attack, how it works, the benchmark result, every adapter) and what the name means. Status updated to 0.2.
