@@ -26,6 +26,18 @@ This is a breaking change, so the next release should be 0.3.0 (package.json is 
   arguments and nested tool calls cannot get). `genkitExecutors` runs approved calls with the original tools. If the pass does not reach the tool (a middleware
   after `genkitGuard`, or a Genkit version that copies the call), the call is refused with a "pass mismatch" reason
   and written to the audit log. `genkitExecutors` returns only a multipart tool's `output` and drops its content parts. Closes #22.
+- **MCP proxy** (`taintwall-mcp`, a new bin): put the guard in front of any stdio MCP server, for Claude Desktop,
+  Claude Code, Cursor or any MCP client, without writing code. Every message passes through unchanged except
+  `tools/call`, which goes through the guard. Results are checked for taint and redacted (text only; binary data is
+  left alone). `resources/read` and `prompts/get` answers count as outside text too. Anything that only looks like a
+  tool call (wrong case, no id, a repeated key, a nested batch) is refused, and MCP tasks aren't passed on yet. The
+  config is the library's own policy, budget, rate limit and path options as JSON (or a `.js` config for functions).
+  Tools you don't list are `critical` and count as outside text. Every argument gets its own line on the approval
+  card, and `taintwall-mcp show <id>` prints the full call. A call that needs a person returns
+  an error result with the approval id; `npx taintwall-mcp approve <id>` (in a terminal) approves it, and the
+  identical retry runs once. `deny` and `pending` too. Clients that support MCP elicitation are asked in the client.
+  Approvals persist in a private file store (`~/.taintwall`, 0600, owner checked, atomic writes, a token lock) and stay
+  bound to the exact tool and arguments. Finished requests keep no arguments on disk. No new runtime dependency. Docs: [docs/mcp-proxy.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md).
 
 ## 0.2.1 (2026-12-23)
 
