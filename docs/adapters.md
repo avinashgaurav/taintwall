@@ -168,6 +168,9 @@ copies or the originals. The tool runs outside any `generate()`, so it gets no r
 empty); write your own executor if the tool needs it. For a multipart tool the executor returns only its `output`,
 since that is all `respondTool` carries back. Pass the conversation's taint, so the result taints the next turn.
 
+**A multipart tool's content parts (text, data, media) are dropped by `genkitExecutors`:** the model never sees them
+after an approval. If they matter, write your own executor that folds them into the output.
+
 ```ts
 import { respondTool } from "genkit";
 import { genkitExecutors } from "taintwall/adapters/genkit";
