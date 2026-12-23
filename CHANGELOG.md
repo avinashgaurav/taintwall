@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+This is a breaking change, so the next release should be 0.3.0 (package.json is not bumped yet).
+
+- **LangChain: approval replays are bound to the pause (#21). Breaking change to the resume value.** Each pause from
+  `interruptApprovals` now carries a `nonce` (an HMAC of the request id and the LangGraph thread and namespace), and
+  the resume value must send it back: `new Command({ resume: { ...signedAnswer, nonce } })`. Before, the step that
+  replays a stored result when LangGraph runs the tools node again trusted any resume naming an earlier request for
+  the same call: a stale or forged resume could tell the model an identical call was sent when it did not run, expire
+  a waiting request, or decline a new one. Nothing ran without approval, but the model and the request list could be
+  misled. Now a resume value with no nonce, or one from another request or an earlier step, is refused and the graph
+  pauses again with the same request (with a `rejected` reason): nothing runs, nothing expires, and the approval is not
+  used up. The duplicate request is expired only when an executed or declined result is returned. Outside a LangGraph
+  task (no `thread_id` or `checkpoint_ns`) it refuses instead of pausing.
+- New option `secret` (at least 16 bytes). Without it the nonce key is derived (HKDF) from the guard's
+  `approvals.hashKey` when one is set, else it is random per process. Serverless, several servers, or a restart with a
+  persistent checkpointer need one of the two. Pauses saved before the upgrade have no nonce and are paused again.
+- Passing `secret: undefined` explicitly (an unset environment variable, say) now throws at setup, and a `hashKey`
+  used for the nonce key must be at least 16 bytes. After 10 refused resume values for one pause, the request is
+  cancelled and the model gets an error: that approval is lost.
+
 ## 0.2.1 (2026-12-23)
 
 - README: a clearer opening (what it does, an example attack, how it works, the benchmark result, every adapter) and what the name means. Status updated to 0.2.
