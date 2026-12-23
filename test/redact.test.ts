@@ -139,6 +139,20 @@ describe("issue #25 gaps", () => {
     expect(redactText("x\u00004111\u0000111111111111").text).toBe("x[CARD]");
     expect(redactText("pa\u0000ss\u0000word=hunter2hunter2").text).toBe("password=[SECRET]");
   });
+  it("a NUL used as a space cannot hide a token, Aadhaar or VID", () => {
+    expect(redactText("Bearer\u0000abcdefghijklmnopqrstuv").text).toBe("Bearer [SECRET]");
+    expect(redactText("Authorization:\u0000Bearer\u0000abcdefghijklmnopqrstuv").text).toBe("Authorization:Bearer [SECRET]");
+    expect(redactText("Authorization: Basic\u0000dXNlcjpwYXNzd29yZA==").text).toBe("Authorization: Basic [SECRET]");
+    expect(redactText("2341\u00002341\u00002346").text).toBe("[AADHAAR]");
+    expect(redactText("virtual\u0000id 1234567890123455").text).toBe("virtualid [VID]");
+    expect(redactText("card 4111\u00001111\u00001111\u00001111").text).toBe("card [CARD]");
+    // Both readings in one text: a NUL as a space and a NUL inside a word.
+    expect(redactText("Bearer\u0000abcdefghijklmnopqrstuv and pass\u0000word=hunter2hunter2").text).toBe("Bearer [SECRET] and password=[SECRET]");
+  });
+  it("text with NULs is read loosely on purpose: a key name glued to a word still counts", () => {
+    expect(redactText("bypass=somevalue1\u0000").text).toBe("bypass=[SECRET]");
+    expect(redactText("bypass=somevalue1").text).toBe("bypass=somevalue1");
+  });
   it("a flood of private-use characters does not switch the NUL check off", () => {
     let flood = "";
     for (let c = 0xe000; c <= 0xf8ff; c++) flood += String.fromCharCode(c);
@@ -165,6 +179,12 @@ describe("redaction stays linear on hostile input", () => {
     for (const f of ["\u0000".repeat(50_000), "password\u0000".repeat(5_000), "a\u0000".repeat(25_000), "x\u0000pass\u0000word=".repeat(4_000), "1\u0000a".repeat(16_000),
       "a_".repeat(25_000) + "\u0000", "a@ybl-".repeat(8_000), "a@ybl.".repeat(8_000), "token=[".repeat(8_000), "token=[SECRET]".repeat(5_000), "Bearer [SECRET]".repeat(5_000)]) {
       expect(timed(() => redactText(f)), JSON.stringify(f.slice(0, 10))).toBeLessThan(150);
+    }
+  });
+  it("kept account numbers with NULs stay fast", () => {
+    for (const unit of ["A/c 123456789012\u0000 ", "a/c 123456789\u0000", "a/c 123456789\u0000\u0000\u0000"]) {
+      const text = unit.repeat(Math.ceil(MAX_REDACT_LEN / unit.length)).slice(0, MAX_REDACT_LEN);
+      expect(timed(() => redactText(text, { keep: ["account"] })), JSON.stringify(unit)).toBeLessThan(150);
     }
   });
   it("caps very long strings before matching", () => {

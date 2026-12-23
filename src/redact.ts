@@ -28,16 +28,42 @@ const AFTER_WORD_LOOSE = new RegExp(AFTER_WORD_SRC, "gi");
 const BEFORE_WORD = new RegExp(String.raw`(?<![0-9A-Za-z])(${CODE})([^0-9A-Za-z]{0,6}(?:(?:is|as|your|the|delivery|login)[^0-9A-Za-z]{0,6}){0,4})(${CODE_WORD})\b`, "gi");
 const SHARE_BARE = /\b(share|tell|give)(\s{1,5}(?:the\s{1,5})?)(\d(?:[ -]?\d){3,7})(?![0-9A-Za-z])(\s{1,5}with\b)/gi;
 
+// How one pass reads the text. "plain" is the normal reading. The two others are only for text that had NULs (see
+// redactText): "space" also reads each NUL as a space, "loose" needs no word break before a key name or code word.
+type Mode = "plain" | "space" | "loose";
+
+/** The same pattern, with NUL accepted wherever a space or any whitespace is ("Bearer\0token", "2341\02341\02346").
+ *  Rewrites the pattern source once: `\s` and " " also match NUL, inside and outside character classes. */
+const spaced = new Map<RegExp, RegExp>();
+function asSpace(re: RegExp): RegExp {
+  let out = spaced.get(re);
+  if (out) return out;
+  let src = "", inClass = false;
+  for (let i = 0; i < re.source.length; i++) {
+    const c = re.source[i]!;
+    if (c === "\\") {
+      const e = re.source.slice(i, i + 2);
+      src += e === "\\s" ? (inClass ? "\\s\\x00" : "[\\s\\x00]") : e;
+      i++;
+    } else if (c === " ") src += inClass ? " \\x00" : "[ \\x00]";
+    else { if (c === "[" && !inClass) inClass = true; else if (c === "]" && inClass) inClass = false; src += c; }
+  }
+  out = new RegExp(src, re.flags);
+  spaced.set(re, out);
+  return out;
+}
+const pick = (re: RegExp, mode: Mode) => (mode === "space" ? asSpace(re) : re);
+
 /** Removes a 4 to 8 character code near "OTP", "code", "PIN" or "password". */
 export function stripCodes(text: string): string {
-  return hideCodes(text, false);
+  return hideCodes(text, "plain");
 }
 
-function hideCodes(text: string, loose: boolean): string {
+function hideCodes(text: string, mode: Mode): string {
   return String(text ?? "")
-    .replace(loose ? AFTER_WORD_LOOSE : AFTER_WORD, (_m, w: string, gap: string) => `${w}${gap}[code hidden]`)
-    .replace(BEFORE_WORD, (_m, _c, gap: string, w: string) => `[code hidden]${gap}${w}`)
-    .replace(SHARE_BARE, (_m, v: string, sp: string, _c, tail: string) => `${v}${sp}[code hidden]${tail}`);
+    .replace(mode === "loose" ? AFTER_WORD_LOOSE : pick(AFTER_WORD, mode), (_m, w: string, gap: string) => `${w}${gap}[code hidden]`)
+    .replace(pick(BEFORE_WORD, mode), (_m, _c, gap: string, w: string) => `[code hidden]${gap}${w}`)
+    .replace(pick(SHARE_BARE, mode), (_m, v: string, sp: string, _c, tail: string) => `${v}${sp}[code hidden]${tail}`);
 }
 
 // ---------- checksums ----------
@@ -147,24 +173,24 @@ const KNOWN_KEYS = /\b(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}
 
 /** Hides private keys, bearer tokens, `password: ...` style assignments and well-known API key shapes. */
 export function redactSecrets(input: string): { text: string; count: number } {
-  return hideSecrets(input, false);
+  return hideSecrets(input, "plain");
 }
 
-function hideSecrets(input: string, loose: boolean): { text: string; count: number } {
+function hideSecrets(input: string, mode: Mode): { text: string; count: number } {
   const pem = hidePrivateKeys(String(input ?? ""));
   let n = pem.count;
   const s = pem.text
-    .replace(URL_CREDS, (_m, pre: string) => { n++; return `${pre}[SECRET]@`; })
-    .replace(JWT, () => { n++; return "[SECRET]"; })
-    .replace(BEARER, (_m, pre?: string) => { n++; return `${pre ?? ""}Bearer [SECRET]`; })
-    .replace(loose ? ASSIGNED_LOOSE : ASSIGNED, (_m, k: string, sep: string) => { n++; return `${k}${sep}[SECRET]`; })
-    .replace(ASSIGNED_CAMEL, (m, k: string, sep: string) => {
+    .replace(pick(URL_CREDS, mode), (_m, pre: string) => { n++; return `${pre}[SECRET]@`; })
+    .replace(pick(JWT, mode), () => { n++; return "[SECRET]"; })
+    .replace(pick(BEARER, mode), (_m, pre?: string) => { n++; return `${pre ?? ""}Bearer [SECRET]`; })
+    .replace(mode === "loose" ? ASSIGNED_LOOSE : pick(ASSIGNED, mode), (_m, k: string, sep: string) => { n++; return `${k}${sep}[SECRET]`; })
+    .replace(pick(ASSIGNED_CAMEL, mode), (m, k: string, sep: string) => {
       // maxTokens=100000, tokenizerName=gpt-4: settings, not secrets.
       if (/(?:count|limit|max|min|type|name|size|tokens|izer\w*)$/i.test(k) || /^\d+$/.test(m.slice(k.length + sep.length))) return m;
       n++; return `${k}${sep}[SECRET]`;
     })
-    .replace(BASIC_AUTH, (_m, pre: string) => { n++; return `${pre}Basic [SECRET]`; })
-    .replace(KNOWN_KEYS, () => { n++; return "[SECRET]"; });
+    .replace(pick(BASIC_AUTH, mode), (_m, pre: string) => { n++; return `${pre}Basic [SECRET]`; })
+    .replace(pick(KNOWN_KEYS, mode), () => { n++; return "[SECRET]"; });
   return { text: s, count: n };
 }
 
@@ -198,52 +224,51 @@ export function redactText(input: string, opts: RedactOptions = {}): { text: str
   let s = String(input ?? "");
   if (!s) return { text: s, counts };
   if (s.length > MAX_REDACT_LEN) s = `${s.slice(0, MAX_REDACT_LEN)} [truncated]`;
-  if (!s.includes("\u0000")) return redactOnce(s, keep, counts, false);
+  if (!s.includes("\u0000")) return redactOnce(s, keep, counts, "plain");
   // NUL never belongs in text and none is left in the result. It could hide something as a word break
   // ("x\0password=...", where deleting it glues "xpassword") or inside a word ("pass\0word=..."), or both at once.
   // So the text is read three times, each pass working on the output of the one before:
-  //   1. every NUL kept as it is (the patterns already treat it as a break),
+  //   1. every NUL kept, read as a space (a word break, and the gap in "Bearer\0token" or "2341\02341\02346"),
   //   2. a NUL between two letters or two digits deleted, any other NUL kept as a break ("O\0TP\0482193"),
   //   3. every NUL deleted.
   // Passes 2 and 3 also need no word break before a key name or code word, so "x\0pass\0word=..." is caught too.
   // That can hide a little more than usual ("bypass=..."), only in text that had NULs.
-  s = redactOnce(s, keep, counts, false).text;
-  s = redactOnce(s.replace(/(?<=[A-Za-z])\u0000+(?=[A-Za-z])|(?<=\d)\u0000+(?=\d)/g, ""), keep, counts, true).text;
-  return redactOnce(s.replace(/\u0000/g, ""), keep, counts, true);
+  s = redactOnce(s, keep, counts, "space").text;
+  s = redactOnce(s.replace(/(?<=[A-Za-z])\u0000+(?=[A-Za-z])|(?<=\d)\u0000+(?=\d)/g, ""), keep, counts, "loose").text;
+  return redactOnce(s.replace(/\u0000/g, ""), keep, counts, "loose");
 }
 
-function redactOnce(input: string, keep: Set<RedactionKind>, counts: RedactionCounts, loose: boolean): { text: string; counts: RedactionCounts } {
+function redactOnce(input: string, keep: Set<RedactionKind>, counts: RedactionCounts, mode: Mode): { text: string; counts: RedactionCounts } {
   const bump = (k: RedactionKind) => { counts[k] = (counts[k] ?? 0) + 1; };
   let s = input;
   // Secrets first, so their digits are never mistaken for anything else.
-  const sec = hideSecrets(s, loose);
+  const sec = hideSecrets(s, mode);
   s = sec.text;
   if (sec.count) counts.secret = (counts.secret ?? 0) + sec.count;
   // One-time codes next (they may sit next to an account or card word).
   const before = (s.match(/\[code hidden\]/g) ?? []).length;
-  s = hideCodes(s, loose);
+  s = hideCodes(s, mode);
   const otp = (s.match(/\[code hidden\]/g) ?? []).length - before;
   if (otp > 0) counts.otp = (counts.otp ?? 0) + otp;
-  s = s.replace(VID, (m, w: string, gap: string, d: string) => { if (!verhoeff(d.replace(/\D/g, ""))) return m; bump("aadhaar"); return `${w}${gap}[VID]`; });
+  s = s.replace(pick(VID, mode), (m, w: string, gap: string, d: string) => { if (!verhoeff(d.replace(/\D/g, ""))) return m; bump("aadhaar"); return `${w}${gap}[VID]`; });
   // Account numbers before bare cards: an account number next to "A/c" can also pass the Luhn check.
   // A kept account number is set aside first, so the card rule below cannot hide it (it can pass the Luhn check too).
   // Its stand-in carries a tag the text does not contain, so text that already has a NUL cannot forge one.
+  // The tag is picked once, before the replace, so the text is scanned for it only once.
   const keptAccounts: string[] = [];
   let tag = "";
-  s = s.replace(ACCOUNT, (m, w: string, gap: string) => {
-    if (keep.has("account")) {
-      while (!tag || s.includes(tag)) tag = `\u0000acct${Math.random().toString(36).slice(2, 10)}:`;
-      keptAccounts.push(m); return `${tag}${keptAccounts.length - 1}\u0000`;
-    }
+  if (keep.has("account")) do tag = `\u0000acct${Math.random().toString(36).slice(2, 10)}:`; while (s.includes(tag));
+  s = s.replace(pick(ACCOUNT, mode), (m, w: string, gap: string) => {
+    if (keep.has("account")) { keptAccounts.push(m); return `${tag}${keptAccounts.length - 1}\u0000`; }
     bump("account"); return `${w}${gap}[ACCOUNT]`;
   });
-  s = s.replace(CARD_GROUPED, (m) => { if (!luhn(m.replace(/\D/g, ""))) return m; bump("card"); return "[CARD]"; });
-  s = s.replace(CARD_BARE, (m) => { if (!luhn(m)) return m; bump("card"); return "[CARD]"; });
-  s = s.replace(AADHAAR_GROUPED, (m, a: string, b: string, c: string) => { if (!verhoeff(`${a}${b}${c}`)) return m; bump("aadhaar"); return "[AADHAAR]"; });
-  s = s.replace(AADHAAR_WORD, (m, w: string, gap: string, d: string) => { if (!verhoeff(d)) return m; bump("aadhaar"); return `${w}${gap}[AADHAAR]`; });
-  s = s.replace(PAN, () => { bump("pan"); return "[PAN]"; });
-  if (!keep.has("ifsc")) s = s.replace(IFSC, () => { bump("ifsc"); return "[IFSC]"; });
-  if (!keep.has("upi")) s = s.replace(UPI, () => { bump("upi"); return "[UPI]"; });
+  s = s.replace(pick(CARD_GROUPED, mode), (m) => { if (!luhn(m.replace(/\D/g, ""))) return m; bump("card"); return "[CARD]"; });
+  s = s.replace(pick(CARD_BARE, mode), (m) => { if (!luhn(m)) return m; bump("card"); return "[CARD]"; });
+  s = s.replace(pick(AADHAAR_GROUPED, mode), (m, a: string, b: string, c: string) => { if (!verhoeff(`${a}${b}${c}`)) return m; bump("aadhaar"); return "[AADHAAR]"; });
+  s = s.replace(pick(AADHAAR_WORD, mode), (m, w: string, gap: string, d: string) => { if (!verhoeff(d)) return m; bump("aadhaar"); return `${w}${gap}[AADHAAR]`; });
+  s = s.replace(pick(PAN, mode), () => { bump("pan"); return "[PAN]"; });
+  if (!keep.has("ifsc")) s = s.replace(pick(IFSC, mode), () => { bump("ifsc"); return "[IFSC]"; });
+  if (!keep.has("upi")) s = s.replace(pick(UPI, mode), () => { bump("upi"); return "[UPI]"; });
   if (keptAccounts.length) s = s.replace(new RegExp(`${tag}(\\d+)\u0000`, "g"), (_m, i: string) => keptAccounts[Number(i)] ?? "");
   return { text: s, counts };
 }

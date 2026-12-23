@@ -50,7 +50,8 @@ Fixes for [#25](https://github.com/avinashgaurav/taintwall/issues/25).
   Other bracketed values that were skipped before, such as `[REDACTED_KEY]` or `[Circular]`, are now hidden as
   `[SECRET]` when they follow a secret key name.
 - Redaction: a NUL character can no longer hide a secret. Text with NULs is read three times: with every NUL as a
-  word break, with NULs inside a word deleted, and with every NUL deleted; the last two also need no word break
+  space (so `Bearer\0token` and `2341\02341\02346` are caught), with NULs inside a word deleted, and with every NUL
+  deleted; the last two also need no word break
   before a key name or code word, so mixed forms (`x\0pass\0word=...`) are caught. That can hide a little more than
   usual in text that had NULs. NULs are still removed from the result.
 - Injection score: look-alike senders under `.nic.in`, `.res.in`, `.gen.in`, `.firm.in`, `.ind.in` and `.mil.in`
