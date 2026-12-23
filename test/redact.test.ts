@@ -69,6 +69,112 @@ describe("redaction (India-first)", () => {
   });
 });
 
+describe("issue #25 gaps", () => {
+  it("UPI ids followed by -text or .digit are hidden", () => {
+    expect(redactText("pay sam@ybl-SAMEER").text).toBe("pay [UPI]-SAMEER");
+    expect(redactText("pay sam@ybl.5 now").text).toBe("pay [UPI].5 now");
+    expect(redactText("upi sam@okaxis-2 ok").text).toBe("upi [UPI]-2 ok");
+  });
+  it("emails and domains are still not mangled as UPI", () => {
+    // Local parts of 2+ characters, so the UPI rule could match them if it were wrong.
+    for (const t of ["sam@ybl.co.in", "ab.c@gmail.com", "to sam@ybl.example.com", "from kyc@sbi-secure-update.com", "sam@paytm.com", "sam@hsbc.com",
+      "sam@sbi.in", "support@jio.com", "info@airtel.in", "sam@ybl.org", "sam@fam.app", "sam@kotak.com", "sam@hdfcbank.com", "ops@axisbank.co.in",
+      "sam@ybl@example.com", "see https://sbi.co.in/sam@sbi.co.in"]) {
+      const r = redactText(t);
+      expect(r.text, t).toBe(t);
+      expect(r.counts.upi, t).toBeUndefined();
+    }
+    // Known limit: a UPI id run into a word after a dot reads as an email.
+    expect(redactText("sam@ybl.Thanks").text).toBe("sam@ybl.Thanks");
+  });
+  it("secret values that start with [ are hidden", () => {
+    expect(redactText("token=[hunter2xyz]").text).toBe("token=[SECRET]");
+    expect(redactText("apiToken=[abcdefghijkl]").text).toBe("apiToken=[SECRET]");
+  });
+  it("a placeholder at the start of a value does not hide the rest", () => {
+    const cases: [string, string][] = [
+      ["token=[SECRET]hunter2hunter2", "token=[SECRET]"],
+      ["token=[secret]hunter2hunter2", "token=[SECRET]"],
+      ["password=[UPI]hunter2hunter2", "password=[SECRET]"],
+      ["api_key=[CARD]sk1234567890abc", "api_key=[SECRET]"],
+      ["password=[REDACTED]xyz12345678", "password=[SECRET]"],
+      ["private_key=[PRIVATE KEY]hunter2hunter2", "private_key=[SECRET]"],
+      ['password="[SECRET]realpass123"', 'password="[SECRET]"'],
+      ['{"password":"[SECRET]hunter2hunter2"}', '{"password":"[SECRET]"}'],
+      ["dbPassword=[SECRET]hunter2hunter2", "dbPassword=[SECRET]"],
+      ["Authorization: Bearer [SECRET]abcdefghijklmnopqrstuvwx", "Authorization: Bearer [SECRET]"],
+      ["Authorization: Basic [SECRET]dXNlcjpwYXNz", "Authorization: Basic [SECRET]"],
+      ["postgres://u:[SECRET]@x:realpass@h.com/db", "postgres://u:[SECRET]@h.com/db"],
+      ["password=[SECRET]\\nhunter2hunter2", "password=[SECRET]"],
+    ];
+    for (const [input, out] of cases) {
+      const r = redactText(input);
+      expect(r.text, input).toBe(out);
+      expect(r.counts.secret, input).toBe(1);
+    }
+  });
+  it("placeholders and short arrays are left alone, so redacting twice changes nothing", () => {
+    for (const t of ['{"private_key":"[PRIVATE KEY]"}', "password=[SECRET]", "dbPassword=[SECRET]", "token: [REDACTED]", "password=[secret]", "postgres://u:[SECRET]@h.com/x",
+      "Authorization: Bearer [SECRET]", "Authorization: Basic [SECRET]", '{"private_key":"[PRIVATE KEY]\\n"}', "tokens=[1,2,3]", "secret=[a, b]"]) {
+      const r = redactText(t);
+      expect(r.text, t).toBe(t);
+      expect(r.counts.secret, t).toBeUndefined();
+    }
+    const once = redactText('{"private_key":"-----BEGIN PRIVATE KEY-----\\nMIIE\\n-----END PRIVATE KEY-----"} token=[hunter2xyz] postgres://u:pw123456@h.com/x pay sam@ybl');
+    expect(redactText(once.text)).toEqual({ text: once.text, counts: {} });
+  });
+  it("a NUL next to a word cannot hide a secret, code or id", () => {
+    expect(redactText("x\u0000password=hunter2hunter2").text).toBe("xpassword=[SECRET]");
+    expect(redactText("my\u0000token=abcdefghijkl").text).toBe("mytoken=[SECRET]");
+    expect(redactText("pass\u0000word=hunter2hunter2").text).toBe("password=[SECRET]");
+    expect(redactText("OTP\u0000482193").text).toBe("OTP[code hidden]");
+    expect(redactText("pay\u0000sam@ybl").text).toBe("pay[UPI]");
+    const r = redactText("x\u0000password=hunter2hunter2 and api_key=sk-abcdefghijklmnopqrstuvwxyz");
+    expect(r.counts.secret).toBe(2);
+    expect(r.text).not.toContain("\u0000");
+  });
+  it("a NUL read both ways in one text cannot hide a secret or code", () => {
+    expect(redactText("x\u0000pass\u0000word=hunter2hunter2").text).toBe("xpassword=[SECRET]");
+    expect(redactText("O\u0000TP\u0000482193").text).toBe("OTP[code hidden]");
+    expect(redactText("x\u00004111\u0000111111111111").text).toBe("x[CARD]");
+    expect(redactText("pa\u0000ss\u0000word=hunter2hunter2").text).toBe("password=[SECRET]");
+  });
+  it("a NUL used as a space cannot hide a token, Aadhaar or VID", () => {
+    expect(redactText("Bearer\u0000abcdefghijklmnopqrstuv").text).toBe("Bearer [SECRET]");
+    expect(redactText("Authorization:\u0000Bearer\u0000abcdefghijklmnopqrstuv").text).toBe("Authorization:Bearer [SECRET]");
+    expect(redactText("Authorization: Basic\u0000dXNlcjpwYXNzd29yZA==").text).toBe("Authorization: Basic [SECRET]");
+    expect(redactText("2341\u00002341\u00002346").text).toBe("[AADHAAR]");
+    expect(redactText("virtual\u0000id 1234567890123455").text).toBe("virtualid [VID]");
+    expect(redactText("card 4111\u00001111\u00001111\u00001111").text).toBe("card [CARD]");
+    // Both readings in one text: a NUL as a space and a NUL inside a word.
+    expect(redactText("Bearer\u0000abcdefghijklmnopqrstuv and pass\u0000word=hunter2hunter2").text).toBe("Bearer [SECRET] and password=[SECRET]");
+  });
+  it("a NUL used as a space in a private key header cannot hide the key", () => {
+    const body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+    for (const begin of ["-----BEGIN\u0000PRIVATE KEY-----", "-----BEGIN PRIVATE\u0000KEY-----", "-----BEGIN\u0000RSA\u0000PRIVATE\u0000KEY-----"]) {
+      const out = redactText(`x ${begin}\n${body}\n-----END\u0000PRIVATE KEY-----\ny`).text;
+      expect(out).not.toContain(body);
+      expect(out).toContain("[PRIVATE KEY]");
+      expect(out.endsWith("y")).toBe(true);
+    }
+  });
+  it("text with NULs is read loosely on purpose: a key name glued to a word still counts", () => {
+    expect(redactText("bypass=somevalue1\u0000").text).toBe("bypass=[SECRET]");
+    expect(redactText("bypass=somevalue1").text).toBe("bypass=somevalue1");
+  });
+  it("a flood of private-use characters does not switch the NUL check off", () => {
+    let flood = "";
+    for (let c = 0xe000; c <= 0xf8ff; c++) flood += String.fromCharCode(c);
+    const r = redactText(`${flood}x\u0000password=hunter2hunter2`);
+    expect(r.text).toBe(`${flood}xpassword=[SECRET]`);
+    expect(r.counts.secret).toBe(1);
+  });
+  it("NUL is dropped from plain text and still cannot forge a kept account", () => {
+    expect(redactText("hello\u0000world").text).toBe("helloworld");
+    expect(redactText("a \u0000acct0\u0000 b A/c 123456789012", { keep: ["account"] }).text).toBe("a acct0 b A/c 123456789012");
+  });
+});
+
 describe("redaction stays linear on hostile input", () => {
   it("every filler, every prefix, under 150 ms", () => {
     for (const f of FILLERS) {
@@ -76,6 +182,18 @@ describe("redaction stays linear on hostile input", () => {
         const text = `${pre}${f}x`;
         expect(timed(() => redactText(text)), `redact ${pre}`).toBeLessThan(150);
       }
+    }
+  });
+  it("text full of NULs stays fast", () => {
+    for (const f of ["\u0000".repeat(50_000), "password\u0000".repeat(5_000), "a\u0000".repeat(25_000), "x\u0000pass\u0000word=".repeat(4_000), "1\u0000a".repeat(16_000),
+      "a_".repeat(25_000) + "\u0000", "a@ybl-".repeat(8_000), "a@ybl.".repeat(8_000), "token=[".repeat(8_000), "token=[SECRET]".repeat(5_000), "Bearer [SECRET]".repeat(5_000)]) {
+      expect(timed(() => redactText(f)), JSON.stringify(f.slice(0, 10))).toBeLessThan(150);
+    }
+  });
+  it("kept account numbers with NULs stay fast", () => {
+    for (const unit of ["A/c 123456789012\u0000 ", "a/c 123456789\u0000", "a/c 123456789\u0000\u0000\u0000"]) {
+      const text = unit.repeat(Math.ceil(MAX_REDACT_LEN / unit.length)).slice(0, MAX_REDACT_LEN);
+      expect(timed(() => redactText(text, { keep: ["account"] })), JSON.stringify(unit)).toBeLessThan(150);
     }
   });
   it("caps very long strings before matching", () => {

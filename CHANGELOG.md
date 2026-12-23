@@ -39,6 +39,28 @@ This is a breaking change, so the next release should be 0.3.0 (package.json is 
   Approvals persist in a private file store (`~/.taintwall`, 0600, owner checked, atomic writes, a token lock) and stay
   bound to the exact tool and arguments. Finished requests keep no arguments on disk. No new runtime dependency. Docs: [docs/mcp-proxy.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md).
 
+Fixes for [#25](https://github.com/avinashgaurav/taintwall/issues/25).
+
+- Redaction: a UPI id followed by `-text` or `.digit` (`sam@ybl-SAMEER`, `sam@ybl.5`) is now hidden. Emails such as
+  `sam@ybl.co.in`, `sam@hsbc.com` and `support@jio.com` are still left alone. Known limit: a UPI id run into a word
+  after a dot (`sam@ybl.Thanks`) still reads as an email.
+- Redaction: a secret value that starts with `[` (`token=[hunter2xyz]`) is now hidden, and so is one with more after
+  a placeholder (`token=[SECRET]hunter2`, `Bearer [SECRET]abc...`). A value that is exactly one of our placeholders
+  (`[SECRET]`, `[PRIVATE KEY]`, `[REDACTED]` and the like) is left alone, so redacting text twice changes nothing.
+  Other bracketed values that were skipped before, such as `[REDACTED_KEY]` or `[Circular]`, are now hidden as
+  `[SECRET]` when they follow a secret key name.
+- Redaction: a NUL character can no longer hide a secret. Text with NULs is read three times: with every NUL as a
+  space (so `Bearer\0token` and `2341\02341\02346` are caught), with NULs inside a word deleted, and with every NUL
+  deleted; the last two also need no word break
+  before a key name or code word, so mixed forms (`x\0pass\0word=...`) are caught. That can hide a little more than
+  usual in text that had NULs. NULs are still removed from the result.
+- Injection score: look-alike senders under `.nic.in`, `.res.in`, `.gen.in`, `.firm.in`, `.ind.in` and `.mil.in`
+  are now caught.
+- Injection score: every piece is now read whole, up to 2 MB of outside text in all (was 60,000 characters, head
+  and tail only). Past 2 MB the short pieces are read whole and the long ones share the rest, start and end. The
+  HTML comment and data-link checks are now one pass, and every sender is checked (the brand list is worked out
+  once per score), so scoring stays fast.
+
 ## 0.2.1 (2026-12-23)
 
 - README: a clearer opening (what it does, an example attack, how it works, the benchmark result, every adapter) and what the name means. Status updated to 0.2.
