@@ -139,6 +139,8 @@ npx -y taintwall-mcp approve Hx3kP9QwZr2mVb8T   # shows the full call, then type
 npx -y taintwall-mcp deny Hx3kP9QwZr2mVb8T      # shows the full call, then type "no"
 ```
 
+The proxy's own message prints the longer `npx -y -p taintwall taintwall-mcp ...`. Both forms run the same commands.
+
 Then tell the agent to try again. The identical call runs once.
 
 How it holds:
