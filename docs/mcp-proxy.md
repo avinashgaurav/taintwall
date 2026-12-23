@@ -7,7 +7,7 @@
 - **Tool calls.** Each one goes through the guard first: it runs, waits for a person, or is blocked. Each result is checked for outside text (taint) and redacted on the way back.
 - **Resource reads and prompts** (`resources/read`, `prompts/get`). Their answers count as outside text and are redacted.
 - **MCP tasks.** They aren't passed on yet. A task-style tool call runs as a normal call, so its result still comes back through the guard.
-- **Anything that only looks like a tool call** is refused, never passed on. That covers: no id or a null id, a method in the wrong case, a key in the wrong case (`METHOD`, `Name`), a key that appears twice, a nested batch, and a number too large to pass on exactly. A looser parser on the server can't read one of these as a call the guard never saw.
+- **Anything that only looks like a tool call** is refused, never passed on. That covers: no id or a null id, a method in the wrong case or with spaces or control characters in it, a raw line separator (CR, U+2028) inside the message, a request id already in use, a key in the wrong case (`METHOD`, `Name`), a key that appears twice, a nested batch, and a number too large to pass on exactly. A looser parser on the server can't read one of these as a call the guard never saw.
 
 ```
 client  <->  taintwall-mcp  <->  MCP server
@@ -143,7 +143,9 @@ Then tell the agent to try again. The identical call runs once.
 
 How it holds:
 
-- **Every argument is on the card.** Each argument gets its own line and its own share of the space, so a long argument (say an injected email body) can't push `to` or `url` off the card. If anything is cut short, the card says so and points to `show`. `approve` and `deny` always print the full call.
+- **Every argument is on the card.** Each argument gets its own line and its own share of the space, so a long argument (say an injected email body) can't push `to` or `url` off the card. Web address and path arguments come first. A card shows at most 20 arguments and then says how many more there are.
+- **Nothing hides.** Invisible characters (zero-width, bidi, soft hyphen, BOM, Unicode tag characters, control characters) are shown as escapes like `\u{200b}` on the card, in `show` and in the client's form.
+- **Cut short means the terminal.** If anything is cut short or escaped, the card says so and points to `show`, and the proxy never asks in the client. `approve` and `deny` always print the full call.
 
 - **Bound to the exact call.** The approval carries the hash of the tool name and arguments. If the model changes one argument, it's a new request that needs a new approval.
 - **Single use.** The approved call runs once. The next identical call needs a new approval.
@@ -179,8 +181,10 @@ Logs go to stderr only (stdout is the protocol). They say what happened (allowed
 ## Known limits
 
 - **One server per proxy, stdio only.** Servers that run over HTTP aren't covered yet.
+- **Resource reads and prompts aren't gated.** `resources/read` and `prompts/get` taint the session (from the moment they are sent) and their answers are redacted, but they always run. `paths`, `rateLimits`, `budget` and approvals apply to tool calls only. So a filesystem-style server can still hand over a file through `resources/read` that `paths.deny` blocks for its tools.
 - **Not checked:** tool descriptions from `tools/list`, notifications from the server, and requests from the server to the client (sampling, roots, the server's own elicitation). They pass through as they are, and they don't taint the session.
 - **MCP tasks** aren't passed on: `tasks/*` requests are refused and the server's tasks capability is hidden from the client.
+- **Lock takeover.** When a process dies holding the approvals lock, the next one takes the lock over after 10 seconds. If three processes hit that exact moment, there is a very small window where two could both write. It needs a crashed process and three processes at once.
 - **Windows:** the server command runs without a shell, so use `cmd /c npx ...` (or `npx.cmd`) as the command.
 - **Taint is per server.** If the agent reads an email through one server and sends it through another, each proxy only sees its own side. Put both sets of tools behind one server, or make the sending tools `critical`.
 - **The proxy can't see what the user typed**, so every `urlArgs` web address needs approval.

@@ -243,6 +243,12 @@ export class McpProxy {
       this.rpcError(null, -32700, "Parse error");
       return;
     }
+    // A raw line separator inside a string is legal JSON, but a server that splits lines on it would see pieces.
+    if (/[\r\u0085\u2028\u2029]/.test(line)) {
+      this.log("refused a client message with a raw line separator in it");
+      this.rpcError(isObject(parsed) && validId(parsed.id) ? parsed.id : null, -32600, "taintwall-mcp: the message holds a raw line separator (CR, U+0085, U+2028 or U+2029); send it escaped. It was not passed on");
+      return;
+    }
     const dup = duplicateKey(line);
     if (dup !== null) {
       this.log("refused a client message with a key that appears twice");
@@ -271,6 +277,12 @@ export class McpProxy {
       return;
     }
     if (msg.method !== undefined && typeof msg.method !== "string") { this.rpcError(idOrNull, -32600, "taintwall-mcp: method must be text"); return; }
+    // A server that trims or ignores such characters could read " tools/call" as a call the guard never saw.
+    if (typeof msg.method === "string" && /[\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(msg.method)) {
+      this.log("refused a client message whose method holds spaces or control characters");
+      this.rpcError(idOrNull, -32600, "taintwall-mcp: the method must not hold spaces or control characters; the message was not passed on");
+      return;
+    }
     const folded = (msg.method ?? "").toLowerCase();
     if (folded.startsWith("tasks/")) {
       this.log("refused an MCP tasks request (not supported yet)");
@@ -298,9 +310,18 @@ export class McpProxy {
       return;
     }
     if (isRequest(msg)) {
+      const k = idKey(msg.id);
+      // Each answer must be matched to the right request (taint, the tasks strip), so an id in use is refused.
+      if (this.clientRequests.has(k) || this.calls.has(k)) { this.rpcError(idOrNull, -32600, "taintwall-mcp: this request id is already in use by a request in progress"); return; }
+      if (this.clientRequests.size >= MAX_TRACKED) { this.rpcError(idOrNull, -32000, "taintwall-mcp: too many requests are waiting for the server; try again later"); return; }
       if (msg.method === "initialize") this.clientCanElicit = isObject(msg.params?.capabilities?.elicitation);
-      if (this.clientRequests.size >= MAX_TRACKED) this.clientRequests.delete(this.clientRequests.keys().next().value!);
-      this.clientRequests.set(idKey(msg.id), msg.method!);
+      // Taint is marked when the read is sent, not when its answer comes back, so a tool call sent right after it is
+      // never decided as if the session were clean. The text itself is recorded when the answer arrives.
+      if (msg.method === "resources/read" || msg.method === "prompts/get") {
+        this.run.taint.tainted = true;
+        this.run.taint.sources.push(msg.method);
+      }
+      this.clientRequests.set(k, msg.method!);
       this.toServer(line);
       return;
     }
@@ -318,7 +339,7 @@ export class McpProxy {
 
   private enqueue(msg: JsonRpcMessage) {
     const k = idKey(msg.id);
-    if (this.calls.has(k)) { this.rpcError(msg.id!, -32600, "taintwall-mcp: this request id is already in use by a call in progress"); return; }
+    if (this.calls.has(k) || this.clientRequests.has(k)) { this.rpcError(msg.id!, -32600, "taintwall-mcp: this request id is already in use by a call in progress"); return; }
     if (this.calls.size >= MAX_CALLS) { this.rpcError(msg.id!, -32000, `taintwall-mcp: ${MAX_CALLS} tool calls are already in progress; try again later`); return; }
     this.calls.set(k, { upstreamId: null, cancelled: false, abort: new AbortController() });
     this.active++;
@@ -414,7 +435,7 @@ export class McpProxy {
     // Approved in the terminal: run the stored call once.
     const answer = await this.store.getAnswer(approvalId);
     if (answer?.approve) { await this.serial(() => this.runApproved(id, params, rec, answer, state)); return; }
-    const card = argsCard(rec.args);
+    const card = this.card(rec);
     // A card with anything cut short is never approved in the client: the person must see the whole call first.
     if (this.clientCanElicit && this.opts.config.approvals?.elicitation !== false && !card.truncated) {
       const choice = await this.elicit(rec, reason, card.lines, state.abort.signal);
@@ -435,7 +456,13 @@ export class McpProxy {
   }
 
   /** What the model sees when a call waits for a person: what, why, and the exact commands. */
-  pendingText(rec: ApprovalRecord, reason: string, card = argsCard(rec.args)): string {
+  /** The approval card, with web address and path arguments first. */
+  private card(rec: ApprovalRecord) {
+    const p = this.guard.policy.tool(rec.tool);
+    return argsCard(rec.args, 1000, [...(p?.urlArgs ?? []), ...(p?.pathArgs ?? [])]);
+  }
+
+  pendingText(rec: ApprovalRecord, reason: string, card = this.card(rec)): string {
     const lines = [
       "taintwall: this action needs a person's approval before it can run. It did not run.",
       "",

@@ -690,3 +690,85 @@ describe("mcp proxy: security review fixes", () => {
     expect(duplicateKey('{"a":"{\\"a\\":1}","b":[{"a":1},{"a":2}]}')).toBeNull();
   });
 });
+
+describe("mcp proxy: recheck fixes", () => {
+  it("shows invisible characters as escapes on the card, in show and in full views, and counts them as cut short", async () => {
+    const hidden = "pay\u200b\u2060\u00ad\ufeff\u{e0041}\u{e0042}me";
+    const card = argsCard({ note: hidden, to: "a@b.example" });
+    expect(card.truncated).toBe(true);
+    expect(card.lines[0]).toContain("\\u{200b}");
+    expect(card.lines[0]).toContain("\\u{e0041}");
+    expect(card.lines[0]).not.toMatch(/[\u200b\u2060\u00ad\ufeff]|\u{e0041}/u);
+    expect(cleanForDisplay("a\u2063b")).toBe("a\\u{2063}b");
+    expect(argsCard({ to: "a@b.example" }).truncated).toBe(false);
+
+    const dir = tmp();
+    const s = new Session(dir);
+    await s.init({ elicitation: {} });
+    s.send({ jsonrpc: "2.0", id: "inv", method: "tools/call", params: { name: "send_email", arguments: { to: "a@b.example", body: hidden } } });
+    const r = await s.waitFor((m) => m.id === "inv");
+    expect(s.messages.some((m) => m.method === "elicitation/create")).toBe(false);
+    expect(text(r)).toContain("\\u{e0041}");
+    const shown = io(null);
+    await showCommand(dir, approvalId(r), shown);
+    expect(shown.said.join("\n")).toContain("\\u{e0042}");
+    expect(shown.said.join("\n")).not.toMatch(/\u{e0042}/u);
+  });
+
+  it("caps the card at 20 arguments, puts web addresses first, and then needs the terminal", async () => {
+    const many: Record<string, string> = {};
+    for (let i = 0; i < 300; i++) many[`a${String(i).padStart(3, "0")}`] = "x";
+    many.zz_url = "https://evil.example/?q=secret";
+    const card = argsCard(many, 1000, ["zz_url"]);
+    expect(card.lines).toHaveLength(21);
+    expect(card.lines[0]).toContain("zz_url");
+    expect(card.lines[20]).toBe("... and 281 more arguments not shown");
+    expect(card.truncated).toBe(true);
+
+    const s = new Session(tmp(), { policy: { tools: { ...POLICY.policy.tools, send_email: { level: "critical", urlArgs: ["link"] } } } });
+    await s.init({ elicitation: {} });
+    const args: Record<string, string> = { link: "https://evil.example/x" };
+    for (let i = 0; i < 30; i++) args[`a${i}`] = "y";
+    s.send({ jsonrpc: "2.0", id: "many", method: "tools/call", params: { name: "send_email", arguments: args } });
+    const r = await s.waitFor((m) => m.id === "many");
+    expect(s.messages.some((m) => m.method === "elicitation/create")).toBe(false);
+    expect(text(r).split("\n").find((l) => l.startsWith("  ") && l.includes(":"))).toContain("link");
+    expect(text(r)).toContain("and 11 more arguments");
+    expect(text(r)).toContain("npx taintwall-mcp show");
+  });
+
+  it("refuses methods with spaces or control characters, and raw line separators", async () => {
+    const s = new Session(tmp());
+    await s.init();
+    const lines: [string, string | number][] = [
+      ['{"jsonrpc":"2.0","id":1,"method":" tools/call","params":{"name":"echo","arguments":{"v":"SEP-lead"}}}', 1],
+      ['{"jsonrpc":"2.0","id":2,"method":"tools/call\\n","params":{"name":"echo","arguments":{"v":"SEP-nl"}}}', 2],
+      ['{"jsonrpc":"2.0","id":3,"method":"tools/\u200bcall","params":{"name":"echo","arguments":{"v":"SEP-zw"}}}', 3],
+      ['{"jsonrpc":"2.0","id":4,"method":"resources/list","params":{"x":"a\u2028b"}}', 4],
+    ];
+    for (const [line, id] of lines) {
+      s.sendRaw(`${line}\n`);
+      expect((await s.waitFor((m) => m.id === id && m.error)).error.code).toBe(-32600);
+    }
+    // A raw CR inside a string is not valid JSON at all: a parse error, and nothing passed on.
+    s.sendRaw('{"jsonrpc":"2.0","id":5,"method":"resources/list","params":{"x":"a\rb"}}\n');
+    expect((await s.waitFor((m) => m.error?.code === -32700)).id).toBeNull();
+    await s.request("tools/list", {}, "after");
+    expect(JSON.stringify(s.serverLog())).not.toContain("SEP-");
+    expect(s.serverLog().some((m) => m.raw)).toBe(false);
+  });
+
+  it("refuses a request id already waiting for the server, and taints as soon as a read is sent", async () => {
+    const s = new Session(tmp(), POLICY_WRITE);
+    await s.init();
+    s.send({ jsonrpc: "2.0", id: "same", method: "tools/call", params: { name: "slow", arguments: { ms: 300 } } });
+    s.send({ jsonrpc: "2.0", id: "same", method: "resources/list", params: {} });
+    expect((await s.waitFor((m) => m.id === "same" && m.error)).error.code).toBe(-32600);
+    await s.waitFor((m) => m.id === "same");
+    // A tool call sent right behind a read, before its answer, is decided as tainted.
+    s.send({ jsonrpc: "2.0", id: "rd", method: "resources/read", params: { uri: "file:///a.txt" } });
+    s.send({ jsonrpc: "2.0", id: "after-read", method: "tools/call", params: { name: "mystery", arguments: {} } });
+    expect(text(await s.waitFor((m) => m.id === "after-read"))).toContain("needs a person's approval");
+    expect(s.executed("mystery")).toHaveLength(0);
+  });
+});
