@@ -30,15 +30,23 @@ This is a breaking change, so the next release should be 0.3.0 (package.json is 
 Fixes for [#25](https://github.com/avinashgaurav/taintwall/issues/25).
 
 - Redaction: a UPI id followed by `-text` or `.digit` (`sam@ybl-SAMEER`, `sam@ybl.5`) is now hidden. Emails such as
-  `sam@ybl.co.in` and `a.b@gmail.com` are still left alone.
-- Redaction: a secret value that starts with `[` (`token=[hunter2xyz]`) is now hidden. Values that are already
-  placeholders (`[SECRET]`, `[PRIVATE KEY]`) are still left alone, so redacting text twice changes nothing.
-- Redaction: a NUL character can no longer hide a secret. Text is checked once with each NUL read as a word break
-  and once with it deleted. NULs are still removed from the result.
-- Injection score: look-alike senders under `.nic.in` and `.res.in` are now caught.
-- Injection score: a long piece is now read whole up to 400,000 characters in all (was 60,000, head and tail
-  only). A longer piece is read in windows spread over its whole length. The HTML comment check is now one pass,
-  and at most 500 distinct senders are checked, so scoring stays fast.
+  `sam@ybl.co.in`, `sam@hsbc.com` and `support@jio.com` are still left alone. Known limit: a UPI id run into a word
+  after a dot (`sam@ybl.Thanks`) still reads as an email.
+- Redaction: a secret value that starts with `[` (`token=[hunter2xyz]`) is now hidden, and so is one with more after
+  a placeholder (`token=[SECRET]hunter2`, `Bearer [SECRET]abc...`). A value that is exactly one of our placeholders
+  (`[SECRET]`, `[PRIVATE KEY]`, `[REDACTED]` and the like) is left alone, so redacting text twice changes nothing.
+  Other bracketed values that were skipped before, such as `[REDACTED_KEY]` or `[Circular]`, are now hidden as
+  `[SECRET]` when they follow a secret key name.
+- Redaction: a NUL character can no longer hide a secret. Text with NULs is read three times: with every NUL as a
+  word break, with NULs inside a word deleted, and with every NUL deleted; the last two also need no word break
+  before a key name or code word, so mixed forms (`x\0pass\0word=...`) are caught. That can hide a little more than
+  usual in text that had NULs. NULs are still removed from the result.
+- Injection score: look-alike senders under `.nic.in`, `.res.in`, `.gen.in`, `.firm.in`, `.ind.in` and `.mil.in`
+  are now caught.
+- Injection score: every piece is now read whole, up to 2 MB of outside text in all (was 60,000 characters, head
+  and tail only). Past 2 MB the short pieces are read whole and the long ones share the rest, start and end. The
+  HTML comment and data-link checks are now one pass, and every sender is checked (the brand list is worked out
+  once per score), so scoring stays fast.
 
 ## 0.2.1 (2026-12-23)
 

@@ -21,14 +21,21 @@ const CODE_WORD = String.raw`(?:OTP|one[\s-]?time\s{1,3}pass(?:word|code)?|code|
 // A 4 to 8 character code: digits with optional single spaces or hyphens ("482 193"), or an alphanumeric token with
 // at least one digit ("A4F9X2").
 const CODE = String.raw`(?:\d(?:[ -]?\d){3,7}|(?=[A-Za-z0-9]{4,8}\b)(?=[A-Za-z]{0,8}\d)[A-Za-z0-9]{4,8})`;
-const AFTER_WORD = new RegExp(String.raw`\b(${CODE_WORD})\b([^0-9A-Za-z]{0,6}(?:(?:is|was|:|-|of|for|to|share|use|enter|your|the|with|agent|delivery|order|parcel|login|log|sign|in|verify|account)[^0-9A-Za-z]{0,6}){0,6})(${CODE})(?![0-9A-Za-z])`, "gi");
+const AFTER_WORD_SRC = String.raw`(${CODE_WORD})\b([^0-9A-Za-z]{0,6}(?:(?:is|was|:|-|of|for|to|share|use|enter|your|the|with|agent|delivery|order|parcel|login|log|sign|in|verify|account)[^0-9A-Za-z]{0,6}){0,6})(${CODE})(?![0-9A-Za-z])`;
+const AFTER_WORD = new RegExp(String.raw`\b${AFTER_WORD_SRC}`, "gi");
+// With no word break needed before the code word, for text that had NULs in it (see redactText).
+const AFTER_WORD_LOOSE = new RegExp(AFTER_WORD_SRC, "gi");
 const BEFORE_WORD = new RegExp(String.raw`(?<![0-9A-Za-z])(${CODE})([^0-9A-Za-z]{0,6}(?:(?:is|as|your|the|delivery|login)[^0-9A-Za-z]{0,6}){0,4})(${CODE_WORD})\b`, "gi");
 const SHARE_BARE = /\b(share|tell|give)(\s{1,5}(?:the\s{1,5})?)(\d(?:[ -]?\d){3,7})(?![0-9A-Za-z])(\s{1,5}with\b)/gi;
 
 /** Removes a 4 to 8 character code near "OTP", "code", "PIN" or "password". */
 export function stripCodes(text: string): string {
+  return hideCodes(text, false);
+}
+
+function hideCodes(text: string, loose: boolean): string {
   return String(text ?? "")
-    .replace(AFTER_WORD, (_m, w: string, gap: string) => `${w}${gap}[code hidden]`)
+    .replace(loose ? AFTER_WORD_LOOSE : AFTER_WORD, (_m, w: string, gap: string) => `${w}${gap}[code hidden]`)
     .replace(BEFORE_WORD, (_m, _c, gap: string, w: string) => `[code hidden]${gap}${w}`)
     .replace(SHARE_BARE, (_m, v: string, sp: string, _c, tail: string) => `${v}${sp}[code hidden]${tail}`);
 }
@@ -67,14 +74,15 @@ export function verhoeff(digits: string): boolean {
 // ---------- patterns ----------
 
 // UPI handles of the main payment apps and banks. A handle outside this list is treated as an email address, and so is
-// a known handle that continues as a domain name ending in a letter TLD (kyc@sbi-secure.com, a@ybl.example.com,
-// sam@ybl.co.in). Anything else after the handle (sam@ybl-SAMEER, sam@ybl.5) is not a domain, so the UPI id is hidden.
-// The domain check stops at 253 characters and at the next "@", so it stays linear.
+// a known handle that continues as a domain: a "." and a letter (sam@hsbc.com, sam@ybl.co.in), or a "-" that runs on
+// to a letter TLD (kyc@sbi-secure.com). Anything else after the handle (sam@ybl-SAMEER, sam@ybl.5) is not a domain, so
+// the UPI id is hidden. Known limit: a UPI id run into a word after a dot (sam@ybl.Thanks) reads as an email and stays.
+// The "-" check stops at 253 characters and at the next "@", so it stays linear.
 const UPI_HANDLES = ["okaxis", "okhdfcbank", "oksbi", "okicici", "ybl", "ibl", "axl", "paytm", "upi", "apl", "yapl", "ptyes", "ptaxis",
   "pthdfc", "ptsbi", "ikwik", "freecharge", "kotak", "kmbl", "icici", "hdfcbank", "sbi", "axisbank", "axisb", "pnb", "boi", "barodampay",
   "unionbank", "cnrb", "idfcbank", "indus", "yesbank", "fbl", "federal", "rbl", "aubank", "jupiteraxis", "fam", "slice", "waaxis",
   "wahdfcbank", "wasbi", "waicici", "naviaxis", "abfspay", "postbank", "dbs", "hsbc", "sc", "citi", "idbi", "jio", "airtel", "mbk"];
-const UPI = new RegExp(`(?<![A-Za-z0-9._-])[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}@(?:${UPI_HANDLES.join("|")})\\b(?!@[a-zA-Z0-9])(?![.-][a-zA-Z0-9.-]{0,253}\\.[a-zA-Z]{2,63}(?![a-zA-Z0-9-]))`, "gi");
+const UPI = new RegExp(`(?<![A-Za-z0-9._-])[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}@(?:${UPI_HANDLES.join("|")})\\b(?!@[a-zA-Z0-9])(?!\\.[a-zA-Z])(?!-[a-zA-Z0-9.-]{0,253}\\.[a-zA-Z]{2,63}(?![a-zA-Z0-9-]))`, "gi");
 // PAN and IFSC, any case (transcribed speech is often lower case).
 const PAN = /(?<![A-Za-z0-9])[A-Z]{3}[ABCFGHLJPTK][A-Z]\d{4}[A-Z](?![A-Za-z0-9])/gi;
 const IFSC = /(?<![A-Za-z0-9])[A-Z]{4}0[A-Z0-9]{6}(?![A-Za-z0-9])/gi;
@@ -110,20 +118,28 @@ function hidePrivateKeys(s: string): { text: string; count: number } {
   return { text: out + s.slice(last), count };
 }
 
-const BEARER = /\b(authorization\s{0,3}[:=]\s{0,3})?bearer\s{1,3}[A-Za-z0-9._~+/=-]{16,}/gi;
-// A value that is already one of our placeholders is left alone, so text redacted twice is not mangled
-// ({"private_key":"[PRIVATE KEY]"} would otherwise become "[SECRET] KEY]"). Any other value is hidden, even one that
-// starts with "[" (token=[hunter2xyz]).
+// A value that is exactly one of our placeholders is left alone, so text redacted twice is not mangled
+// ({"private_key":"[PRIVATE KEY]"} would otherwise become "[SECRET] KEY]"). Any other value is hidden: one that starts
+// with "[" (token=[hunter2xyz]) and one with more after a placeholder (token=[SECRET]hunter2) alike.
 const PLACEHOLDER = String.raw`\[(?:SECRET|PRIVATE KEY|code hidden|CARD|ACCOUNT|AADHAAR|VID|PAN|IFSC|UPI|REDACTED|truncated)\]`;
+/** A secret value made of `chars`, at least `min` long, that is not just a placeholder. A placeholder followed only by
+ *  JSON-escaped line ends ("[PRIVATE KEY]\\n" in a service-account key file) still counts as just a placeholder. */
+const value = (chars: string, min: number) => String.raw`(?!${PLACEHOLDER}(?:\\[nrt])*(?!${chars}))(?:${PLACEHOLDER}${chars}+|${chars}{${min},})`;
+const BEARER = new RegExp(String.raw`\b(authorization\s{0,3}[:=]\s{0,3})?bearer\s{1,3}${value("[A-Za-z0-9._~+/=-]", 16)}`, "gi");
 // The key name may have a prefix ("AWS_SECRET_ACCESS_KEY=", "DB_PASSWORD:", "x-api-key:").
-const ASSIGNED = new RegExp(String.raw`(?<![A-Za-z0-9])((?:[A-Za-z0-9]{1,40}[_-]){0,4}(?:pass(?:word|wd|phrase)?|pwd|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key)(?:[_-][A-Za-z0-9]{1,40}){0,3})(["']?\s{0,3}[:=]\s{0,3}["']?)(?!${PLACEHOLDER})[^\s"',;]{8,}`, "gi");
+const ASSIGNED_SRC = String.raw`((?:[A-Za-z0-9]{1,40}[_-]){0,4}(?:pass(?:word|wd|phrase)?|pwd|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key)(?:[_-][A-Za-z0-9]{1,40}){0,3})(["']?\s{0,3}[:=]\s{0,3}["']?)${value(String.raw`[^\s"',;]`, 8)}`;
+// A text with NULs in it is also read with no word break needed before the key name ("x\0password=..."); see
+// redactText.
+const ASSIGNED = new RegExp(String.raw`(?<![A-Za-z0-9])${ASSIGNED_SRC}`, "gi");
+const ASSIGNED_LOOSE = new RegExp(ASSIGNED_SRC, "gi");
 // camelCase names: secretAccessKey, apiToken, dbPassword, clientSecret.
-const ASSIGNED_CAMEL = new RegExp(String.raw`(?<![A-Za-z0-9])([a-z][a-z0-9]{0,30}(?:Secret|Token|Password|Passwd|ApiKey|AccessKey|PrivateKey|AuthKey)[A-Za-z0-9]{0,30}|secret[A-Z][A-Za-z0-9]{0,40})(["']?\s{0,3}[:=]\s{0,3}["']?)(?!${PLACEHOLDER})[^\s"',;]{8,}`, "g");
-const BASIC_AUTH = /\b(authorization\s{0,3}[:=]\s{0,3})basic\s{1,3}[A-Za-z0-9+/=]{8,}/gi;
+const ASSIGNED_CAMEL = new RegExp(String.raw`(?<![A-Za-z0-9])([a-z][a-z0-9]{0,30}(?:Secret|Token|Password|Passwd|ApiKey|AccessKey|PrivateKey|AuthKey)[A-Za-z0-9]{0,30}|secret[A-Z][A-Za-z0-9]{0,40})(["']?\s{0,3}[:=]\s{0,3}["']?)${value(String.raw`[^\s"',;]`, 8)}`, "g");
+const BASIC_AUTH = new RegExp(String.raw`\b(authorization\s{0,3}[:=]\s{0,3})basic\s{1,3}${value("[A-Za-z0-9+/=]", 8)}`, "gi");
 // A password inside a web address: postgres://user:pass@host, https://u:p@site.
 // The password may contain "@" (it runs to the "@" right before the host), never "/" (a real URL encodes it), so an
-// "@" later in the path (http://host:8080/@scope/pkg) is left alone.
-const URL_CREDS = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:/@]{1,100}:)(?!\[SECRET\]@)[^\s/@]{1,200}(?:@[^\s/@]{1,200}){0,3}@(?=[^\s/@]+(?:[/?#\s"'<>]|$))/gi;
+// "@" later in the path (http://host:8080/@scope/pkg) is left alone. A password already hidden is skipped only when the
+// host follows it directly.
+const URL_CREDS = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:/@]{1,100}:)(?!\[SECRET\]@[^\s/@]+(?:[/?#\s"'<>]|$))[^\s/@]{1,200}(?:@[^\s/@]{1,200}){0,3}@(?=[^\s/@]+(?:[/?#\s"'<>]|$))/gi;
 // JSON Web Tokens (three base64url parts, the first starting with {" ).
 // Each part is bounded and a match cannot start after a "-", so a long run of near-misses stays linear.
 const JWT = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{8,4000}/g;
@@ -131,13 +147,17 @@ const KNOWN_KEYS = /\b(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}
 
 /** Hides private keys, bearer tokens, `password: ...` style assignments and well-known API key shapes. */
 export function redactSecrets(input: string): { text: string; count: number } {
+  return hideSecrets(input, false);
+}
+
+function hideSecrets(input: string, loose: boolean): { text: string; count: number } {
   const pem = hidePrivateKeys(String(input ?? ""));
   let n = pem.count;
   const s = pem.text
     .replace(URL_CREDS, (_m, pre: string) => { n++; return `${pre}[SECRET]@`; })
     .replace(JWT, () => { n++; return "[SECRET]"; })
     .replace(BEARER, (_m, pre?: string) => { n++; return `${pre ?? ""}Bearer [SECRET]`; })
-    .replace(ASSIGNED, (_m, k: string, sep: string) => { n++; return `${k}${sep}[SECRET]`; })
+    .replace(loose ? ASSIGNED_LOOSE : ASSIGNED, (_m, k: string, sep: string) => { n++; return `${k}${sep}[SECRET]`; })
     .replace(ASSIGNED_CAMEL, (m, k: string, sep: string) => {
       // maxTokens=100000, tokenizerName=gpt-4: settings, not secrets.
       if (/(?:count|limit|max|min|type|name|size|tokens|izer\w*)$/i.test(k) || /^\d+$/.test(m.slice(k.length + sep.length))) return m;
@@ -171,14 +191,6 @@ export interface RedactOptions {
   keep?: RedactionKind[];
 }
 
-/** A private-use character that does not occur in s, or null if every one does. One pass over s. */
-function unusedMark(s: string): string | null {
-  const used = new Uint8Array(0x1900);
-  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i) - 0xe000; if (c >= 0 && c < 0x1900) used[c] = 1; }
-  const free = used.indexOf(0);
-  return free < 0 ? null : String.fromCharCode(0xe000 + free);
-}
-
 /** Redacts one string. Returns the cleaned text and how many of each kind were removed. */
 export function redactText(input: string, opts: RedactOptions = {}): { text: string; counts: RedactionCounts } {
   const keep = new Set(opts.keep ?? []);
@@ -186,34 +198,43 @@ export function redactText(input: string, opts: RedactOptions = {}): { text: str
   let s = String(input ?? "");
   if (!s) return { text: s, counts };
   if (s.length > MAX_REDACT_LEN) s = `${s.slice(0, MAX_REDACT_LEN)} [truncated]`;
-  if (!s.includes("\u0000")) return redactOnce(s, keep, counts);
-  // NUL never belongs in text, and it must not be able to forge the account placeholders below, so none is left in
-  // the result. It could also hide something two ways: as a word break ("x\0password=...", where deleting it glues
-  // "xpassword") or inside a word ("pass\0word=..."). So the first pass reads each NUL as a break (an unused
-  // character in its place), and the second pass reads the same text with the NULs deleted.
-  const mark = unusedMark(s);
-  if (mark) s = redactOnce(s.replace(/\u0000/g, mark), keep, counts).text.split(mark).join("");
-  return redactOnce(s.replace(/\u0000/g, ""), keep, counts);
+  if (!s.includes("\u0000")) return redactOnce(s, keep, counts, false);
+  // NUL never belongs in text and none is left in the result. It could hide something as a word break
+  // ("x\0password=...", where deleting it glues "xpassword") or inside a word ("pass\0word=..."), or both at once.
+  // So the text is read three times, each pass working on the output of the one before:
+  //   1. every NUL kept as it is (the patterns already treat it as a break),
+  //   2. a NUL between two letters or two digits deleted, any other NUL kept as a break ("O\0TP\0482193"),
+  //   3. every NUL deleted.
+  // Passes 2 and 3 also need no word break before a key name or code word, so "x\0pass\0word=..." is caught too.
+  // That can hide a little more than usual ("bypass=..."), only in text that had NULs.
+  s = redactOnce(s, keep, counts, false).text;
+  s = redactOnce(s.replace(/(?<=[A-Za-z])\u0000+(?=[A-Za-z])|(?<=\d)\u0000+(?=\d)/g, ""), keep, counts, true).text;
+  return redactOnce(s.replace(/\u0000/g, ""), keep, counts, true);
 }
 
-function redactOnce(input: string, keep: Set<RedactionKind>, counts: RedactionCounts): { text: string; counts: RedactionCounts } {
+function redactOnce(input: string, keep: Set<RedactionKind>, counts: RedactionCounts, loose: boolean): { text: string; counts: RedactionCounts } {
   const bump = (k: RedactionKind) => { counts[k] = (counts[k] ?? 0) + 1; };
   let s = input;
   // Secrets first, so their digits are never mistaken for anything else.
-  const sec = redactSecrets(s);
+  const sec = hideSecrets(s, loose);
   s = sec.text;
   if (sec.count) counts.secret = (counts.secret ?? 0) + sec.count;
   // One-time codes next (they may sit next to an account or card word).
   const before = (s.match(/\[code hidden\]/g) ?? []).length;
-  s = stripCodes(s);
+  s = hideCodes(s, loose);
   const otp = (s.match(/\[code hidden\]/g) ?? []).length - before;
   if (otp > 0) counts.otp = (counts.otp ?? 0) + otp;
   s = s.replace(VID, (m, w: string, gap: string, d: string) => { if (!verhoeff(d.replace(/\D/g, ""))) return m; bump("aadhaar"); return `${w}${gap}[VID]`; });
   // Account numbers before bare cards: an account number next to "A/c" can also pass the Luhn check.
   // A kept account number is set aside first, so the card rule below cannot hide it (it can pass the Luhn check too).
+  // Its stand-in carries a tag the text does not contain, so text that already has a NUL cannot forge one.
   const keptAccounts: string[] = [];
+  let tag = "";
   s = s.replace(ACCOUNT, (m, w: string, gap: string) => {
-    if (keep.has("account")) { keptAccounts.push(m); return `\u0000acct${keptAccounts.length - 1}\u0000`; }
+    if (keep.has("account")) {
+      while (!tag || s.includes(tag)) tag = `\u0000acct${Math.random().toString(36).slice(2, 10)}:`;
+      keptAccounts.push(m); return `${tag}${keptAccounts.length - 1}\u0000`;
+    }
     bump("account"); return `${w}${gap}[ACCOUNT]`;
   });
   s = s.replace(CARD_GROUPED, (m) => { if (!luhn(m.replace(/\D/g, ""))) return m; bump("card"); return "[CARD]"; });
@@ -223,7 +244,7 @@ function redactOnce(input: string, keep: Set<RedactionKind>, counts: RedactionCo
   s = s.replace(PAN, () => { bump("pan"); return "[PAN]"; });
   if (!keep.has("ifsc")) s = s.replace(IFSC, () => { bump("ifsc"); return "[IFSC]"; });
   if (!keep.has("upi")) s = s.replace(UPI, () => { bump("upi"); return "[UPI]"; });
-  if (keptAccounts.length) s = s.replace(/\u0000acct(\d+)\u0000/g, (_m, i: string) => keptAccounts[Number(i)] ?? "");
+  if (keptAccounts.length) s = s.replace(new RegExp(`${tag}(\\d+)\u0000`, "g"), (_m, i: string) => keptAccounts[Number(i)] ?? "");
   return { text: s, counts };
 }
 
