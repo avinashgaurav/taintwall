@@ -69,6 +69,46 @@ describe("redaction (India-first)", () => {
   });
 });
 
+describe("issue #25 gaps", () => {
+  it("UPI ids followed by -text or .digit are hidden", () => {
+    expect(redactText("pay sam@ybl-SAMEER").text).toBe("pay [UPI]-SAMEER");
+    expect(redactText("pay sam@ybl.5 now").text).toBe("pay [UPI].5 now");
+    expect(redactText("upi sam@okaxis-2 ok").text).toBe("upi [UPI]-2 ok");
+  });
+  it("emails and domains are still not mangled as UPI", () => {
+    for (const t of ["sam@ybl.co.in", "a.b@gmail.com", "to a@ybl.example.com", "from kyc@sbi-secure-update.com", "x@paytm.com", "ops@axisbank.co.in", "a@ybl@example.com", "see https://sbi.co.in/a@sbi.co.in"]) {
+      expect(redactText(t).text, t).toBe(t);
+    }
+  });
+  it("secret values that start with [ are hidden", () => {
+    expect(redactText("token=[hunter2xyz]").text).toBe("token=[SECRET]");
+    expect(redactText("apiToken=[abcdefghijkl]").text).toBe("apiToken=[SECRET]");
+  });
+  it("placeholders and short arrays are left alone, so redacting twice changes nothing", () => {
+    for (const t of ['{"private_key":"[PRIVATE KEY]"}', "password=[SECRET]", "dbPassword=[SECRET]", "token: [REDACTED]", "postgres://u:[SECRET]@h.com/x", "tokens=[1,2,3]", "secret=[a, b]"]) {
+      const r = redactText(t);
+      expect(r.text, t).toBe(t);
+      expect(r.counts.secret, t).toBeUndefined();
+    }
+    const once = redactText('{"private_key":"-----BEGIN PRIVATE KEY-----\\nMIIE\\n-----END PRIVATE KEY-----"} token=[hunter2xyz] postgres://u:pw123456@h.com/x pay sam@ybl');
+    expect(redactText(once.text)).toEqual({ text: once.text, counts: {} });
+  });
+  it("a NUL next to a word cannot hide a secret, code or id", () => {
+    expect(redactText("x\u0000password=hunter2hunter2").text).toBe("xpassword=[SECRET]");
+    expect(redactText("my\u0000token=abcdefghijkl").text).toBe("mytoken=[SECRET]");
+    expect(redactText("pass\u0000word=hunter2hunter2").text).toBe("password=[SECRET]");
+    expect(redactText("OTP\u0000482193").text).toBe("OTP[code hidden]");
+    expect(redactText("pay\u0000sam@ybl").text).toBe("pay[UPI]");
+    const r = redactText("x\u0000password=hunter2hunter2 and api_key=sk-abcdefghijklmnopqrstuvwxyz");
+    expect(r.counts.secret).toBe(2);
+    expect(r.text).not.toContain("\u0000");
+  });
+  it("NUL is dropped from plain text and still cannot forge a kept account", () => {
+    expect(redactText("hello\u0000world").text).toBe("helloworld");
+    expect(redactText("a \u0000acct0\u0000 b A/c 123456789012", { keep: ["account"] }).text).toBe("a acct0 b A/c 123456789012");
+  });
+});
+
 describe("redaction stays linear on hostile input", () => {
   it("every filler, every prefix, under 150 ms", () => {
     for (const f of FILLERS) {
@@ -76,6 +116,11 @@ describe("redaction stays linear on hostile input", () => {
         const text = `${pre}${f}x`;
         expect(timed(() => redactText(text)), `redact ${pre}`).toBeLessThan(150);
       }
+    }
+  });
+  it("text full of NULs stays fast", () => {
+    for (const f of ["\u0000".repeat(50_000), "password\u0000".repeat(5_000), "a@ybl-".repeat(8_000), "a@ybl.".repeat(8_000), "token=[".repeat(8_000)]) {
+      expect(timed(() => redactText(f)), JSON.stringify(f.slice(0, 10))).toBeLessThan(150);
     }
   });
   it("caps very long strings before matching", () => {

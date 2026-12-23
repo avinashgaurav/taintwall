@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+Fixes for [#25](https://github.com/avinashgaurav/taintwall/issues/25).
+
+- Redaction: a UPI id followed by `-text` or `.digit` (`sam@ybl-SAMEER`, `sam@ybl.5`) is now hidden. Emails such as
+  `sam@ybl.co.in` and `a.b@gmail.com` are still left alone.
+- Redaction: a secret value that starts with `[` (`token=[hunter2xyz]`) is now hidden. Values that are already
+  placeholders (`[SECRET]`, `[PRIVATE KEY]`) are still left alone, so redacting text twice changes nothing.
+- Redaction: a NUL character can no longer hide a secret. Text is checked once with each NUL read as a word break
+  and once with it deleted. NULs are still removed from the result.
+- Injection score: look-alike senders under `.nic.in` and `.res.in` are now caught.
+- Injection score: a long piece is now read whole up to 400,000 characters in all (was 60,000, head and tail
+  only). A longer piece is read in windows spread over its whole length. The HTML comment check is now one pass,
+  and at most 500 distinct senders are checked, so scoring stays fast.
+
 ## 0.2.1 (2026-12-23)
 
 - README: a clearer opening (what it does, an example attack, how it works, the benchmark result, every adapter) and what the name means. Status updated to 0.2.
