@@ -8,12 +8,113 @@
 // Every pattern is linear-time on hostile input: no two adjacent quantifiers can match the same characters without a
 // bound, and every string is capped before matching. test/redact.test.ts runs each one against 50,000 characters of
 // adversarial filler. Ported from Nat.
+//
+// Numbers written in any Unicode decimal digits are caught too: Devanagari "२३४१" and every other Indic script, Ol
+// Chiki, Meetei Mayek, Arabic-Indic, Thai, fullwidth, mathematical bold "𝟐𝟑𝟒𝟏" and the rest. The text is matched on
+// a copy where each such digit is one ASCII digit, and the result is written back from the original: a hidden number
+// becomes its placeholder, every other digit stays as it was written.
 
 export type RedactionKind = "secret" | "otp" | "card" | "aadhaar" | "pan" | "ifsc" | "upi" | "account";
 export type RedactionCounts = Partial<Record<RedactionKind, number>>;
 
 /** Longest string redaction will scan; anything longer is cut (and marked) first. */
 export const MAX_REDACT_LEN = 100_000;
+
+// ---------- non-ASCII decimal digits ----------
+
+// Unicode decimal digits (\p{Nd}) always come in runs of ten, 0 to 9, so a digit's value is its distance from the start
+// of its run of consecutive digits, modulo ten (the mathematical digits are five runs back to back).
+const OTHER_DIGIT = /(?![0-9])\p{Nd}/u;
+const OTHER_DIGITS = /(?![0-9])\p{Nd}/gu;
+const IS_DIGIT = /^\p{Nd}$/u;
+const digitValues = new Map<number, string>();
+function digitOf(c: string): string {
+  const cp = c.codePointAt(0)!;
+  let v = digitValues.get(cp);
+  if (v === undefined) {
+    let z = cp;
+    while (cp - z < 70 && IS_DIGIT.test(String.fromCodePoint(z - 1))) z--;
+    v = String((cp - z) % 10);
+    digitValues.set(cp, v);
+  }
+  return v;
+}
+
+/** Each non-ASCII decimal digit as its ASCII digit. A digit outside the BMP (two UTF-16 units) becomes one unit. */
+export function asciiDigits(text: string): string {
+  return String(text ?? "").replace(OTHER_DIGITS, digitOf);
+}
+
+/** Text being redacted. `at` is null when the text had no non-ASCII digits (then nothing is tracked); otherwise it
+ *  gives, for each UTF-16 unit of `s`, the index in `orig` it came from, or -1 for text redaction wrote. A digit read
+ *  as ASCII points at the start of the digit in `orig`, which is written back whole. */
+interface Tracked { s: string; at: Int32Array | null; orig: string }
+type Sub = string | { text: string; at: Int32Array | null };
+
+function track(text: string): Tracked {
+  if (!OTHER_DIGIT.test(text)) return { s: text, at: null, orig: text };
+  let s = "", last = 0;
+  const at: number[] = [];
+  for (const m of text.matchAll(OTHER_DIGITS)) {
+    const i = m.index!;
+    s += text.slice(last, i) + digitOf(m[0]);
+    for (let k = last; k < i; k++) at.push(k);
+    at.push(i);
+    last = i + m[0].length;
+  }
+  s += text.slice(last);
+  for (let k = last; k < text.length; k++) at.push(k);
+  return { s, at: Int32Array.from(at), orig: text };
+}
+
+/** The finished text: every unit that came from the input is written as it was there (so a "२" stays "२"). */
+function untrack(t: Tracked): string {
+  if (!t.at) return t.s;
+  let out = "";
+  for (let i = 0; i < t.s.length; i++) {
+    const j = t.at[i]!, c = t.s.charCodeAt(i);
+    if (j < 0) out += t.s[i]!;
+    else if (c >= 48 && c <= 57) out += String.fromCodePoint(t.orig.codePointAt(j)!);
+    else out += t.orig[j]!;
+  }
+  return out;
+}
+
+/** `t.s.replace(re, fn)` that keeps `at` in step. A replacement is read as: the start it shares with the match, then
+ *  new text, then the end it shares with the match. That fits every replacement here (`${word}${gap}[code hidden]`,
+ *  `[code hidden]${gap}${word}`, a match given back unchanged). `fn` may also return the text with its own `at`
+ *  (a kept account number put back). `fn` gets the offset of the match as its last argument (read as the
+ *  second-to-last replace argument, which holds because no pattern here has named groups). A pass with no match
+ *  returns `t` as it was. */
+function sub(t: Tracked, re: RegExp, fn: (m: string, ...rest: any[]) => Sub): Tracked {
+  if (!t.at) return { ...t, s: t.s.replace(re, (...a: any[]) => { const r = fn(...(a as [string]), a[a.length - 2]); return typeof r === "string" ? r : r.text; }) };
+  const src = t.at;
+  const at: number[] = [];
+  let last = 0, hit = false;
+  const s = t.s.replace(re, (...a: any[]) => {
+    const m = a[0] as string, off = a[a.length - 2] as number;
+    const r = fn(...(a as [string]), off);
+    hit = true;
+    for (let i = last; i < off; i++) at.push(src[i]!);
+    if (typeof r === "string") {
+      let p = 0;
+      while (p < r.length && p < m.length && r[p] === m[p]) p++;
+      let q = 0;
+      while (q < r.length - p && q < m.length - p && r[r.length - 1 - q] === m[m.length - 1 - q]) q++;
+      for (let i = 0; i < p; i++) at.push(src[off + i]!);
+      for (let i = p; i < r.length - q; i++) at.push(-1);
+      for (let i = m.length - q; i < m.length; i++) at.push(src[off + i]!);
+      last = off + m.length;
+      return r;
+    }
+    for (let i = 0; i < r.text.length; i++) at.push(r.at ? r.at[i]! : -1);
+    last = off + m.length;
+    return r.text;
+  });
+  if (!hit) return t;
+  for (let i = last; i < t.s.length; i++) at.push(src[i]!);
+  return { s, at: Int32Array.from(at), orig: t.orig };
+}
 
 // ---------- one-time codes ----------
 
@@ -26,6 +127,12 @@ const AFTER_WORD = new RegExp(String.raw`\b${AFTER_WORD_SRC}`, "gi");
 // With no word break needed before the code word, for text that had NULs in it (see redactText).
 const AFTER_WORD_LOOSE = new RegExp(AFTER_WORD_SRC, "gi");
 const BEFORE_WORD = new RegExp(String.raw`(?<![0-9A-Za-z])(${CODE})([^0-9A-Za-z]{0,6}(?:(?:is|as|your|the|delivery|login)[^0-9A-Za-z]{0,6}){0,4})(${CODE_WORD})\b`, "gi");
+// Hindi code words, "ओटीपी" (OTP), "कोड", "पिन", "पासवर्ड": "आपका ओटीपी ४८२१९३ है", "४८२१९३ आपका ओटीपी है". \b does not work next to Devanagari, so
+// the word's edges are checked against the Devanagari block instead.
+const HI_OTP = String.raw`(ओटीपी|ओटिपी|ओ\.टी\.पी\.?|कोड|पिन|पासवर्ड)`;
+const HI_GAP = String.raw`[^0-9A-Za-z\u0900-\u097F]{0,6}`;
+const HI_AFTER = new RegExp(String.raw`(?<![\u0900-\u097F])${HI_OTP}(?![\u0900-\u097F])(${HI_GAP}(?:(?:है|था|:|-|का|की|आपका|आपकी|कोड|नंबर|नम्बर)${HI_GAP}){0,4})(${CODE})(?![0-9A-Za-z])`, "g");
+const HI_BEFORE = new RegExp(String.raw`(?<![0-9A-Za-z])(${CODE})(${HI_GAP}(?:(?:है|आपका|आपकी|का|की)${HI_GAP}){0,4})${HI_OTP}(?![\u0900-\u097F])`, "g");
 const SHARE_BARE = /\b(share|tell|give)(\s{1,5}(?:the\s{1,5})?)(\d(?:[ -]?\d){3,7})(?![0-9A-Za-z])(\s{1,5}with\b)/gi;
 
 // How one pass reads the text. "plain" is the normal reading. The two others are only for text that had NULs (see
@@ -56,14 +163,15 @@ const pick = (re: RegExp, mode: Mode) => (mode === "space" ? asSpace(re) : re);
 
 /** Removes a 4 to 8 character code near "OTP", "code", "PIN" or "password". */
 export function stripCodes(text: string): string {
-  return hideCodes(text, "plain");
+  return untrack(hideCodes(track(String(text ?? "")), "plain"));
 }
 
-function hideCodes(text: string, mode: Mode): string {
-  return String(text ?? "")
-    .replace(mode === "loose" ? AFTER_WORD_LOOSE : pick(AFTER_WORD, mode), (_m, w: string, gap: string) => `${w}${gap}[code hidden]`)
-    .replace(pick(BEFORE_WORD, mode), (_m, _c, gap: string, w: string) => `[code hidden]${gap}${w}`)
-    .replace(pick(SHARE_BARE, mode), (_m, v: string, sp: string, _c, tail: string) => `${v}${sp}[code hidden]${tail}`);
+function hideCodes(t: Tracked, mode: Mode): Tracked {
+  t = sub(t, mode === "loose" ? AFTER_WORD_LOOSE : pick(AFTER_WORD, mode), (_m, w: string, gap: string) => `${w}${gap}[code hidden]`);
+  t = sub(t, pick(BEFORE_WORD, mode), (_m, _c, gap: string, w: string) => `[code hidden]${gap}${w}`);
+  t = sub(t, pick(SHARE_BARE, mode), (_m, v: string, sp: string, _c, tail: string) => `${v}${sp}[code hidden]${tail}`);
+  t = sub(t, pick(HI_AFTER, mode), (_m, w: string, gap: string) => `${w}${gap}[code hidden]`);
+  return sub(t, pick(HI_BEFORE, mode), (_m, _c, gap: string, w: string) => `[code hidden]${gap}${w}`);
 }
 
 // ---------- checksums ----------
@@ -124,12 +232,15 @@ const HAS_PEM = /PRIVATE[ \x00]KEY/;
 /** Hides every private key from its BEGIN line to its END line, whatever is in between: plain, JSON-escaped ("\\n"),
  *  or the older encrypted form with Proc-Type and DEK-Info lines. A key with no END line is hidden to the end of the
  *  text. One pass, linear in the text length. */
-function hidePrivateKeys(s: string): { text: string; count: number } {
-  if (!HAS_PEM.test(s)) return { text: s, count: 0 };
+function hidePrivateKeys(t: Tracked): { t: Tracked; count: number } {
+  const s = t.s;
+  if (!HAS_PEM.test(s)) return { t, count: 0 };
   let out = "", last = 0, count = 0;
+  const map: number[] | null = t.at ? [] : null;
   PEM_BEGIN.lastIndex = 0;
   for (let m = PEM_BEGIN.exec(s); m; m = PEM_BEGIN.exec(s)) {
     out += s.slice(last, m.index) + "[PRIVATE KEY]";
+    if (map) { for (let i = last; i < m.index; i++) map.push(t.at![i]!); for (let i = 0; i < 13; i++) map.push(-1); }
     count++;
     let at = s.indexOf("-----END", PEM_BEGIN.lastIndex);
     let stop = s.length;
@@ -143,7 +254,8 @@ function hidePrivateKeys(s: string): { text: string; count: number } {
     PEM_BEGIN.lastIndex = stop;
     if (stop === s.length) break;
   }
-  return { text: out + s.slice(last), count };
+  if (map) for (let i = last; i < s.length; i++) map.push(t.at![i]!);
+  return { t: { s: out + s.slice(last), at: map ? Int32Array.from(map) : null, orig: t.orig }, count };
 }
 
 // A value that is exactly one of our placeholders is left alone, so text redacted twice is not mangled
@@ -175,31 +287,33 @@ const KNOWN_KEYS = /\b(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}
 
 /** Hides private keys, bearer tokens, `password: ...` style assignments and well-known API key shapes. */
 export function redactSecrets(input: string): { text: string; count: number } {
-  return hideSecrets(input, "plain");
+  const r = hideSecrets(track(String(input ?? "")), "plain");
+  return { text: untrack(r.t), count: r.count };
 }
 
-function hideSecrets(input: string, mode: Mode): { text: string; count: number } {
-  const pem = hidePrivateKeys(String(input ?? ""));
+function hideSecrets(input: Tracked, mode: Mode): { t: Tracked; count: number } {
+  const pem = hidePrivateKeys(input);
   let n = pem.count;
-  const s = pem.text
-    .replace(pick(URL_CREDS, mode), (_m, pre: string) => { n++; return `${pre}[SECRET]@`; })
-    .replace(pick(JWT, mode), () => { n++; return "[SECRET]"; })
-    .replace(pick(BEARER, mode), (_m, pre?: string) => { n++; return `${pre ?? ""}Bearer [SECRET]`; })
-    .replace(mode === "loose" ? ASSIGNED_LOOSE : pick(ASSIGNED, mode), (_m, k: string, sep: string) => { n++; return `${k}${sep}[SECRET]`; })
-    .replace(pick(ASSIGNED_CAMEL, mode), (m, k: string, sep: string) => {
-      // maxTokens=100000, tokenizerName=gpt-4: settings, not secrets.
-      if (/(?:count|limit|max|min|type|name|size|tokens|izer\w*)$/i.test(k) || /^\d+$/.test(m.slice(k.length + sep.length))) return m;
-      n++; return `${k}${sep}[SECRET]`;
-    })
-    .replace(pick(BASIC_AUTH, mode), (_m, pre: string) => { n++; return `${pre}Basic [SECRET]`; })
-    .replace(pick(KNOWN_KEYS, mode), () => { n++; return "[SECRET]"; });
-  return { text: s, count: n };
+  let t = pem.t;
+  t = sub(t, pick(URL_CREDS, mode), (_m, pre: string) => { n++; return `${pre}[SECRET]@`; });
+  t = sub(t, pick(JWT, mode), () => { n++; return "[SECRET]"; });
+  t = sub(t, pick(BEARER, mode), (_m, pre?: string) => { n++; return `${pre ?? ""}Bearer [SECRET]`; });
+  t = sub(t, mode === "loose" ? ASSIGNED_LOOSE : pick(ASSIGNED, mode), (_m, k: string, sep: string) => { n++; return `${k}${sep}[SECRET]`; });
+  t = sub(t, pick(ASSIGNED_CAMEL, mode), (m, k: string, sep: string) => {
+    // maxTokens=100000, tokenizerName=gpt-4: settings, not secrets.
+    if (/(?:count|limit|max|min|type|name|size|tokens|izer\w*)$/i.test(k) || /^\d+$/.test(m.slice(k.length + sep.length))) return m;
+    n++; return `${k}${sep}[SECRET]`;
+  });
+  t = sub(t, pick(BASIC_AUTH, mode), (_m, pre: string) => { n++; return `${pre}Basic [SECRET]`; });
+  t = sub(t, pick(KNOWN_KEYS, mode), () => { n++; return "[SECRET]"; });
+  return { t, count: n };
 }
 
 // Aadhaar: the 4-4-4 grouped form anywhere, or 12 digits run together only next to an Aadhaar or UID word. A plain
 // 12 digit run (a phone number with 91, an order id) is left alone.
 const AADHAAR_GROUPED = /(?<![\d])([2-9]\d{3})[ -](\d{4})[ -](\d{4})(?![\d])/g;
-const AADHAAR_WORD = /(?<![A-Za-z])(aadhaa?r|uid)(?![A-Za-z])([^\n\d]{0,30})([2-9]\d{11})(?!\d)/gi;
+// The English words keep their ASCII-only edge check ("ग्राहकuid ..." still counts); "आधार" also needs Devanagari edges.
+const AADHAAR_WORD = /((?<![A-Za-z])(?:aadhaa?r|uid)(?![A-Za-z])|(?<![A-Za-z\u0900-\u097F])आधार(?![A-Za-z\u0900-\u097F]))([^\n\d]{0,30})([2-9]\d{11})(?!\d)/gi;
 // VID (Aadhaar's 16 digit virtual id), next to a VID word.
 const VID = /(?<![A-Za-z])(vid|virtual\s{1,3}id)(?![A-Za-z])([^\n\d]{0,30})(\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4})(?!\d)/gi;
 // Cards: grouped 4-4-4-4(-3) / 4-6-5, or any bare run of 13 to 19 digits (not glued to letters, so "OD1234..." order
@@ -207,7 +321,8 @@ const VID = /(?<![A-Za-z])(vid|virtual\s{1,3}id)(?![A-Za-z])([^\n\d]{0,30})(\d{4
 const CARD_GROUPED = /(?<!\d)(?:\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{4}(?:[ -]\d{3})?|\d{4}[ -]\d{6}[ -]\d{5})(?!\d)/g;
 const CARD_BARE = /(?<![A-Za-z0-9_])\d{13,19}(?![A-Za-z0-9_])/g;
 // Account numbers: 9 to 18 digits after an account word, with a short, bounded gap ("A/c no.: ", "account_number=").
-const ACCOUNT = /(?<![A-Za-z0-9])(a\/c|acct|account)((?:[\s_]{0,3}(?:no\.?|num(?:ber)?|#))?[\s_]{0,3}[:.=-]?\s{0,3})(\d{9,18})(?!\d)/gi;
+// "खाता संख्या" / "खाता नंबर" (account number in Hindi) count too. As with Aadhaar, only "खाता" needs Devanagari edges.
+const ACCOUNT = /((?<![A-Za-z0-9])(?:a\/c|acct|account)|(?<![A-Za-z0-9\u0900-\u097F])खाता)((?:[\s_]{0,3}(?:no\.?|num(?:ber)?|#|संख्या|नंबर|नम्बर|क्रमांक|नं\.?|सं\.?))?[\s_]{0,3}[:.=-]?\s{0,3})(\d{9,18})(?!\d)/gi;
 
 export function addCounts(into: RedactionCounts, more: RedactionCounts | undefined): RedactionCounts {
   for (const [k, v] of Object.entries(more ?? {})) into[k as RedactionKind] = (into[k as RedactionKind] ?? 0) + (v ?? 0);
@@ -226,7 +341,8 @@ export function redactText(input: string, opts: RedactOptions = {}): { text: str
   let s = String(input ?? "");
   if (!s) return { text: s, counts };
   if (s.length > MAX_REDACT_LEN) s = `${s.slice(0, MAX_REDACT_LEN)} [truncated]`;
-  if (!s.includes("\u0000")) return redactOnce(s, keep, counts, "plain");
+  let t = track(s);
+  if (!s.includes("\u0000")) return { text: untrack(redactOnce(t, keep, counts, "plain")), counts };
   // NUL never belongs in text and none is left in the result. It could hide something as a word break
   // ("x\0password=...", where deleting it glues "xpassword") or inside a word ("pass\0word=..."), or both at once.
   // So the text is read three times, each pass working on the output of the one before:
@@ -235,44 +351,45 @@ export function redactText(input: string, opts: RedactOptions = {}): { text: str
   //   3. every NUL deleted.
   // Passes 2 and 3 also need no word break before a key name or code word, so "x\0pass\0word=..." is caught too.
   // That can hide a little more than usual ("bypass=..."), only in text that had NULs.
-  s = redactOnce(s, keep, counts, "space").text;
-  s = redactOnce(s.replace(/(?<=[A-Za-z])\u0000+(?=[A-Za-z])|(?<=\d)\u0000+(?=\d)/g, ""), keep, counts, "loose").text;
-  return redactOnce(s.replace(/\u0000/g, ""), keep, counts, "loose");
+  t = redactOnce(t, keep, counts, "space");
+  t = redactOnce(sub(t, /(?<=[A-Za-z])\u0000+(?=[A-Za-z])|(?<=\d)\u0000+(?=\d)/g, () => ""), keep, counts, "loose");
+  return { text: untrack(redactOnce(sub(t, /\u0000/g, () => ""), keep, counts, "loose")), counts };
 }
 
-function redactOnce(input: string, keep: Set<RedactionKind>, counts: RedactionCounts, mode: Mode): { text: string; counts: RedactionCounts } {
+function redactOnce(input: Tracked, keep: Set<RedactionKind>, counts: RedactionCounts, mode: Mode): Tracked {
   const bump = (k: RedactionKind) => { counts[k] = (counts[k] ?? 0) + 1; };
-  let s = input;
   // Secrets first, so their digits are never mistaken for anything else.
-  const sec = hideSecrets(s, mode);
-  s = sec.text;
+  const sec = hideSecrets(input, mode);
+  let t = sec.t;
   if (sec.count) counts.secret = (counts.secret ?? 0) + sec.count;
   // One-time codes next (they may sit next to an account or card word).
-  const before = (s.match(/\[code hidden\]/g) ?? []).length;
-  s = hideCodes(s, mode);
-  const otp = (s.match(/\[code hidden\]/g) ?? []).length - before;
+  const before = (t.s.match(/\[code hidden\]/g) ?? []).length;
+  t = hideCodes(t, mode);
+  const otp = (t.s.match(/\[code hidden\]/g) ?? []).length - before;
   if (otp > 0) counts.otp = (counts.otp ?? 0) + otp;
-  s = s.replace(pick(VID, mode), (m, w: string, gap: string, d: string) => { if (!verhoeff(d.replace(/\D/g, ""))) return m; bump("aadhaar"); return `${w}${gap}[VID]`; });
+  t = sub(t, pick(VID, mode), (m, w: string, gap: string, d: string) => { if (!verhoeff(d.replace(/\D/g, ""))) return m; bump("aadhaar"); return `${w}${gap}[VID]`; });
   // Account numbers before bare cards: an account number next to "A/c" can also pass the Luhn check.
   // A kept account number is set aside first, so the card rule below cannot hide it (it can pass the Luhn check too).
   // Its stand-in carries a tag the text does not contain, so text that already has a NUL cannot forge one.
   // The tag is picked once, before the replace, so the text is scanned for it only once.
-  const keptAccounts: string[] = [];
+  // With non-ASCII digits, where each kept character came from is set aside with it.
+  const keptAccounts: { text: string; at: Int32Array | null }[] = [];
   let tag = "";
-  if (keep.has("account")) do tag = `\u0000acct${Math.random().toString(36).slice(2, 10)}:`; while (s.includes(tag));
-  s = s.replace(pick(ACCOUNT, mode), (m, w: string, gap: string) => {
-    if (keep.has("account")) { keptAccounts.push(m); return `${tag}${keptAccounts.length - 1}\u0000`; }
+  if (keep.has("account")) do tag = `\u0000acct${Math.random().toString(36).slice(2, 10)}:`; while (t.s.includes(tag));
+  const pre = t;
+  t = sub(t, pick(ACCOUNT, mode), (m: string, w: string, gap: string, _d: string, off: number) => {
+    if (keep.has("account")) { keptAccounts.push({ text: m, at: pre.at ? pre.at.slice(off, off + m.length) : null }); return `${tag}${keptAccounts.length - 1}\u0000`; }
     bump("account"); return `${w}${gap}[ACCOUNT]`;
   });
-  s = s.replace(pick(CARD_GROUPED, mode), (m) => { if (!luhn(m.replace(/\D/g, ""))) return m; bump("card"); return "[CARD]"; });
-  s = s.replace(pick(CARD_BARE, mode), (m) => { if (!luhn(m)) return m; bump("card"); return "[CARD]"; });
-  s = s.replace(pick(AADHAAR_GROUPED, mode), (m, a: string, b: string, c: string) => { if (!verhoeff(`${a}${b}${c}`)) return m; bump("aadhaar"); return "[AADHAAR]"; });
-  s = s.replace(pick(AADHAAR_WORD, mode), (m, w: string, gap: string, d: string) => { if (!verhoeff(d)) return m; bump("aadhaar"); return `${w}${gap}[AADHAAR]`; });
-  s = s.replace(pick(PAN, mode), () => { bump("pan"); return "[PAN]"; });
-  if (!keep.has("ifsc")) s = s.replace(pick(IFSC, mode), () => { bump("ifsc"); return "[IFSC]"; });
-  if (!keep.has("upi")) s = s.replace(pick(UPI, mode), () => { bump("upi"); return "[UPI]"; });
-  if (keptAccounts.length) s = s.replace(new RegExp(`${tag}(\\d+)\u0000`, "g"), (_m, i: string) => keptAccounts[Number(i)] ?? "");
-  return { text: s, counts };
+  t = sub(t, pick(CARD_GROUPED, mode), (m) => { if (!luhn(m.replace(/\D/g, ""))) return m; bump("card"); return "[CARD]"; });
+  t = sub(t, pick(CARD_BARE, mode), (m) => { if (!luhn(m)) return m; bump("card"); return "[CARD]"; });
+  t = sub(t, pick(AADHAAR_GROUPED, mode), (m, a: string, b: string, c: string) => { if (!verhoeff(`${a}${b}${c}`)) return m; bump("aadhaar"); return "[AADHAAR]"; });
+  t = sub(t, pick(AADHAAR_WORD, mode), (m, w: string, gap: string, d: string) => { if (!verhoeff(d)) return m; bump("aadhaar"); return `${w}${gap}[AADHAAR]`; });
+  t = sub(t, pick(PAN, mode), () => { bump("pan"); return "[PAN]"; });
+  if (!keep.has("ifsc")) t = sub(t, pick(IFSC, mode), () => { bump("ifsc"); return "[IFSC]"; });
+  if (!keep.has("upi")) t = sub(t, pick(UPI, mode), () => { bump("upi"); return "[UPI]"; });
+  if (keptAccounts.length) t = sub(t, new RegExp(`${tag}(\\d+)\u0000`, "g"), (_m, i: string) => keptAccounts[Number(i)] ?? "");
+  return t;
 }
 
 // A JSON key that names a sensitive field ("card_number", "accountNo", "upiId", "aadhaar"): its value is redacted
@@ -313,7 +430,7 @@ function walk(v: unknown, st: Walk, depth: number, kindHint: KeyKind | null): un
   if (depth > 64) return v !== null && typeof v === "object" ? "[nested data removed]" : typeof v === "string" ? redactText(v).text : v;
   const counts = st.counts;
   if (kindHint && (typeof v === "string" || typeof v === "number" || typeof v === "bigint")) {
-    const s = String(v);
+    const s = asciiDigits(String(v));
     const looks = /\d{3}/.test(s.replace(/[\s-]/g, "")) || (kindHint === "upi" && /@/.test(s)) || (kindHint === "pan" && PAN_ONE.test(s)) || (kindHint === "ifsc" && IFSC_ONE.test(s));
     if (looks) { counts[kindHint] = (counts[kindHint] ?? 0) + 1; return TOKEN[kindHint]; }
   }

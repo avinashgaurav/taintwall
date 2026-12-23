@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **Redaction: numbers written in non-ASCII digits are caught (#32).** Before, Aadhaar, card, account, PAN and
+  one-time code numbers written in Devanagari digits ("आधार २३४१ २३४१ २३४६") were never hidden, because the patterns
+  only read ASCII digits. Now the text is matched on a copy where every Unicode decimal digit (all Indic scripts, Ol
+  Chiki, Meetei Mayek, Tibetan, Arabic-Indic, Thai, Myanmar, fullwidth, mathematical bold and the rest) reads as its
+  ASCII digit, and the result is written from the original: a hidden number becomes its placeholder, and every other
+  digit (a year, a price, a phone number) stays as it was written. Checksums (Verhoeff, Luhn) run on the read digits,
+  so a number that fails one stays visible. A kept account number (`keep: ["account"]`) comes back in its own digits.
+- Hindi words count as the English ones do: "ओटीपी" / "ओटिपी", "कोड", "पिन", "पासवर्ड" (one-time codes), "आधार"
+  (Aadhaar) and "खाता" with "संख्या", "नंबर", "नम्बर", "क्रमांक", "नं." or "सं." (account number). Phone numbers
+  still stay, in any digits.
+- Under a sensitive JSON key (`account_number`, `card`, ...), a value with three or more non-ASCII digits is now
+  hidden whole, as one with ASCII digits was.
+
 ## 0.3.0 (2026-12-23)
 
 **Breaking:** LangGraph apps using `interruptApprovals` must send the pause's `nonce` back in the resume value (see below).

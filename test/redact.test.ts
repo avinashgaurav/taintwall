@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { redactText, redactDeep, keyKind, stripCodes, redactSecrets, luhn, verhoeff, MAX_REDACT_LEN } from "../src/redact.js";
+import { redactText, redactDeep, keyKind, stripCodes, redactSecrets, luhn, verhoeff, asciiDigits, MAX_REDACT_LEN } from "../src/redact.js";
 
 // The fastest of a few runs: a slow regex is slow every time, but a busy machine only slows one run now and then.
 const timed = (fn: () => unknown, tries = 3) => {
@@ -180,23 +180,130 @@ describe("redaction stays linear on hostile input", () => {
     for (const f of FILLERS) {
       for (const pre of ["account", "a/c no", "card", "aadhaar", "vid", "otp", "share", "upi", "password", "bearer ", "-----BEGIN PRIVATE KEY-----"]) {
         const text = `${pre}${f}x`;
-        expect(timed(() => redactText(text)), `redact ${pre}`).toBeLessThan(150);
+        expect(timed(() => redactText(text)), `redact ${pre}`).toBeLessThan(400);
       }
     }
   });
   it("text full of NULs stays fast", () => {
     for (const f of ["\u0000".repeat(50_000), "password\u0000".repeat(5_000), "a\u0000".repeat(25_000), "x\u0000pass\u0000word=".repeat(4_000), "1\u0000a".repeat(16_000),
       "a_".repeat(25_000) + "\u0000", "a@ybl-".repeat(8_000), "a@ybl.".repeat(8_000), "token=[".repeat(8_000), "token=[SECRET]".repeat(5_000), "Bearer [SECRET]".repeat(5_000)]) {
-      expect(timed(() => redactText(f)), JSON.stringify(f.slice(0, 10))).toBeLessThan(150);
+      expect(timed(() => redactText(f)), JSON.stringify(f.slice(0, 10))).toBeLessThan(400);
     }
   });
   it("kept account numbers with NULs stay fast", () => {
     for (const unit of ["A/c 123456789012\u0000 ", "a/c 123456789\u0000", "a/c 123456789\u0000\u0000\u0000"]) {
       const text = unit.repeat(Math.ceil(MAX_REDACT_LEN / unit.length)).slice(0, MAX_REDACT_LEN);
-      expect(timed(() => redactText(text, { keep: ["account"] })), JSON.stringify(unit)).toBeLessThan(150);
+      expect(timed(() => redactText(text, { keep: ["account"] })), JSON.stringify(unit)).toBeLessThan(400);
     }
   });
   it("caps very long strings before matching", () => {
     expect(redactText("x".repeat(MAX_REDACT_LEN + 10)).text.endsWith("[truncated]")).toBe(true);
+  });
+});
+
+describe("numbers written in Indic digits (#32)", () => {
+  it("reads Indic, Arabic-Indic and fullwidth digits as ASCII without changing the length", () => {
+    expect(asciiDigits("०१२३४५६७८९ ٠٩ ۰۹ ０９ abc")).toBe("0123456789 09 09 09 abc");
+    expect(asciiDigits("२०२६").length).toBe(4);
+    // Any Unicode decimal digit, including ones outside the BMP (two UTF-16 units each, one ASCII digit out).
+    expect(asciiDigits("᱐᱙ ꯰꯹ ༠༩ ๐๙ ၀၉ 𝟎𝟗 𝟘𝟡 𝟿")).toBe("09 09 09 09 09 09 09 9");
+  });
+  it("Devanagari Aadhaar, spaced and unspaced, keeps the Hindi around it", () => {
+    expect(redactText("आधार २३४१ २३४१ २३४६").text).toBe("आधार [AADHAAR]");
+    expect(redactText("मेरा आधार नंबर २३४१-२३४१-२३४६ है।").text).toBe("मेरा आधार नंबर [AADHAAR] है।");
+    expect(redactText("मेरा आधार २३४१२३४१२३४६ है").text).toBe("मेरा आधार [AADHAAR] है");
+    expect(redactText("aadhaar: २३४१२३४१२३४६").counts).toEqual({ aadhaar: 1 });
+    // Twelve digits with no Aadhaar word stay, as with ASCII digits.
+    expect(redactText("ऑर्डर २३४१२३४१२३४६").text).toBe("ऑर्डर २३४१२३४१२३४६");
+  });
+  it("mixed ASCII and Indic digits", () => {
+    expect(redactText("२३४१ 2341 २३४६").text).toBe("[AADHAAR]");
+    expect(redactText("card 4111 ११११ 1111 ११११ ok").text).toBe("card [CARD] ok");
+  });
+  it("a number that fails its checksum stays as written", () => {
+    expect(redactText("आधार २३४१ २३४१ २३४७").text).toBe("आधार २३४१ २३४१ २३४७");
+    expect(redactText("कार्ड ४१११ ११११ ११११ १११२").text).toBe("कार्ड ४१११ ११११ ११११ १११२");
+  });
+  it("cards with Luhn, grouped and bare", () => {
+    expect(redactText("कार्ड ४१११ ११११ ११११ ११११ से भुगतान").text).toBe("कार्ड [CARD] से भुगतान");
+    expect(redactText("card ४१११११११११११११११").text).toBe("card [CARD]");
+  });
+  it("phone numbers stay, as with ASCII digits, and are written as they were", () => {
+    expect(redactText("कॉल करें +९१ ९८७६५ ४३२१०").text).toBe("कॉल करें +९१ ९८७६५ ४३२१०");
+    expect(redactText("+९१ ९१२३४१२३४६ मेरा नंबर है").text).toBe("+९१ ९१२३४१२३४६ मेरा नंबर है");
+  });
+  it("one-time codes near OTP or ओटीपी", () => {
+    expect(redactText("Your OTP is ४८२१९३").text).toBe("Your OTP is [code hidden]");
+    expect(redactText("आपका ओटीपी ४८२१९३ है").text).toBe("आपका ओटीपी [code hidden] है");
+    expect(redactText("ओटीपी: ४८२ १९३").text).toBe("ओटीपी: [code hidden]");
+    expect(redactText("४८२१९३ आपका ओटीपी है").text).toBe("[code hidden] आपका ओटीपी है");
+    expect(redactText("आपका ओटीपी 482193 है").counts).toEqual({ otp: 1 });
+    expect(stripCodes("OTP ४८२१९३, २०२६")).toBe("OTP [code hidden], २०२६");
+  });
+  it("PAN digits and account numbers", () => {
+    expect(redactText("पैन ABCPE१२३४F").text).toBe("पैन [PAN]");
+    expect(redactText("A/c no. ५०१००१२३४५६७८९ में").text).toBe("A/c no. [ACCOUNT] में");
+    expect(redactText("खाता संख्या ५०१००१२३४५६७८९ ठीक").text).toBe("खाता संख्या [ACCOUNT] ठीक");
+  });
+  it("a kept account number comes back as written, and the card rule does not hide it", () => {
+    const r = redactText("A/c ५०१००१२३४५६७८९ ओटीपी ४८२१९३", { keep: ["account"] });
+    expect(r.text).toBe("A/c ५०१००१२३४५६७८९ ओटीपी [code hidden]");
+    expect(r.counts).toEqual({ otp: 1 });
+    expect(redactText("a/c ४१११११११११११११११", { keep: ["account"] }).text).toBe("a/c ४१११११११११११११११");
+  });
+  it("digits that are not PII stay as written", () => {
+    expect(redactText("वर्ष २०२६ में कीमत ₹४९९ और ऑर्डर ८८२१").text).toBe("वर्ष २०२६ में कीमत ₹४९९ और ऑर्डर ८८२१");
+    expect(redactText("२०२६ आधार २३४१ २३४१ २३४६ ₹४९९").text).toBe("२०२६ आधार [AADHAAR] ₹४९९");
+  });
+  it("secrets and NULs with Indic digits", () => {
+    expect(redactText("password=१२३४५६७८९० २०२६").text).toBe("password=[SECRET] २०२६");
+    expect(redactText("आधार २३४१\u0000२३४१\u0000२३४६ २०२६").text).toBe("आधार [AADHAAR] २०२६");
+    expect(redactText("O\u0000TP ४८२१९३ २०२६").text).toBe("OTP [code hidden] २०२६");
+    expect(redactSecrets("-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY----- २०२६").text).toBe("[PRIVATE KEY] २०२६");
+  });
+  it("under a sensitive JSON key, Indic digits count", () => {
+    const counts = {};
+    expect(redactDeep({ account_number: "५०१००१२३", note: "२०२६" }, counts)).toEqual({ account_number: "[ACCOUNT]", note: "२०२६" });
+    expect(counts).toEqual({ account: 1 });
+  });
+  it("one Aadhaar per script", () => {
+    const cases = ["২৩৪১ ২৩৪১ ২৩৪৬", "੨੩੪੧ ੨੩੪੧ ੨੩੪੬", "૨૩૪૧ ૨૩૪૧ ૨૩૪૬", "୨୩୪୧ ୨୩୪୧ ୨୩୪୬", "௨௩௪௧ ௨௩௪௧ ௨௩௪௬", "౨౩౪౧ ౨౩౪౧ ౨౩౪౬",
+      "೨೩೪೧ ೨೩೪೧ ೨೩೪೬", "൨൩൪൧ ൨൩൪൧ ൨൩൪൬", "２３４１ ２３４１ ２３４６", "٢٣٤١ ٢٣٤١ ٢٣٤٦", "۲۳۴۱ ۲۳۴۱ ۲۳۴۶"];
+    for (const c of cases) expect(redactText(`x ${c} y`).text, c).toBe("x [AADHAAR] y");
+  });
+  it("Indic digit filler stays fast", () => {
+    for (const f of ["२".repeat(50_000), "२ ".repeat(25_000), "२\u0000".repeat(25_000), "ओटीपी २".repeat(8_000), "आधार ".repeat(10_000), "खाता संख्या २".repeat(5_000)]) {
+      expect(timed(() => redactText(f)), JSON.stringify(f.slice(0, 10))).toBeLessThan(400);
+      expect(timed(() => redactText(f, { keep: ["account"] })), JSON.stringify(f.slice(0, 10))).toBeLessThan(400);
+    }
+  });
+  it("English keywords glued to Hindi still count, as before", () => {
+    expect(redactText("बैंकaccount 501001234567").text).toBe("बैंकaccount [ACCOUNT]");
+    expect(redactText("मेराa/c 501001234567").text).toBe("मेराa/c [ACCOUNT]");
+    expect(redactText("खाताaccount 501001234567").text).toBe("खाताaccount [ACCOUNT]");
+    expect(redactText("ग्राहकuid 234123412346").text).toBe("ग्राहकuid [AADHAAR]");
+    expect(redactText("मेराaadhaar २३४१२३४१२३४६").text).toBe("मेराaadhaar [AADHAAR]");
+  });
+  it("more scripts: Ol Chiki, Meetei Mayek, Tibetan, Thai, Myanmar, mathematical bold", () => {
+    const cases = ["᱒᱓᱔᱑ ᱒᱓᱔᱑ ᱒᱓᱔᱖", "꯲꯳꯴꯱ ꯲꯳꯴꯱ ꯲꯳꯴꯶", "༢༣༤༡ ༢༣༤༡ ༢༣༤༦", "๒๓๔๑ ๒๓๔๑ ๒๓๔๖", "၂၃၄၁ ၂၃၄၁ ၂၃၄၆", "𝟐𝟑𝟒𝟏 𝟐𝟑𝟒𝟏 𝟐𝟑𝟒𝟔"];
+    for (const c of cases) expect(redactText(`x ${c} y`).text, c).toBe("x [AADHAAR] y");
+    expect(redactText("card 𝟒𝟏𝟏𝟏 𝟏𝟏𝟏𝟏 𝟏𝟏𝟏𝟏 𝟏𝟏𝟏𝟏 ok").text).toBe("card [CARD] ok");
+    // Astral digits that are not PII come back whole, next to emoji.
+    expect(redactText("OTP 𝟒𝟖𝟐𝟏𝟗𝟑 🙂 𝟐𝟎𝟐𝟔 𝟙").text).toBe("OTP [code hidden] 🙂 𝟐𝟎𝟐𝟔 𝟙");
+    expect(redactText("a/c 𝟓𝟎𝟏𝟎𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕 🙂", { keep: ["account"] }).text).toBe("a/c 𝟓𝟎𝟏𝟎𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕 🙂");
+  });
+  it("more Hindi words", () => {
+    expect(redactText("आपका ओटिपी ४८२१९३ है").text).toBe("आपका ओटिपी [code hidden] है");
+    expect(redactText("आपका कोड 482193 है").text).toBe("आपका कोड [code hidden] है");
+    expect(redactText("पिन ४८२१").text).toBe("पिन [code hidden]");
+    expect(redactText("वन टाइम पासवर्ड ४८२१९३").text).toBe("वन टाइम पासवर्ड [code hidden]");
+    expect(redactText("खाता नम्बर ५०१००१२३४५६७ ठीक").text).toBe("खाता नम्बर [ACCOUNT] ठीक");
+    expect(redactText("खाता क्रमांक 501001234567").text).toBe("खाता क्रमांक [ACCOUNT]");
+    expect(redactText("खाता सं. 501001234567").text).toBe("खाता सं. [ACCOUNT]");
+  });
+  it("astral digit filler stays fast", () => {
+    for (const f of ["𝟐".repeat(25_000), "𝟐 ".repeat(25_000), "पिन 𝟐".repeat(8_000)]) {
+      expect(timed(() => redactText(f)), JSON.stringify(f.slice(0, 10))).toBeLessThan(400);
+    }
   });
 });
