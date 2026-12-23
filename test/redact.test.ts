@@ -149,6 +149,15 @@ describe("issue #25 gaps", () => {
     // Both readings in one text: a NUL as a space and a NUL inside a word.
     expect(redactText("Bearer\u0000abcdefghijklmnopqrstuv and pass\u0000word=hunter2hunter2").text).toBe("Bearer [SECRET] and password=[SECRET]");
   });
+  it("a NUL used as a space in a private key header cannot hide the key", () => {
+    const body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+    for (const begin of ["-----BEGIN\u0000PRIVATE KEY-----", "-----BEGIN PRIVATE\u0000KEY-----", "-----BEGIN\u0000RSA\u0000PRIVATE\u0000KEY-----"]) {
+      const out = redactText(`x ${begin}\n${body}\n-----END\u0000PRIVATE KEY-----\ny`).text;
+      expect(out).not.toContain(body);
+      expect(out).toContain("[PRIVATE KEY]");
+      expect(out.endsWith("y")).toBe(true);
+    }
+  });
   it("text with NULs is read loosely on purpose: a key name glued to a word still counts", () => {
     expect(redactText("bypass=somevalue1\u0000").text).toBe("bypass=[SECRET]");
     expect(redactText("bypass=somevalue1").text).toBe("bypass=somevalue1");

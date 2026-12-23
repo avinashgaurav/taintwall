@@ -116,26 +116,28 @@ const PAN_ONE = /(?<![A-Za-z0-9])[A-Z]{3}[ABCFGHLJPTK][A-Z]\d{4}[A-Z](?![A-Za-z0
 const IFSC_ONE = /(?<![A-Za-z0-9])[A-Z]{4}0[A-Z0-9]{6}(?![A-Za-z0-9])/i;
 
 // Secrets that can sit in notes and documents.
-const PEM_BEGIN = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----/g;
-const PEM_END = /-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----/y;
+// A NUL is read as a space here in every pass ("-----BEGIN\0PRIVATE KEY-----"), so a NUL in the header cannot hide a key.
+const PEM_BEGIN = /-----BEGIN[ \x00][A-Z \x00]{0,40}PRIVATE[ \x00]KEY(?:[ \x00]BLOCK)?-----/g;
+const PEM_END = /-----END[ \x00][A-Z \x00]{0,40}PRIVATE[ \x00]KEY(?:[ \x00]BLOCK)?-----/y;
+const HAS_PEM = /PRIVATE[ \x00]KEY/;
 
 /** Hides every private key from its BEGIN line to its END line, whatever is in between: plain, JSON-escaped ("\\n"),
  *  or the older encrypted form with Proc-Type and DEK-Info lines. A key with no END line is hidden to the end of the
  *  text. One pass, linear in the text length. */
 function hidePrivateKeys(s: string): { text: string; count: number } {
-  if (!s.includes("PRIVATE KEY")) return { text: s, count: 0 };
+  if (!HAS_PEM.test(s)) return { text: s, count: 0 };
   let out = "", last = 0, count = 0;
   PEM_BEGIN.lastIndex = 0;
   for (let m = PEM_BEGIN.exec(s); m; m = PEM_BEGIN.exec(s)) {
     out += s.slice(last, m.index) + "[PRIVATE KEY]";
     count++;
-    let at = s.indexOf("-----END ", PEM_BEGIN.lastIndex);
+    let at = s.indexOf("-----END", PEM_BEGIN.lastIndex);
     let stop = s.length;
     while (at >= 0) {
       PEM_END.lastIndex = at;
       const e = PEM_END.exec(s);
       if (e) { stop = at + e[0].length; break; }
-      at = s.indexOf("-----END ", at + 9);
+      at = s.indexOf("-----END", at + 8);
     }
     last = stop;
     PEM_BEGIN.lastIndex = stop;
