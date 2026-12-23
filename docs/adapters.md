@@ -100,18 +100,32 @@ import { interrupt, Command } from "@langchain/langgraph";
 import { guardLangChainTools, interruptApprovals } from "taintwall/adapters/langchain";
 
 const tools = guardLangChainTools(guard, () => run, [searchInbox, sendEmail], {
-  onApproval: interruptApprovals(guard, { interrupt, executors: { send_email: (args) => sendEmail.invoke(args) }, taint: convo }),
+  onApproval: interruptApprovals(guard, {
+    interrupt,
+    executors: { send_email: (args) => sendEmail.invoke(args) },
+    taint: convo,
+    secret: process.env.INTERRUPT_SECRET,   // needed when a resume can reach another server or come after a restart
+  }),
 });
-// Needs a checkpointer. Later, when the person answers:
-await graph.invoke(new Command({ resume: signedAnswer }), { configurable: { thread_id } });
+// Needs a checkpointer. The pause is in result.__interrupt__[0].value:
+// { approvalId, tool, args, reason, nonce }. Later, when the person answers:
+await graph.invoke(new Command({ resume: { ...signedAnswer, nonce: pause.nonce } }), { configurable: { thread_id } });
 ```
 
+**The resume value must carry the pause's `nonce`.** The nonce is an HMAC of the request id and the LangGraph task
+(the thread and the step's namespace), checked in constant time. A resume without it, or with a nonce made for another
+request or an earlier step, is refused with an error result and nothing runs. Without `secret`, the key is made
+randomly when `interruptApprovals` is called, so a resume only works in that same process; with several servers, or
+an approval that may outlive a restart, pass the same `secret` (at least 16 characters) everywhere and keep it secret.
+
 If the model asks for two approvals in one turn, the graph pauses once for each: resume with one answer at a time.
-LangGraph runs the tools node again on each resume, so a call approved in an earlier pass asks again; it gets back its
-stored result and nothing runs twice. That replay step trusts the resume value: keep resumes server-side, since a
-stale `approvalId` can repeat an earlier result for an identical call (nothing runs; tracked in #21). You can write
-your own `onApproval` instead. Whatever it returns is redacted
-before it reaches the model.
+LangGraph runs the tools node again on each resume, so a call approved in an earlier pass asks again and gets its old
+answer back. Its stored result is returned (or its decline), and the new duplicate request is expired: nothing runs
+twice. This replay is accepted only when the old answer's nonce was made for the same task and the earlier request is
+for the same call and requester. An old answer from an earlier turn does not fit, so it cannot repeat an earlier
+result, expire a waiting request or decline a new one. If the earlier request failed or its outcome is unknown, the
+model gets an error and the duplicate stays waiting. You can write your own `onApproval` instead. Whatever it returns
+is redacted before it reaches the model.
 
 ## Genkit
 

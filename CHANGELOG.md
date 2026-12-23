@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **LangChain: approval replays are bound to the pause (#21). Breaking change to the resume value.** Each pause from
+  `interruptApprovals` now carries a `nonce` (an HMAC of the request id and the LangGraph task), and the resume value
+  must send it back: `new Command({ resume: { ...signedAnswer, nonce } })`. Before, the step that replays a stored
+  result when LangGraph runs the tools node again trusted any resume naming an earlier request for the same call: a
+  stale or forged resume could tell the model an identical call was sent when it did not run, expire a waiting request,
+  or decline a new one. Nothing ran without approval, but the model and the request list could be misled. Now an
+  answer from another request or an earlier step is refused, and a resume without a nonce gets a clear error; nothing
+  runs. The duplicate request is expired only when an executed or declined result is returned. New option `secret`:
+  set it when a resume can reach another server or come after a restart (without it the key is random per process).
+
 ## 0.2.1 (2026-12-23)
 
 - README: a clearer opening (what it does, an example attack, how it works, the benchmark result, every adapter) and what the name means. Status updated to 0.2.

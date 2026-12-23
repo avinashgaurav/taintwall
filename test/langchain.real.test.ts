@@ -136,12 +136,14 @@ describe("LangChain adapter with the real @langchain/core", () => {
     const cfg = { configurable: { thread_id: "t1" } };
 
     const first = await graph.invoke({ messages: [] }, cfg) as any;
-    expect(first.__interrupt__?.[0]?.value?.approvalId).toEqual(expect.any(String));
+    const pause = first.__interrupt__?.[0]?.value;
+    expect(pause?.approvalId).toEqual(expect.any(String));
+    expect(pause?.nonce).toEqual(expect.any(String));
     expect(sent).toEqual([]);
 
     const [p] = await t.guard.pending();
     const a = { approvalId: p!.id, callHash: p!.callHash, approve: true, approver: "me", at: Date.now() };
-    const done = await graph.invoke(new Command({ resume: { ...a, proof: signAnswerHmac(a, SECRET) } }), cfg) as any;
+    const done = await graph.invoke(new Command({ resume: { ...a, proof: signAnswerHmac(a, SECRET), nonce: pause.nonce } }), cfg) as any;
     expect(sent).toEqual([{ text: "hi" }]);
     expect(done.messages.at(-1).content).toBe("sent");
   });
@@ -166,9 +168,10 @@ describe("LangChain adapter with the real @langchain/core", () => {
     let pauses = 0;
     while (state.__interrupt__?.length && pauses < 5) {
       pauses++;
-      const p = (await t.guard.pending()).find((x) => x.id === state.__interrupt__[0].value.approvalId)!;
+      const pause = state.__interrupt__[0].value;
+      const p = (await t.guard.pending()).find((x) => x.id === pause.approvalId)!;
       const a = { approvalId: p.id, callHash: p.callHash, approve: true, approver: "me", at: Date.now() };
-      state = await graph.invoke(new Command({ resume: { ...a, proof: signAnswerHmac(a, SECRET) } }), cfg);
+      state = await graph.invoke(new Command({ resume: { ...a, proof: signAnswerHmac(a, SECRET), nonce: pause.nonce } }), cfg);
     }
     expect(pauses).toBe(2);
     expect(sent).toEqual([{ text: "a" }, { text: "b" }]);
@@ -180,15 +183,166 @@ describe("LangChain adapter with the real @langchain/core", () => {
     const t = setup();
     const sendEmail = tool(async () => "sent", { name: "send_email", description: "send", schema });
     let resume: any;
-    const onApproval = interruptApprovals(t.guard, { interrupt: () => resume, executors: { send_email: () => "sent" } });
+    let pause: any;
+    const onApproval = interruptApprovals(t.guard, { interrupt: (v) => { pause = v; return resume; }, executors: { send_email: () => "sent" } });
     const [g] = guardLangChainTools(t.guard, t.run, [sendEmail], { onApproval });
     await guardLangChainTools(t.guard, t.run, [sendEmail], { onApproval: () => "waiting" })[0]!.invoke({ text: "other" });
     const other = (await t.guard.pending())[0]!;
-    resume = { approvalId: other.id, callHash: other.callHash, approve: true, approver: "me", at: Date.now(), proof: "x" };
+    resume = { approvalId: other.id, callHash: other.callHash, approve: true, approver: "me", at: Date.now(), proof: "x", nonce: "x" };
     expect(JSON.parse(await g!.invoke({ text: "mine" }) as string)).toMatchObject({ status: "error" });
     const mine = (await t.guard.pending()).find((p) => (p.args as any).text === "mine")!;
     const a = { approvalId: mine.id, callHash: mine.callHash, approve: false, approver: "me", at: Date.now() };
-    resume = { ...a, proof: signAnswerHmac(a, SECRET) };
+    resume = { ...a, proof: signAnswerHmac(a, SECRET), nonce: pause.nonce };
     expect(JSON.parse(await g!.invoke({ text: "mine" }) as string)).toMatchObject({ status: "denied" });
+  });
+});
+
+// Issue #21: the replay step (LangGraph running the tools node again on resume) must only accept an answer that was
+// given to this same pause. These run a real graph with a checkpointer, one model turn per graph.invoke.
+describe("interruptApprovals: answers are bound to the pause (#21)", () => {
+  function graphFor(calls: { text: string }[] = [{ text: "hi" }]) {
+    const t = setup();
+    const sent: unknown[] = [];
+    const sendEmail = tool(async (args: unknown) => { sent.push(args); return "sent"; }, { name: "send_email", description: "send", schema });
+    const onApproval = interruptApprovals(t.guard, { interrupt, executors: { send_email: (args) => sendEmail.invoke(args) }, taint: t.run.taint });
+    const [guarded] = guardLangChainTools(t.guard, t.run, [sendEmail], { onApproval });
+    let turn = 0;
+    // Every turn the model asks for the same calls.
+    const graph = new StateGraph(MessagesAnnotation)
+      .addNode("model", () => { const n = turn++; return { messages: [new AIMessage({ content: "", tool_calls: calls.map((args, i) => ({ id: `c${n}-${i}`, name: "send_email", args })) })] }; })
+      .addNode("tools", new ToolNode([guarded!]))
+      .addEdge(START, "model").addEdge("model", "tools").addEdge("tools", END)
+      .compile({ checkpointer: new MemorySaver() });
+    const cfg = { configurable: { thread_id: "t21" } };
+    const answerFor = async (pause: any, approve: boolean) => {
+      const p = (await t.guard.pending()).find((x) => x.id === pause.approvalId)!;
+      const a = { approvalId: p.id, callHash: p.callHash, approve, approver: "me", at: Date.now() };
+      return { ...a, proof: signAnswerHmac(a, SECRET), nonce: pause.nonce };
+    };
+    return { t, sent, graph, cfg, answerFor };
+  }
+  const last = (state: any) => state.messages.at(-1).content as string;
+
+  async function decidedTurn(approve: boolean) {
+    const g = graphFor();
+    const s1 = await g.graph.invoke({ messages: [] }, g.cfg) as any;
+    const oldResume = await g.answerFor(s1.__interrupt__[0].value, approve);
+    const done = await g.graph.invoke(new Command({ resume: oldResume }), g.cfg) as any;
+    expect(last(done)).toBe(approve ? "sent" : JSON.stringify({ status: "denied", message: "The person declined this action. Do not try to do it another way." }));
+    // Next turn: the same call asks again.
+    const s2 = await g.graph.invoke({ messages: [] }, g.cfg) as any;
+    const pause2 = s2.__interrupt__[0].value;
+    expect(pause2.approvalId).not.toBe(oldResume.approvalId);
+    return { ...g, oldResume, pause2 };
+  }
+
+  it("happy path: approve, the tool runs once, and the node's later passes replay the stored result", async () => {
+    const g = graphFor([{ text: "a" }, { text: "b" }, { text: "c" }]);
+    const graph = g.graph;
+    let state = await graph.invoke({ messages: [] }, g.cfg) as any;
+    let pauses = 0;
+    while (state.__interrupt__?.length && pauses < 5) {
+      pauses++;
+      state = await graph.invoke(new Command({ resume: await g.answerFor(state.__interrupt__[0].value, true) }), g.cfg);
+    }
+    expect(pauses).toBe(3);
+    expect(g.sent).toEqual([{ text: "a" }, { text: "b" }, { text: "c" }]);   // each once, though the node ran 4 times
+    expect(state.messages.slice(-3).map((m: any) => m.content)).toEqual(["sent", "sent", "sent"]);
+    expect(await g.t.guard.pending()).toEqual([]);
+  });
+
+  it("attack 1: an old approval from an earlier turn does not tell the model an identical new call was sent", async () => {
+    const g = await decidedTurn(true);
+    const out = await g.graph.invoke(new Command({ resume: g.oldResume }), g.cfg) as any;
+    expect(JSON.parse(last(out))).toMatchObject({ status: "error", error: expect.stringMatching(/does not belong to this pause/) });
+    expect(g.sent).toEqual([{ text: "hi" }]);                 // ran once, in the first turn only
+  });
+
+  it("attack 2: an old answer does not expire the new request that is waiting", async () => {
+    const g = await decidedTurn(true);
+    await g.graph.invoke(new Command({ resume: g.oldResume }), g.cfg);
+    const rec = await g.t.guard.stores.approvals.get(g.pause2.approvalId);
+    expect(rec!.status).toBe("pending");
+    expect((await g.t.guard.pending()).map((p) => p.id)).toEqual([g.pause2.approvalId]);
+  });
+
+  it("attack 3: an old decline does not auto-decline a new identical request", async () => {
+    const g = await decidedTurn(false);
+    const out = await g.graph.invoke(new Command({ resume: g.oldResume }), g.cfg) as any;
+    expect(JSON.parse(last(out))).toMatchObject({ status: "error" });
+    expect(JSON.parse(last(out)).status).not.toBe("denied");
+    expect((await g.t.guard.stores.approvals.get(g.pause2.approvalId))!.status).toBe("pending");
+    expect(g.sent).toEqual([]);
+  });
+
+  it("a forged nonce is refused, and the waiting request stays", async () => {
+    const g = await decidedTurn(true);
+    const out = await g.graph.invoke(new Command({ resume: { ...g.oldResume, nonce: g.pause2.nonce } }), g.cfg) as any;
+    // The new pause's nonce is for its own request id, not the old one.
+    expect(JSON.parse(last(out))).toMatchObject({ status: "error" });
+    expect((await g.t.guard.stores.approvals.get(g.pause2.approvalId))!.status).toBe("pending");
+    expect(g.sent).toEqual([{ text: "hi" }]);
+  });
+
+  it("an old-style resume without a nonce is refused with a clear error, and nothing runs", async () => {
+    const g = graphFor();
+    const s1 = await g.graph.invoke({ messages: [] }, g.cfg) as any;
+    const { nonce: _n, ...noNonce } = await g.answerFor(s1.__interrupt__[0].value, true);
+    const out = await g.graph.invoke(new Command({ resume: noNonce }), g.cfg) as any;
+    expect(JSON.parse(last(out)).error).toMatch(/no nonce.*\{ \.\.\.answer, nonce \}/);
+    expect(g.sent).toEqual([]);
+    expect((await g.t.guard.pending()).map((p) => p.id)).toEqual([s1.__interrupt__[0].value.approvalId]);
+  });
+
+  it("a resume value that is not an object is refused", async () => {
+    const g = graphFor();
+    await g.graph.invoke({ messages: [] }, g.cfg);
+    const out = await g.graph.invoke(new Command({ resume: "yes" }), g.cfg) as any;
+    expect(JSON.parse(last(out)).error).toMatch(/not an approval answer/);
+    expect(g.sent).toEqual([]);
+  });
+});
+
+describe("interruptApprovals: nonce key and expiry", () => {
+  const sendTool = () => tool(async () => "sent", { name: "send_email", description: "send", schema });
+
+  it("with a shared secret, another instance (another server, or after a restart) accepts the nonce; without one it does not", async () => {
+    for (const secret of ["a-shared-secret-16+", undefined]) {
+      const t = setup();
+      let pause: any;
+      const first = interruptApprovals(t.guard, { interrupt: (v) => { pause = v; return {}; }, secret });
+      await guardLangChainTools(t.guard, t.run, [sendTool()], { onApproval: first })[0]!.invoke({ text: "x" });
+      const p = (await t.guard.pending())[0]!;
+      const a = { approvalId: p.id, callHash: p.callHash, approve: true, approver: "me", at: Date.now() };
+      const resume = { ...a, proof: signAnswerHmac(a, SECRET), nonce: pause.nonce };
+      const second = interruptApprovals(t.guard, { interrupt: () => resume, executors: { send_email: () => "sent" }, secret });
+      const out = await guardLangChainTools(t.guard, t.run, [sendTool()], { onApproval: second })[0]!.invoke({ text: "x" });
+      if (secret) expect(out).toBe("sent");
+      else expect(JSON.parse(out as string)).toMatchObject({ status: "error" });
+    }
+  });
+
+  it("a secret shorter than 16 is refused at setup", () => {
+    const t = setup();
+    expect(() => interruptApprovals(t.guard, { interrupt: () => null, secret: "short" })).toThrow(/at least 16/);
+  });
+
+  it("a replay of a request that failed returns an error and does not expire the new duplicate", async () => {
+    const t = setup();
+    let resume: any;
+    let pause: any;
+    const onApproval = interruptApprovals(t.guard, { interrupt: (v) => { pause = v; return resume ?? {}; }, executors: { send_email: () => { throw new Error("smtp down"); } } });
+    const [g] = guardLangChainTools(t.guard, t.run, [sendTool()], { onApproval });
+    await g!.invoke({ text: "x" });                                     // first pause: nothing to answer yet
+    const p = (await t.guard.pending())[0]!;
+    const a = { approvalId: p.id, callHash: p.callHash, approve: true, approver: "me", at: Date.now() };
+    resume = { ...a, proof: signAnswerHmac(a, SECRET), nonce: pause.nonce };
+    expect(JSON.parse(await g!.invoke({ text: "x" }) as string)).toMatchObject({ status: "error" });   // runs and fails
+    expect((await t.guard.stores.approvals.get(p.id))!.status).toBe("failed");
+    // The next pass makes a new request and gets the old answer back: not replayed, and the new one is left waiting.
+    expect(JSON.parse(await g!.invoke({ text: "x" }) as string)).toMatchObject({ status: "error", error: expect.stringMatching(/failed/) });
+    const waiting = await t.guard.pending();
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]!.id).not.toBe(p.id);
   });
 });
