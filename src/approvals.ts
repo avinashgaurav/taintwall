@@ -4,7 +4,7 @@
 // The answer is bound to the exact action: it carries the hash of the tool and arguments, and the approver's proof
 // signs that hash. If the arguments change after the person looked, the hash no longer matches and nothing runs. The
 // call that runs is the stored one, so the model cannot change it between the card and the approval.
-import { createHmac, createPublicKey, sign as cryptoSign, verify as cryptoVerify, type KeyObject } from "node:crypto";
+import { createHmac, createPublicKey, hkdfSync, sign as cryptoSign, verify as cryptoVerify, type KeyObject } from "node:crypto";
 import type { ApprovalRecord, ApprovalStore } from "./stores/types.js";
 import type { AuditSink, InjectionScore, Level, Run, ToolCall } from "./types.js";
 import { redactDeep, redactText } from "./redact.js";
@@ -181,6 +181,14 @@ export class Approvals {
 
   private async log(e: Parameters<AuditSink["write"]>[0]) {
     try { await this.opts.audit?.write(e); } catch { /* auditing must not break a decision */ }
+  }
+
+  /** A key derived (HKDF-SHA256) from `hashKey` for another purpose named by `label`, or null without a hashKey. The
+   *  hashKey itself is never handed out. Used by adapters that need a key every server shares. */
+  derivedKey(label: string): Buffer | null {
+    const k = this.opts.hashKey;
+    if (k === undefined || k.length === 0) return null;
+    return Buffer.from(hkdfSync("sha256", k, "taintwall", label, 32));
   }
 
   hashOf(tool: string, args: unknown): string {

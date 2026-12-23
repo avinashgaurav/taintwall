@@ -218,9 +218,10 @@ export interface InterruptApprovalsOptions {
   executors?: Record<string, (args: any, ctx: ToolContext) => unknown> | ((tool: string) => ((args: any, ctx: ToolContext) => unknown) | undefined);
   /** The conversation's taint, so an approved read taints the next turn. */
   taint?: TaintState;
-  /** Key for the nonce in each pause (at least 16 characters or bytes). Without it, a random key is made when
-   *  interruptApprovals is called, so a resume only works in the same process. Set it when a resume can reach another
-   *  server, or come after a restart. Keep it secret. */
+  /** Key for the nonce in each pause (at least 16 bytes). Without it, the key is derived from the guard's
+   *  `approvals.hashKey` when one is set, and otherwise made randomly when interruptApprovals is called (so a resume
+   *  only works in that process). Set one of the two for serverless, several servers, or a restart with a persistent
+   *  checkpointer. Keep it secret. */
   secret?: string | Buffer;
 }
 
@@ -232,54 +233,70 @@ export interface ApprovalInterrupt {
   reason: string;
   /** Copy it into the resume value as it is. It ties the answer to this pause. */
   nonce: string;
+  /** Set when the graph paused again because the last resume value was refused: why it was refused. */
+  rejected?: string;
 }
 
 /** The resume value interruptApprovals expects: the signed answer plus the pause's nonce. */
 export type ApprovalResume = ApprovalAnswer & { nonce: string };
 
+/** How many refused resume values one pause takes before it gives up with an error. */
+const MAX_REPAUSES = 10;
+const NONCE_LABEL = "taintwall-langgraph-interrupt-nonce-v1";
 const DECLINED = JSON.stringify({ status: "denied", message: "The person declined this action. Do not try to do it another way." });
 const refuse = (error: string) => JSON.stringify({ status: "error", error });
 
 /** The LangGraph task a tool call runs in: the thread and the task's namespace. Both stay the same while LangGraph
- *  runs a paused tools node again on each resume, and the namespace changes with every new step (a new turn). */
-function pauseScope(config: unknown): string {
+ *  runs a paused tools node again on each resume, and the namespace changes with every new step (a new turn). Null
+ *  when either is missing: then there is nothing to bind an answer to. */
+function pauseScope(config: unknown): { thread: string; ns: string } | null {
   const c = isObj(config) && isObj(config.configurable) ? config.configurable : {};
-  const part = (v: unknown) => (typeof v === "string" || typeof v === "number" ? String(v) : "");
-  return `${part(c.thread_id)}\n${part(c.checkpoint_ns)}`;
+  const part = (v: unknown) => (typeof v === "string" ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : "");
+  const thread = part(c.thread_id), ns = part(c.checkpoint_ns);
+  return thread && ns ? { thread, ns } : null;
 }
 
 /** An onApproval for LangGraph: pauses the graph with interrupt(), and when it is resumed with the person's signed
  *  answer, runs the stored call with guard.decide and returns its result to the model.
  *
  *  Each pause carries a nonce: an HMAC of the request id and the LangGraph task (thread and namespace). The resume
- *  value must carry it back (`{ ...signedAnswer, nonce }`), and it is checked in constant time. A resume without it,
- *  or with one made for another request or another step, is refused and nothing runs.
+ *  value must carry it back (`{ ...signedAnswer, nonce }`), and it is checked in constant time. A resume value without
+ *  it, or with one made for another request or another step, is refused: the graph pauses again with the same request
+ *  and nonce (and a `rejected` reason), nothing runs and nothing expires.
  *
  *  LangGraph runs the whole tools node again on each resume. With two approvals in one turn, the call approved first
  *  asks again on the next pass and gets its old answer back. If that answer's nonce was made for the same task, and its
  *  request is for the same call and requester and has already run (or was declined), its stored result is returned
  *  and the new duplicate request is expired: nothing runs twice. An old answer from another step does not fit. */
 export function interruptApprovals(guard: Guard, o: InterruptApprovalsOptions): NonNullable<LangChainGuardOptions["onApproval"]> {
-  if (o.secret !== undefined && (o.secret.length < 16)) throw new Error("taintwall: interruptApprovals secret must be at least 16 characters or bytes");
-  const key = o.secret ?? randomBytes(32);
-  const mint = (approvalId: string, scope: string) => createHmac("sha256", key).update(`taintwall-interrupt-v1\n${approvalId}\n${scope}`).digest("base64url");
+  if ("secret" in o && o.secret === undefined) throw new Error("taintwall: interruptApprovals secret is undefined (is its environment variable set?). Pass a key of at least 16 bytes, or leave the option out.");
+  if (o.secret !== undefined && (typeof o.secret === "string" ? Buffer.byteLength(o.secret) : o.secret.length) < 16) throw new Error("taintwall: interruptApprovals secret must be at least 16 bytes");
+  const key = o.secret ?? guard.approvals.derivedKey(NONCE_LABEL) ?? randomBytes(32);
+  const mint = (approvalId: string, s: { thread: string; ns: string }) =>
+    createHmac("sha256", key).update(JSON.stringify(["v1", approvalId, s.thread, s.ns])).digest("base64url");
 
   return async (info, config) => {
     const scope = pauseScope(config);
+    if (!scope) return refuse("interruptApprovals must run inside a LangGraph graph with a checkpointer (no thread_id or checkpoint_ns). Nothing was run.");
     const pause: ApprovalInterrupt = { approvalId: info.approvalId, tool: info.tool, args: info.args, reason: info.reason, nonce: mint(info.approvalId, scope) };
-    const answer = o.interrupt(pause) as unknown;
-    if (!isObj(answer)) return refuse("The resume value is not an approval answer. Nothing was run.");
-    const id = typeof answer.approvalId === "string" ? answer.approvalId : "";
-    const nonce = typeof answer.nonce === "string" ? answer.nonce : "";
-    if (!nonce) return refuse("The resume value has no nonce. Resume with the signed answer plus the nonce from the interrupt: { ...answer, nonce }. Nothing was run.");
-    if (!id || !safeEqual(nonce, mint(id, scope))) return refuse("This answer does not belong to this pause (wrong nonce, another request, or an earlier step). Nothing was run.");
+    // Each interrupt() in this node either returns a resume value LangGraph has stored, or pauses the graph. A refused
+    // value is skipped by pausing again; the stored values are finite, so this ends, and the cap guards against an
+    // interrupt that never pauses.
+    let answer: ApprovalResume | undefined;
+    let rejected: string | undefined;
+    for (let i = 0; i <= MAX_REPAUSES && !answer; i++) {
+      const got = o.interrupt(rejected ? { ...pause, rejected } : pause) as unknown;
+      rejected = checkResume(got, (id) => mint(id, scope));
+      if (!rejected) answer = got as ApprovalResume;
+    }
+    if (!answer) return refuse(`${rejected} Too many refused answers for this pause. Nothing was run.`);
     const { nonce: _nonce, ...signed } = answer;
 
-    if (id !== info.approvalId) {
+    if (signed.approvalId !== info.approvalId) {
       // The answer is for an earlier request in this same task: LangGraph is running the tools node again.
-      const [prev, now] = await Promise.all([guard.stores.approvals.get(id), guard.stores.approvals.get(info.approvalId)]);
+      const [prev, now] = await Promise.all([guard.stores.approvals.get(signed.approvalId), guard.stores.approvals.get(info.approvalId)]);
       // Only an answer to an earlier request for this exact call, by the same requester, is accepted here.
-      if (!prev || !now || !safeEqual(prev.callHash, now.callHash) || prev.requester !== now.requester || prev.status === "pending") {
+      if (!prev || !now || prev.callHash !== now.callHash || prev.requester !== now.requester || prev.status === "pending") {
         return refuse("This answer is for a different request. Nothing was run.");
       }
       if (prev.status === "executed" || prev.status === "denied") {
@@ -289,9 +306,19 @@ export function interruptApprovals(guard: Guard, o: InterruptApprovalsOptions): 
       }
       return refuse(`This request is ${prev.status}. Nothing more was run.`);
     }
-    const r = await guard.decide(signed as unknown as ApprovalAnswer, o.executors ?? {}, { taint: o.taint });
+    const r = await guard.decide(signed, o.executors ?? {}, { taint: o.taint });
     if (r.ok && r.status === "executed") return r.result;
     if (r.ok && r.status === "denied") return DECLINED;
     return refuse(r.ok ? "not run" : r.error);
   };
+}
+
+/** Why a resume value is refused, or undefined when its nonce fits its request and this pause. */
+function checkResume(v: unknown, expected: (approvalId: string) => string): string | undefined {
+  if (!isObj(v)) return "The resume value is not an approval answer.";
+  if (typeof v.nonce !== "string" || !v.nonce) return "The resume value has no nonce. Resume with the signed answer plus the nonce from the interrupt: { ...answer, nonce }.";
+  if (typeof v.approvalId !== "string" || !v.approvalId || !safeEqual(v.nonce, expected(v.approvalId))) {
+    return "This answer does not belong to this pause (wrong nonce, another request, or an earlier step).";
+  }
+  return undefined;
 }

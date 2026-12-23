@@ -104,19 +104,30 @@ const tools = guardLangChainTools(guard, () => run, [searchInbox, sendEmail], {
     interrupt,
     executors: { send_email: (args) => sendEmail.invoke(args) },
     taint: convo,
-    secret: process.env.INTERRUPT_SECRET,   // needed when a resume can reach another server or come after a restart
+    secret: process.env.INTERRUPT_SECRET!,  // see the note below; leave the option out only for one process
   }),
 });
 // Needs a checkpointer. The pause is in result.__interrupt__[0].value:
-// { approvalId, tool, args, reason, nonce }. Later, when the person answers:
+// { approvalId, tool, args, reason, nonce, rejected? }. Later, when the person answers:
 await graph.invoke(new Command({ resume: { ...signedAnswer, nonce: pause.nonce } }), { configurable: { thread_id } });
 ```
 
 **The resume value must carry the pause's `nonce`.** The nonce is an HMAC of the request id and the LangGraph task
-(the thread and the step's namespace), checked in constant time. A resume without it, or with a nonce made for another
-request or an earlier step, is refused with an error result and nothing runs. Without `secret`, the key is made
-randomly when `interruptApprovals` is called, so a resume only works in that same process; with several servers, or
-an approval that may outlive a restart, pass the same `secret` (at least 16 characters) everywhere and keep it secret.
+(the thread and the step's namespace), checked in constant time. A resume value without it, or with a nonce made for
+another request or an earlier step, is refused: the graph pauses again with the same request and nonce, plus a
+`rejected` field that says why. Nothing runs, nothing expires, and the person can still answer. After 10 refused
+values for one pause, the model gets an error instead. `interruptApprovals` must run inside a graph with a
+checkpointer: without a `thread_id` and `checkpoint_ns` it returns an error and does not pause.
+
+> **Serverless, several servers, or a restart with a persistent checkpointer: set a key.** The nonce key is, in order:
+> `secret` (at least 16 bytes), else a key derived from the guard's `approvals.hashKey`, else a random key made when
+> `interruptApprovals` is called. A random key only works in that one process: a resume that reaches another
+> instance, or comes after a restart, is refused and the graph pauses again until the same process answers. Use the
+> same `secret` or `hashKey` on every instance, and keep it secret. Passing `secret: undefined` (an unset environment
+> variable) throws at setup.
+>
+> **Upgrading from 0.2.x:** pauses saved before the upgrade have no nonce, and old resume values have none either. They
+> are refused and the graph pauses again; answer the new pause with its `nonce`.
 
 If the model asks for two approvals in one turn, the graph pauses once for each: resume with one answer at a time.
 LangGraph runs the tools node again on each resume, so a call approved in an earlier pass asks again and gets its old
