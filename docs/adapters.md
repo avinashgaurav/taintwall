@@ -27,8 +27,9 @@ const agent = new Agent({ model, tools, plugins: [strandsGuard(guard, run)] });
 import { guardLangChainTools } from "taintwall/adapters/langchain";
 const tools = guardLangChainTools(guard, run, [searchInbox, sendEmail]);
 
-// Firebase Genkit (a generate middleware on Genkit's tool-call hook)
-import { genkitGuard } from "taintwall/adapters/genkit";
+// Firebase Genkit (a generate middleware on Genkit's tool-call hook, plus wrapped tools for the calls it misses)
+import { genkitGuard, guardGenkitTools } from "taintwall/adapters/genkit";
+const tools = guardGenkitTools(guard, run, [readInbox, saveNote]);
 const res = await ai.generate({ prompt, tools, use: [genkitGuard(guard, run)] });
 // Google ADK for TypeScript (a plugin on ADK's before and after tool callbacks)
 import { adkGuard } from "taintwall/adapters/adk";
@@ -100,38 +101,108 @@ import { interrupt, Command } from "@langchain/langgraph";
 import { guardLangChainTools, interruptApprovals } from "taintwall/adapters/langchain";
 
 const tools = guardLangChainTools(guard, () => run, [searchInbox, sendEmail], {
-  onApproval: interruptApprovals(guard, { interrupt, executors: { send_email: (args) => sendEmail.invoke(args) }, taint: convo }),
+  onApproval: interruptApprovals(guard, {
+    interrupt,
+    executors: { send_email: (args) => sendEmail.invoke(args) },
+    taint: convo,
+    secret: process.env.INTERRUPT_SECRET!,  // see the note below; leave the option out only for one process
+  }),
 });
-// Needs a checkpointer. Later, when the person answers:
-await graph.invoke(new Command({ resume: signedAnswer }), { configurable: { thread_id } });
+// Needs a checkpointer. The pause is in result.__interrupt__[0].value:
+// { approvalId, tool, args, reason, nonce, rejected? }. Later, when the person answers:
+await graph.invoke(new Command({ resume: { ...signedAnswer, nonce: pause.nonce } }), { configurable: { thread_id } });
 ```
 
+**The resume value must carry the pause's `nonce`.** The nonce is an HMAC of the request id and the LangGraph task
+(the thread and the step's namespace), checked in constant time. A resume value without it, or with a nonce made for
+another request or an earlier step, is refused: the graph pauses again with the same request and nonce, plus a
+`rejected` field that says why. Nothing runs, nothing expires, and the person can still answer. After 10 refused
+values for one pause, it gives up: the request is cancelled (expired), the model gets an error, and the approval
+is then lost (the agent has to ask again). `interruptApprovals` must run inside a graph with a
+checkpointer: without a `thread_id` and `checkpoint_ns` it returns an error and does not pause.
+
+> **Serverless, several servers, or a restart with a persistent checkpointer: set a key.** The nonce key is, in order:
+> `secret` (at least 16 bytes), else a key derived from the guard's `approvals.hashKey` (which must then be at least 16 bytes, or
+> setup throws), else a random key made when
+> `interruptApprovals` is called. A random key only works in that one process: a resume that reaches another
+> instance, or comes after a restart, is refused and the graph pauses again until the same process answers. Use the
+> same `secret` or `hashKey` on every instance, and keep it secret. Passing `secret: undefined` (an unset environment
+> variable) throws at setup.
+>
+> **Upgrading from 0.2.x:** pauses saved before the upgrade have no nonce, and old resume values have none either. They
+> are refused and the graph pauses again; answer the new pause with its `nonce`.
+
 If the model asks for two approvals in one turn, the graph pauses once for each: resume with one answer at a time.
-LangGraph runs the tools node again on each resume, so a call approved in an earlier pass asks again; it gets back its
-stored result and nothing runs twice. That replay step trusts the resume value: keep resumes server-side, since a
-stale `approvalId` can repeat an earlier result for an identical call (nothing runs; tracked in #21). You can write
-your own `onApproval` instead. Whatever it returns is redacted
-before it reaches the model.
+LangGraph runs the tools node again on each resume, so a call approved in an earlier pass asks again and gets its old
+answer back. Its stored result is returned (or its decline), and the new duplicate request is expired: nothing runs
+twice. This replay is accepted only when the old answer's nonce was made for the same task and the earlier request is
+for the same call and requester. An old answer from an earlier turn does not fit, so it cannot repeat an earlier
+result, expire a waiting request or decline a new one. If the earlier request failed or its outcome is unknown, the
+model gets an error and the duplicate stays waiting. You can write your own `onApproval` instead. Whatever it returns
+is redacted before it reaches the model.
 
 ## Genkit
 
-`genkitGuard` is a Genkit generate middleware (genkit 1.45 or later). Its `tool` hook sends every tool call that
-`generate()` runs through the guard, but only in a call that has it in `use`. **A `generate()` call without it runs
-tools with no check at all**, critical ones included. See "Not covered" below. Put it last in `use`: a middleware after it could change a call after the check.
-A middleware before it must not rename a call's tool, since Genkit runs the tool the model named.
+Use both parts, the middleware and the wrapped tools:
 
-Genkit runs a turn's tool calls at once. The middleware uses `guard.call`, which runs the calls of one run one at a
+```ts
+import { genkitGuard, guardGenkitTools } from "taintwall/adapters/genkit";
+const tools = guardGenkitTools(guard, run, [readInbox, saveNote]);
+const res = await ai.generate({ prompt, tools, use: [genkitGuard(guard, run)] });
+```
+
+`genkitGuard` is a Genkit generate middleware (genkit 1.45 or later). Its `tool` hook sends every tool call that
+`generate()` runs through the guard, but only in a call that has it in `use`. Put it last in `use`: a middleware after
+it could change a call after the check. A middleware before it must not rename a call's tool, since Genkit runs the
+tool the model named.
+
+`guardGenkitTools` returns guarded copies of your tools. They cover what the middleware cannot see: a tool you call
+yourself, and a `generate()`, prompt or resume call that has no `genkitGuard` in `use`. Use the copies everywhere, and
+pass them as objects, not names: a tool given by name (`tools: ["save_note"]`) resolves to the original. A copy stands
+in for the original of the same name inside each `generate()` it is passed to; the original itself is not changed.
+
+With both, each call is checked exactly once. The middleware checks the call, then gives that one tool run a one-use
+pass, held in Node's `AsyncLocalStorage` and tied to the exact context object Genkit hands the tool, so the copy runs
+it without a second check (and without a second approval). Nothing in the tool's arguments can set the pass. A tool
+that calls a guarded copy from inside its own run does not get it either: that call is checked, and refused, since a
+tool cannot call another tool in its own run (use `guard.childRun` for helper work).
+
+Called without the middleware, a copy works like the middleware: a call that needs approval throws Genkit's
+`ToolInterruptError` with `metadata.taintwall.approvalId` (inside `generate()` that is an interrupt, as below), a
+blocked call returns the refusal instead of running, and the result comes back redacted. The tool's own input and
+output schemas still check what it gets and returns. Redaction can change a value's format, so the redacted copy is
+not checked against the output schema again.
+
+So a direct call does not throw when the tool fails: a tool that throws, or input or output that fails its schema,
+returns `{ status: "error", error }` (redacted), as the middleware gives the model. A copy keeps the original's
+TypeScript type, but what it returns can be a refusal object (`{ status: "blocked" }` or `{ status: "error" }`) or
+redacted data, so check for those before you use the value. Wrapping a copy again, with the same or another guard,
+wraps the original, so the new copy replaces the first.
+
+If the middleware checked a call but the tool received a different input or context object than it handed on (a
+middleware after `genkitGuard`, or a Genkit version that copies them), the copy refuses the call with a
+"taintwall pass mismatch" reason and writes it to the audit log. Check that `genkitGuard` is last in `use` and that
+your Genkit version is supported.
+
+Genkit runs a turn's tool calls at once. Both parts use `guard.call`, which runs the calls of one run one at a
 time, so a write in the same turn as a read is checked after the read has tainted the run.
 
 A call that needs approval does not run. It becomes a Genkit interrupt: `generate()` stops with finishReason
 `"interrupted"`, and `res.interrupts` holds the call with `metadata.interrupt.taintwall.approvalId`. When the person
-approves, `guard.decide` runs the stored call, and you resume with its result. Executors take the guard's
-`(args, ctx)` signature, not a Genkit tool's. Pass the conversation's taint, so the result taints the next turn.
+approves, `guard.decide` runs the stored call, and you resume with its result. `genkitExecutors(tools)` gives
+`guard.decide` executors that run the original tools (a guarded copy would ask for approval again); it accepts the
+copies or the originals. The tool runs outside any `generate()`, so it gets no request context (`ctx.context` is
+empty); write your own executor if the tool needs it. For a multipart tool the executor returns only its `output`,
+since that is all `respondTool` carries back. Pass the conversation's taint, so the result taints the next turn.
+
+**A multipart tool's content parts (text, data, media) are dropped by `genkitExecutors`:** the model never sees them
+after an approval. If they matter, write your own executor that folds them into the output.
 
 ```ts
 import { respondTool } from "genkit";
+import { genkitExecutors } from "taintwall/adapters/genkit";
 const [req] = res.interrupts;
-const done = await guard.decide(answer, { save_note: (args) => saveNote(args) }, { taint: convo });
+const done = await guard.decide(answer, genkitExecutors(tools), { taint: convo });
 if (done.ok && done.status === "executed") {
   await ai.generate({ messages: res.messages, tools, use: [genkitGuard(guard, run)], resume: { respond: [respondTool(req, done.result)] } });
 }
@@ -146,15 +217,18 @@ through. Outputs are redacted before the model sees them. For a multipart tool, 
 are redacted part by part; other parts, like media, are kept, but they taint the run when they come from a tool that
 reads outside text. Metadata on the result and its parts is redacted too. If a result cannot be checked, the run is tainted and the result is redacted, or withheld.
 
-**Not covered.** The guard only sees tool calls that go through a `generate()` call with `genkitGuard` in `use`.
-Each of these runs tools unchecked:
+**Not covered.** With the middleware alone, the guard only sees tool calls that go through a `generate()` call with
+`genkitGuard` in `use`; the guarded copies close most of the rest. Each of these still runs tools unchecked:
 
-- A `generate()`, `generateStream()`, prompt, chat or session call without `genkitGuard` in its own `use`.
-- A resume (`resume.respond` or `resume.restart`) without it: the restarted tool runs with no check.
-- A `generate()` started inside a tool: it needs its own `use` (with a helper run from `guard.childRun`).
-- A tool you call yourself (`await myTool(input)`), and `generate({ returnToolRequests: true })`, where Genkit does
-  not run tools. Use `guard.call` for those.
-- A middleware after it in `use`, or one before it that renames a call's tool.
+- A tool passed by name, or an original passed anywhere, in a call without `genkitGuard`: only the copies are guarded.
+  This includes `.prompt` files and `definePrompt({ tools: ["save_note"] })`: names resolve to the unguarded
+  originals unless the call has `use: [genkitGuard(...)]`.
+- An original tool you call yourself (`await saveNote(input)`). Call the copy instead.
+- `generate({ returnToolRequests: true })`, where Genkit does not run tools: run the requests with the copies, or
+  `guard.call`.
+- A `generate()` started inside a tool with originals and no `use`. Give it a helper run from `guard.childRun`, with
+  copies and `genkitGuard` made for that run (copies for the tool's own run would be refused there).
+- A middleware after `genkitGuard` in `use`, or one before it that renames a call's tool.
 
 Keep `messages` and `resume` on your server. `resume.respond` puts a tool result into the conversation without any
 check: nothing runs, but a client that can send it can make up a result the model trusts. Only respond with what
