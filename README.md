@@ -100,6 +100,7 @@ A tool that isn't in your policy is treated as **critical**. You can change that
 | [Path rules](https://github.com/avinashgaurav/taintwall/blob/main/docs/path-rules.md) | Keeping coding agents out of protected files |
 | [Redaction and safe fetch](https://github.com/avinashgaurav/taintwall/blob/main/docs/redaction-and-fetch.md) | What gets hidden, and fetching without reaching private networks |
 | [Adapters](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md) | Vercel AI SDK, Claude, Gemini, Strands Agents, LangChain.js, Firebase Genkit, Google ADK, OpenAI |
+| [MCP proxy](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md) | `taintwall-mcp`: guard any stdio MCP server from Claude Desktop, Claude Code or Cursor, with approvals in a terminal or in the client |
 | [Running in production](https://github.com/avinashgaurav/taintwall/blob/main/docs/production.md) | Postgres store, kill switch, field encryption, device keys |
 
 ## Adapters
@@ -110,6 +111,8 @@ Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini, Strands Agents, L
 import { guardVercelTools } from "taintwall/adapters/vercel-ai";
 await generateText({ model, tools: guardVercelTools(guard, run, tools), prompt });
 ```
+
+**Any MCP client and server, no code:** `npx taintwall-mcp --config taintwall.mcp.json -- <server command>` puts the guard in front of any stdio MCP server for Claude Desktop, Claude Code or Cursor. See [docs/mcp-proxy.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md).
 
 Each adapter, the Strands and ADK plugins, the Genkit middleware and guarded tools (use both), what each one does not cover, and the approval flow: [docs/adapters.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md). For any
 other framework, use `guard.check(run, call)` before the tool and `guard.observe(run, call, output)` after.

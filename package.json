@@ -6,9 +6,10 @@
   "license": "MIT",
   "author": "Avinash Gaurav",
   "repository": { "type": "git", "url": "git+https://github.com/avinashgaurav/taintwall.git" },
-  "keywords": ["ai", "agents", "prompt-injection", "taint", "guardrails", "human-in-the-loop", "llm", "security", "redaction"],
+  "keywords": ["ai", "agents", "mcp", "prompt-injection", "taint", "guardrails", "human-in-the-loop", "llm", "security", "redaction"],
   "engines": { "node": ">=20" },
   "files": ["dist", "schema.sql", "README.md", "LICENSE"],
+  "bin": { "taintwall-mcp": "dist/mcp/bin.js" },
   "exports": {
     ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
     "./postgres": { "types": "./dist/stores/postgres.d.ts", "import": "./dist/stores/postgres.js" },
