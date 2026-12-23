@@ -1,27 +1,83 @@
 {
   "name": "taintwall",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "A safety layer between an AI agent and its tools: taint gating, approvals bound to the exact action, injection scoring, rate limits, run budgets, India-first redaction and safe fetch.",
   "type": "module",
   "license": "MIT",
   "author": "Avinash Gaurav",
-  "repository": { "type": "git", "url": "git+https://github.com/avinashgaurav/taintwall.git" },
-  "keywords": ["ai", "agents", "mcp", "prompt-injection", "taint", "guardrails", "human-in-the-loop", "llm", "security", "redaction"],
-  "engines": { "node": ">=20" },
-  "files": ["dist", "schema.sql", "README.md", "LICENSE"],
-  "bin": { "taintwall-mcp": "dist/mcp/bin.js" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/avinashgaurav/taintwall.git"
+  },
+  "keywords": [
+    "ai",
+    "agents",
+    "mcp",
+    "prompt-injection",
+    "taint",
+    "guardrails",
+    "human-in-the-loop",
+    "llm",
+    "security",
+    "redaction"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "dist",
+    "schema.sql",
+    "README.md",
+    "LICENSE"
+  ],
+  "bin": {
+    "taintwall-mcp": "dist/mcp/bin.js"
+  },
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
-    "./postgres": { "types": "./dist/stores/postgres.d.ts", "import": "./dist/stores/postgres.js" },
-    "./fetch": { "types": "./dist/netguard.d.ts", "import": "./dist/netguard.js" },
-    "./adapters/vercel-ai": { "types": "./dist/adapters/vercel-ai.d.ts", "import": "./dist/adapters/vercel-ai.js" },
-    "./adapters/claude": { "types": "./dist/adapters/claude.d.ts", "import": "./dist/adapters/claude.js" },
-    "./adapters/gemini": { "types": "./dist/adapters/gemini.d.ts", "import": "./dist/adapters/gemini.js" },
-    "./adapters/strands": { "types": "./dist/adapters/strands.d.ts", "import": "./dist/adapters/strands.js" },
-    "./adapters/langchain": { "types": "./dist/adapters/langchain.d.ts", "import": "./dist/adapters/langchain.js" },
-    "./adapters/genkit": { "types": "./dist/adapters/genkit.d.ts", "import": "./dist/adapters/genkit.js" },
-    "./adapters/adk": { "types": "./dist/adapters/adk.d.ts", "import": "./dist/adapters/adk.js" },
-    "./adapters/openai": { "types": "./dist/adapters/openai.d.ts", "import": "./dist/adapters/openai.js" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./postgres": {
+      "types": "./dist/stores/postgres.d.ts",
+      "import": "./dist/stores/postgres.js"
+    },
+    "./fetch": {
+      "types": "./dist/netguard.d.ts",
+      "import": "./dist/netguard.js"
+    },
+    "./adapters/vercel-ai": {
+      "types": "./dist/adapters/vercel-ai.d.ts",
+      "import": "./dist/adapters/vercel-ai.js"
+    },
+    "./adapters/claude": {
+      "types": "./dist/adapters/claude.d.ts",
+      "import": "./dist/adapters/claude.js"
+    },
+    "./adapters/gemini": {
+      "types": "./dist/adapters/gemini.d.ts",
+      "import": "./dist/adapters/gemini.js"
+    },
+    "./adapters/strands": {
+      "types": "./dist/adapters/strands.d.ts",
+      "import": "./dist/adapters/strands.js"
+    },
+    "./adapters/langchain": {
+      "types": "./dist/adapters/langchain.d.ts",
+      "import": "./dist/adapters/langchain.js"
+    },
+    "./adapters/genkit": {
+      "types": "./dist/adapters/genkit.d.ts",
+      "import": "./dist/adapters/genkit.js"
+    },
+    "./adapters/adk": {
+      "types": "./dist/adapters/adk.d.ts",
+      "import": "./dist/adapters/adk.js"
+    },
+    "./adapters/openai": {
+      "types": "./dist/adapters/openai.d.ts",
+      "import": "./dist/adapters/openai.js"
+    }
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -50,6 +106,36 @@
     "vitest": "^3.0.0",
     "zod": "^4.0.0"
   },
-  "peerDependencies": { "@google/adk": "^2.7.0", "@langchain/core": "^1.5.0", "@strands-agents/sdk": "^1.29.0", "genkit": "^1.45.0", "openai": "^5.0.0 || ^6.0.0 || ^7.0.0", "@openai/agents": "^0.25.0", "@openai/agents-core": "^0.25.0" },
-  "peerDependenciesMeta": { "@google/adk": { "optional": true }, "@langchain/core": { "optional": true }, "@strands-agents/sdk": { "optional": true }, "genkit": { "optional": true }, "openai": { "optional": true }, "@openai/agents": { "optional": true }, "@openai/agents-core": { "optional": true } }
+  "peerDependencies": {
+    "@google/adk": "^2.7.0",
+    "@langchain/core": "^1.5.0",
+    "@strands-agents/sdk": "^1.29.0",
+    "genkit": "^1.45.0",
+    "openai": "^5.0.0 || ^6.0.0 || ^7.0.0",
+    "@openai/agents": "^0.25.0",
+    "@openai/agents-core": "^0.25.0"
+  },
+  "peerDependenciesMeta": {
+    "@google/adk": {
+      "optional": true
+    },
+    "@langchain/core": {
+      "optional": true
+    },
+    "@strands-agents/sdk": {
+      "optional": true
+    },
+    "genkit": {
+      "optional": true
+    },
+    "openai": {
+      "optional": true
+    },
+    "@openai/agents": {
+      "optional": true
+    },
+    "@openai/agents-core": {
+      "optional": true
+    }
+  }
 }

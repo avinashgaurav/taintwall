@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-23)
 
-This is a breaking change, so the next release should be 0.3.0 (package.json is not bumped yet).
+**Breaking:** LangGraph apps using `interruptApprovals` must send the pause's `nonce` back in the resume value (see below).
 
 - **LangChain: approval replays are bound to the pause (#21). Breaking change to the resume value.** Each pause from
   `interruptApprovals` now carries a `nonce` (an HMAC of the request id and the LangGraph thread and namespace), and
@@ -39,7 +39,7 @@ This is a breaking change, so the next release should be 0.3.0 (package.json is 
   Approvals persist in a private file store (`~/.taintwall`, 0600, owner checked, atomic writes, a token lock) and stay
   bound to the exact tool and arguments. Finished requests keep no arguments on disk. No new runtime dependency. Docs: [docs/mcp-proxy.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md).
 
-Fixes for [#25](https://github.com/avinashgaurav/taintwall/issues/25).
+Fixes for [#25](https://github.com/avinashgaurav/taintwall/issues/25) (redaction and injection score).
 
 - Redaction: a UPI id followed by `-text` or `.digit` (`sam@ybl-SAMEER`, `sam@ybl.5`) is now hidden. Emails such as
   `sam@ybl.co.in`, `sam@hsbc.com` and `support@jio.com` are still left alone. Known limit: a UPI id run into a word

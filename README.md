@@ -136,7 +136,7 @@ On [AgentDojo](https://github.com/ethz-spylab/agentdojo), with a scripted agent 
 
 ## Status
 
-Version 0.2. Every module has tests (`npm test`), and each adapter is also tested against the real framework package.
+Version 0.3. Every module has tests (`npm test`), and each adapter is also tested against the real framework package.
 
 Open work is tracked in [issues](https://github.com/avinashgaurav/taintwall/issues), including a run of the benchmark with a real model. Bug reports and ideas are welcome there.
 
