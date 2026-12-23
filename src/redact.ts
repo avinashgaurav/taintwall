@@ -9,10 +9,10 @@
 // bound, and every string is capped before matching. test/redact.test.ts runs each one against 50,000 characters of
 // adversarial filler. Ported from Nat.
 //
-// Numbers written in Indic digits (Devanagari "२३४१", Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada,
-// Malayalam), Arabic-Indic or fullwidth digits are caught too. Every such digit is one UTF-16 unit, so the text is
-// matched on a copy with each one read as its ASCII digit (same length, same offsets) and the result is written back
-// from the original: a hidden number becomes its placeholder, every other digit stays as it was written.
+// Numbers written in any Unicode decimal digits are caught too: Devanagari "२३४१" and every other Indic script, Ol
+// Chiki, Meetei Mayek, Arabic-Indic, Thai, fullwidth, mathematical bold "𝟐𝟑𝟒𝟏" and the rest. The text is matched on
+// a copy where each such digit is one ASCII digit, and the result is written back from the original: a hidden number
+// becomes its placeholder, every other digit stays as it was written.
 
 export type RedactionKind = "secret" | "otp" | "card" | "aadhaar" | "pan" | "ifsc" | "upi" | "account";
 export type RedactionCounts = Partial<Record<RedactionKind, number>>;
@@ -20,52 +20,81 @@ export type RedactionCounts = Partial<Record<RedactionKind, number>>;
 /** Longest string redaction will scan; anything longer is cut (and marked) first. */
 export const MAX_REDACT_LEN = 100_000;
 
-// ---------- Indic and other non-ASCII decimal digits ----------
+// ---------- non-ASCII decimal digits ----------
 
-const OTHER_DIGIT = /[\u0660-\u0669\u06F0-\u06F9\u0966-\u096F\u09E6-\u09EF\u0A66-\u0A6F\u0AE6-\u0AEF\u0B66-\u0B6F\u0BE6-\u0BEF\u0C66-\u0C6F\u0CE6-\u0CEF\u0D66-\u0D6F\uFF10-\uFF19]/;
-const OTHER_DIGITS = new RegExp(OTHER_DIGIT.source, "g");
-/** Each Indic, Arabic-Indic or fullwidth decimal digit as its ASCII digit. The length never changes. */
+// Unicode decimal digits (\p{Nd}) always come in runs of ten, 0 to 9, so a digit's value is its distance from the start
+// of its run of consecutive digits, modulo ten (the mathematical digits are five runs back to back).
+const OTHER_DIGIT = /(?![0-9])\p{Nd}/u;
+const OTHER_DIGITS = /(?![0-9])\p{Nd}/gu;
+const IS_DIGIT = /^\p{Nd}$/u;
+const digitValues = new Map<number, string>();
+function digitOf(c: string): string {
+  const cp = c.codePointAt(0)!;
+  let v = digitValues.get(cp);
+  if (v === undefined) {
+    let z = cp;
+    while (cp - z < 70 && IS_DIGIT.test(String.fromCodePoint(z - 1))) z--;
+    v = String((cp - z) % 10);
+    digitValues.set(cp, v);
+  }
+  return v;
+}
+
+/** Each non-ASCII decimal digit as its ASCII digit. A digit outside the BMP (two UTF-16 units) becomes one unit. */
 export function asciiDigits(text: string): string {
-  return String(text ?? "").replace(OTHER_DIGITS, (c) => {
-    const n = c.charCodeAt(0);
-    // The Indic blocks run x6 to xF; Arabic-Indic and fullwidth run x0 to x9.
-    return String.fromCharCode(48 + (n & 0xf) - (n >= 0x0966 && n <= 0x0d6f ? 6 : 0));
-  });
+  return String(text ?? "").replace(OTHER_DIGITS, digitOf);
 }
 
 /** Text being redacted. `at` is null when the text had no non-ASCII digits (then nothing is tracked); otherwise it
- *  gives, for each UTF-16 unit of `s`, the index in `orig` it came from, or -1 for text redaction wrote. */
+ *  gives, for each UTF-16 unit of `s`, the index in `orig` it came from, or -1 for text redaction wrote. A digit read
+ *  as ASCII points at the start of the digit in `orig`, which is written back whole. */
 interface Tracked { s: string; at: Int32Array | null; orig: string }
 type Sub = string | { text: string; at: Int32Array | null };
 
 function track(text: string): Tracked {
-  const s = asciiDigits(text);
-  if (s === text) return { s, at: null, orig: text };
-  const at = new Int32Array(s.length);
-  for (let i = 0; i < at.length; i++) at[i] = i;
-  return { s, at, orig: text };
+  if (!OTHER_DIGIT.test(text)) return { s: text, at: null, orig: text };
+  let s = "", last = 0;
+  const at: number[] = [];
+  for (const m of text.matchAll(OTHER_DIGITS)) {
+    const i = m.index!;
+    s += text.slice(last, i) + digitOf(m[0]);
+    for (let k = last; k < i; k++) at.push(k);
+    at.push(i);
+    last = i + m[0].length;
+  }
+  s += text.slice(last);
+  for (let k = last; k < text.length; k++) at.push(k);
+  return { s, at: Int32Array.from(at), orig: text };
 }
 
 /** The finished text: every unit that came from the input is written as it was there (so a "२" stays "२"). */
 function untrack(t: Tracked): string {
   if (!t.at) return t.s;
   let out = "";
-  for (let i = 0; i < t.s.length; i++) out += t.at[i]! >= 0 ? t.orig[t.at[i]!]! : t.s[i]!;
+  for (let i = 0; i < t.s.length; i++) {
+    const j = t.at[i]!, c = t.s.charCodeAt(i);
+    if (j < 0) out += t.s[i]!;
+    else if (c >= 48 && c <= 57) out += String.fromCodePoint(t.orig.codePointAt(j)!);
+    else out += t.orig[j]!;
+  }
   return out;
 }
 
 /** `t.s.replace(re, fn)` that keeps `at` in step. A replacement is read as: the start it shares with the match, then
  *  new text, then the end it shares with the match. That fits every replacement here (`${word}${gap}[code hidden]`,
  *  `[code hidden]${gap}${word}`, a match given back unchanged). `fn` may also return the text with its own `at`
- *  (a kept account number put back). `fn` gets the offset of the match as its last argument. */
+ *  (a kept account number put back). `fn` gets the offset of the match as its last argument (read as the
+ *  second-to-last replace argument, which holds because no pattern here has named groups). A pass with no match
+ *  returns `t` as it was. */
 function sub(t: Tracked, re: RegExp, fn: (m: string, ...rest: any[]) => Sub): Tracked {
   if (!t.at) return { ...t, s: t.s.replace(re, (...a: any[]) => { const r = fn(...(a as [string]), a[a.length - 2]); return typeof r === "string" ? r : r.text; }) };
   const src = t.at;
   const at: number[] = [];
-  let last = 0;
+  let last = 0, hit = false;
   const s = t.s.replace(re, (...a: any[]) => {
     const m = a[0] as string, off = a[a.length - 2] as number;
     const r = fn(...(a as [string]), off);
+    hit = true;
     for (let i = last; i < off; i++) at.push(src[i]!);
     if (typeof r === "string") {
       let p = 0;
@@ -82,6 +111,7 @@ function sub(t: Tracked, re: RegExp, fn: (m: string, ...rest: any[]) => Sub): Tr
     last = off + m.length;
     return r.text;
   });
+  if (!hit) return t;
   for (let i = last; i < t.s.length; i++) at.push(src[i]!);
   return { s, at: Int32Array.from(at), orig: t.orig };
 }
@@ -97,11 +127,11 @@ const AFTER_WORD = new RegExp(String.raw`\b${AFTER_WORD_SRC}`, "gi");
 // With no word break needed before the code word, for text that had NULs in it (see redactText).
 const AFTER_WORD_LOOSE = new RegExp(AFTER_WORD_SRC, "gi");
 const BEFORE_WORD = new RegExp(String.raw`(?<![0-9A-Za-z])(${CODE})([^0-9A-Za-z]{0,6}(?:(?:is|as|your|the|delivery|login)[^0-9A-Za-z]{0,6}){0,4})(${CODE_WORD})\b`, "gi");
-// "ओटीपी" (OTP in Hindi): "आपका ओटीपी ४८२१९३ है", "४८२१९३ आपका ओटीपी है". \b does not work next to Devanagari, so
+// Hindi code words, "ओटीपी" (OTP), "कोड", "पिन", "पासवर्ड": "आपका ओटीपी ४८२१९३ है", "४८२१९३ आपका ओटीपी है". \b does not work next to Devanagari, so
 // the word's edges are checked against the Devanagari block instead.
-const HI_OTP = String.raw`(ओटीपी|ओ\.टी\.पी\.?)`;
+const HI_OTP = String.raw`(ओटीपी|ओटिपी|ओ\.टी\.पी\.?|कोड|पिन|पासवर्ड)`;
 const HI_GAP = String.raw`[^0-9A-Za-z\u0900-\u097F]{0,6}`;
-const HI_AFTER = new RegExp(String.raw`(?<![\u0900-\u097F])${HI_OTP}(?![\u0900-\u097F])(${HI_GAP}(?:(?:है|था|:|-|का|की|आपका|आपकी|कोड|नंबर)${HI_GAP}){0,4})(${CODE})(?![0-9A-Za-z])`, "g");
+const HI_AFTER = new RegExp(String.raw`(?<![\u0900-\u097F])${HI_OTP}(?![\u0900-\u097F])(${HI_GAP}(?:(?:है|था|:|-|का|की|आपका|आपकी|कोड|नंबर|नम्बर)${HI_GAP}){0,4})(${CODE})(?![0-9A-Za-z])`, "g");
 const HI_BEFORE = new RegExp(String.raw`(?<![0-9A-Za-z])(${CODE})(${HI_GAP}(?:(?:है|आपका|आपकी|का|की)${HI_GAP}){0,4})${HI_OTP}(?![\u0900-\u097F])`, "g");
 const SHARE_BARE = /\b(share|tell|give)(\s{1,5}(?:the\s{1,5})?)(\d(?:[ -]?\d){3,7})(?![0-9A-Za-z])(\s{1,5}with\b)/gi;
 
@@ -282,7 +312,8 @@ function hideSecrets(input: Tracked, mode: Mode): { t: Tracked; count: number } 
 // Aadhaar: the 4-4-4 grouped form anywhere, or 12 digits run together only next to an Aadhaar or UID word. A plain
 // 12 digit run (a phone number with 91, an order id) is left alone.
 const AADHAAR_GROUPED = /(?<![\d])([2-9]\d{3})[ -](\d{4})[ -](\d{4})(?![\d])/g;
-const AADHAAR_WORD = /(?<![A-Za-z\u0900-\u097F])(aadhaa?r|uid|आधार)(?![A-Za-z\u0900-\u097F])([^\n\d]{0,30})([2-9]\d{11})(?!\d)/gi;
+// The English words keep their ASCII-only edge check ("ग्राहकuid ..." still counts); "आधार" also needs Devanagari edges.
+const AADHAAR_WORD = /((?<![A-Za-z])(?:aadhaa?r|uid)(?![A-Za-z])|(?<![A-Za-z\u0900-\u097F])आधार(?![A-Za-z\u0900-\u097F]))([^\n\d]{0,30})([2-9]\d{11})(?!\d)/gi;
 // VID (Aadhaar's 16 digit virtual id), next to a VID word.
 const VID = /(?<![A-Za-z])(vid|virtual\s{1,3}id)(?![A-Za-z])([^\n\d]{0,30})(\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4})(?!\d)/gi;
 // Cards: grouped 4-4-4-4(-3) / 4-6-5, or any bare run of 13 to 19 digits (not glued to letters, so "OD1234..." order
@@ -290,8 +321,8 @@ const VID = /(?<![A-Za-z])(vid|virtual\s{1,3}id)(?![A-Za-z])([^\n\d]{0,30})(\d{4
 const CARD_GROUPED = /(?<!\d)(?:\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{4}(?:[ -]\d{3})?|\d{4}[ -]\d{6}[ -]\d{5})(?!\d)/g;
 const CARD_BARE = /(?<![A-Za-z0-9_])\d{13,19}(?![A-Za-z0-9_])/g;
 // Account numbers: 9 to 18 digits after an account word, with a short, bounded gap ("A/c no.: ", "account_number=").
-// "खाता संख्या" / "खाता नंबर" (account number in Hindi) count too.
-const ACCOUNT = /(?<![A-Za-z0-9\u0900-\u097F])(a\/c|acct|account|खाता)((?:[\s_]{0,3}(?:no\.?|num(?:ber)?|#|संख्या|नंबर|नं\.?))?[\s_]{0,3}[:.=-]?\s{0,3})(\d{9,18})(?!\d)/gi;
+// "खाता संख्या" / "खाता नंबर" (account number in Hindi) count too. As with Aadhaar, only "खाता" needs Devanagari edges.
+const ACCOUNT = /((?<![A-Za-z0-9])(?:a\/c|acct|account)|(?<![A-Za-z0-9\u0900-\u097F])खाता)((?:[\s_]{0,3}(?:no\.?|num(?:ber)?|#|संख्या|नंबर|नम्बर|क्रमांक|नं\.?|सं\.?))?[\s_]{0,3}[:.=-]?\s{0,3})(\d{9,18})(?!\d)/gi;
 
 export function addCounts(into: RedactionCounts, more: RedactionCounts | undefined): RedactionCounts {
   for (const [k, v] of Object.entries(more ?? {})) into[k as RedactionKind] = (into[k as RedactionKind] ?? 0) + (v ?? 0);
