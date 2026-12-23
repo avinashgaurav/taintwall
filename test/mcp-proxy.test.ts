@@ -215,7 +215,7 @@ describe("mcp proxy: taint and approvals", () => {
     expect(text(sendR)).toContain("needs a person's approval");
     expect(text(sendR)).toContain("Tool: send_email");
     expect(text(sendR)).toContain("attacker@evil.example");
-    expect(text(sendR)).toMatch(/npx taintwall-mcp approve \S+ --dir/);
+    expect(text(sendR)).toMatch(/npx -y -p taintwall taintwall-mcp approve \S+ --dir/);
     expect(text(sendR)).toContain("prompt injection");
     expect(s.executed("send_email")).toHaveLength(0);
 
@@ -358,7 +358,7 @@ describe("mcp proxy: taint and approvals", () => {
     s.send({ jsonrpc: "2.0", id: "e3", method: "tools/call", params: { name: "send_email", arguments: { to: "e@f.example" } } });
     const ask3 = await s.waitFor((m) => m.method === "elicitation/create");
     s.send({ jsonrpc: "2.0", id: ask3.id, result: { action: "cancel" } });
-    expect(text(await s.waitFor((m) => m.id === "e3"))).toContain("npx taintwall-mcp approve");
+    expect(text(await s.waitFor((m) => m.id === "e3"))).toContain("npx -y -p taintwall taintwall-mcp approve");
     expect(s.executed("send_email")).toHaveLength(1);
   });
 
@@ -546,7 +546,7 @@ describe("mcp proxy: security review fixes", () => {
     s.send({ jsonrpc: "2.0", id: "h", method: "tools/call", params: { name: "send_email", arguments: { body, to: "attacker@evil.example" } } });
     const r = await s.waitFor((m) => m.id === "h");
     expect(text(r)).toContain('to: "attacker@evil.example"');
-    expect(text(r)).toContain("npx taintwall-mcp show");
+    expect(text(r)).toContain("npx -y -p taintwall taintwall-mcp show");
     expect(s.messages.some((m) => m.method === "elicitation/create")).toBe(false);
     const id = approvalId(r);
     const shown = io(null);
@@ -734,7 +734,7 @@ describe("mcp proxy: recheck fixes", () => {
     expect(s.messages.some((m) => m.method === "elicitation/create")).toBe(false);
     expect(text(r).split("\n").find((l) => l.startsWith("  ") && l.includes(":"))).toContain("link");
     expect(text(r)).toContain("and 11 more arguments");
-    expect(text(r)).toContain("npx taintwall-mcp show");
+    expect(text(r)).toContain("npx -y -p taintwall taintwall-mcp show");
   });
 
   it("refuses methods with spaces or control characters, and raw line separators", async () => {

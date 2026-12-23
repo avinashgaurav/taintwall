@@ -452,7 +452,7 @@ export class McpProxy {
 
   private cmd(sub: string, approvalId?: string): string {
     const dir = this.opts.customDir ? ` --dir ${JSON.stringify(this.opts.dir)}` : "";
-    return `npx taintwall-mcp ${sub}${approvalId ? ` ${approvalId}` : ""}${dir}`;
+    return `npx -y -p taintwall taintwall-mcp ${sub}${approvalId ? ` ${approvalId}` : ""}${dir}`;
   }
 
   /** What the model sees when a call waits for a person: what, why, and the exact commands. */

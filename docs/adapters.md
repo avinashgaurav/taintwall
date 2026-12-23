@@ -116,7 +116,7 @@ await graph.invoke(new Command({ resume: { ...signedAnswer, nonce: pause.nonce }
 **The resume value must carry the pause's `nonce`.** The nonce is an HMAC of the request id and the LangGraph task
 (the thread and the step's namespace), checked in constant time. A resume value without it, or with a nonce made for
 another request or an earlier step, is refused: the graph pauses again with the same request and nonce, plus a
-`rejected` field that says why. Nothing runs, nothing expires, and the person can still answer. After 10 refused
+`rejected` field that says why. Nothing runs, nothing expires, and the person can still answer. After 11 refused
 values for one pause, it gives up: the request is cancelled (expired), the model gets an error, and the approval
 is then lost (the agent has to ask again). `interruptApprovals` must run inside a graph with a
 checkpointer: without a `thread_id` and `checkpoint_ns` it returns an error and does not pause.

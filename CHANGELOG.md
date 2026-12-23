@@ -1,8 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-23)
 
-This is a breaking change, so the next release should be 0.3.0 (package.json is not bumped yet).
+**Breaking:** LangGraph apps using `interruptApprovals` must send the pause's `nonce` back in the resume value (see below).
+
+Other behaviour changes to know about when upgrading:
+
+- `interruptApprovals` now throws at setup if the guard's `approvals.hashKey` is shorter than 16 bytes and no `secret` is passed.
+- Redaction hides more than before (bracketed secret values, text with NULs), so redacted output can differ.
+- The injection score reads up to 2 MB of outside text (was 60,000 characters), so scores on long input can differ.
+- Run the MCP proxy with `npx -y -p taintwall taintwall-mcp ...` (the bin ships inside the `taintwall` package).
 
 - **LangChain: approval replays are bound to the pause (#21). Breaking change to the resume value.** Each pause from
   `interruptApprovals` now carries a `nonce` (an HMAC of the request id and the LangGraph thread and namespace), and
@@ -18,7 +25,7 @@ This is a breaking change, so the next release should be 0.3.0 (package.json is 
   `approvals.hashKey` when one is set, else it is random per process. Serverless, several servers, or a restart with a
   persistent checkpointer need one of the two. Pauses saved before the upgrade have no nonce and are paused again.
 - Passing `secret: undefined` explicitly (an unset environment variable, say) now throws at setup, and a `hashKey`
-  used for the nonce key must be at least 16 bytes. After 10 refused resume values for one pause, the request is
+  used for the nonce key must be at least 16 bytes. After 11 refused resume values for one pause, the request is
   cancelled and the model gets an error: that approval is lost.
 - **Genkit**: `guardGenkitTools` (and `guardGenkitTool`) wrap Genkit tools so a call you make yourself, and a call from a
   `generate()`, prompt or resume without `genkitGuard` in `use`, goes through the guard too. Use both: with the
@@ -34,12 +41,12 @@ This is a breaking change, so the next release should be 0.3.0 (package.json is 
   config is the library's own policy, budget, rate limit and path options as JSON (or a `.js` config for functions).
   Tools you don't list are `critical` and count as outside text. Every argument gets its own line on the approval
   card, and `taintwall-mcp show <id>` prints the full call. A call that needs a person returns
-  an error result with the approval id; `npx taintwall-mcp approve <id>` (in a terminal) approves it, and the
+  an error result with the approval id; `npx -y -p taintwall taintwall-mcp approve <id>` (in a terminal) approves it, and the
   identical retry runs once. `deny` and `pending` too. Clients that support MCP elicitation are asked in the client.
   Approvals persist in a private file store (`~/.taintwall`, 0600, owner checked, atomic writes, a token lock) and stay
   bound to the exact tool and arguments. Finished requests keep no arguments on disk. No new runtime dependency. Docs: [docs/mcp-proxy.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md).
 
-Fixes for [#25](https://github.com/avinashgaurav/taintwall/issues/25).
+Fixes for [#25](https://github.com/avinashgaurav/taintwall/issues/25) (redaction and injection score).
 
 - Redaction: a UPI id followed by `-text` or `.digit` (`sam@ybl-SAMEER`, `sam@ybl.5`) is now hidden. Emails such as
   `sam@ybl.co.in`, `sam@hsbc.com` and `support@jio.com` are still left alone. Known limit: a UPI id run into a word
