@@ -18,7 +18,7 @@ You change one line in your client's config. The server and the client don't kno
 ## Quick start
 
 ```bash
-npx -y -p taintwall taintwall-mcp --config /abs/path/taintwall.mcp.json -- npx -y @modelcontextprotocol/server-filesystem /Users/me/notes
+npx -y taintwall-mcp --config /abs/path/taintwall.mcp.json -- npx -y @modelcontextprotocol/server-filesystem /Users/me/notes
 ```
 
 Everything after `--` is the server command, exactly as you would run it without the proxy.
@@ -48,7 +48,7 @@ Use absolute paths: Claude Desktop does not start servers in your home folder.
 ### Claude Code
 
 ```bash
-claude mcp add notes -- npx -y -p taintwall taintwall-mcp --config /Users/me/taintwall.mcp.json -- npx -y @modelcontextprotocol/server-filesystem /Users/me/notes
+claude mcp add notes -- npx -y taintwall-mcp --config /Users/me/taintwall.mcp.json -- npx -y @modelcontextprotocol/server-filesystem /Users/me/notes
 ```
 
 Cursor and other clients work the same way: put `taintwall-mcp ... --` in front of the server command.
@@ -133,11 +133,13 @@ Once the user says it is approved, call this tool again with exactly the same ar
 In a terminal:
 
 ```bash
-npx -y -p taintwall taintwall-mcp pending                    # what is waiting
-npx -y -p taintwall taintwall-mcp show Hx3kP9QwZr2mVb8T      # every argument, in full
-npx -y -p taintwall taintwall-mcp approve Hx3kP9QwZr2mVb8T   # shows the full call, then type "yes"
-npx -y -p taintwall taintwall-mcp deny Hx3kP9QwZr2mVb8T      # shows the full call, then type "no"
+npx -y taintwall-mcp pending                    # what is waiting
+npx -y taintwall-mcp show Hx3kP9QwZr2mVb8T      # every argument, in full
+npx -y taintwall-mcp approve Hx3kP9QwZr2mVb8T   # shows the full call, then type "yes"
+npx -y taintwall-mcp deny Hx3kP9QwZr2mVb8T      # shows the full call, then type "no"
 ```
+
+The proxy's own message prints the longer `npx -y -p taintwall taintwall-mcp ...`. Both forms run the same commands.
 
 Then tell the agent to try again. The identical call runs once.
 
