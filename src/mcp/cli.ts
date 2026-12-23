@@ -3,15 +3,16 @@
 //   npx taintwall-mcp pending
 //   npx taintwall-mcp approve <id>
 //   npx taintwall-mcp deny <id>
+//   npx taintwall-mcp show <id>
 //
-// approve and deny show the request and ask you to type "yes" (approve) or "no" (deny). They refuse to run without a
+// approve and deny show the full call and ask you to type "yes" (approve) or "no" (deny). They refuse to run without a
 // terminal, so an agent's own shell tool cannot answer for you without a person seeing it.
 import { userInfo } from "node:os";
 import { createInterface } from "node:readline";
 import { Approvals, hmacApprover, signAnswerHmac } from "../approvals.js";
 import { FileApprovalStore, loadOrCreateKey } from "../stores/file.js";
 import type { ApprovalRecord } from "../stores/types.js";
-import { cleanForDisplay } from "./proxy.js";
+import { argsCard, cleanForDisplay, fullArgs } from "./display.js";
 
 export interface CliIO {
   out: (text: string) => void;
@@ -45,12 +46,19 @@ const age = (ms: number) => {
   return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`;
 };
 
-function describe(rec: ApprovalRecord, answered: boolean): string[] {
+/** A request with its arguments: one line per argument (`full` false), or every argument in full. */
+function describe(rec: ApprovalRecord, answered: boolean, full = false): string[] {
   const lines = [
-    `${rec.id}  ${cleanForDisplay(rec.tool, 128)}  (${age(Date.now() - rec.createdAt)})${answered ? "  [approved, waiting for the agent to try again]" : ""}`,
+    `${cleanForDisplay(rec.id, 64)}  ${cleanForDisplay(rec.tool, 128)}  (${age(Date.now() - rec.createdAt)})${answered ? "  [approved, waiting for the agent to try again]" : ""}`,
     `  server:  ${cleanForDisplay(rec.agent, 80)}   session: ${cleanForDisplay(rec.requester, 40)}`,
-    `  call:    ${cleanForDisplay(rec.summary, 1000)}`,
   ];
+  if (full) {
+    lines.push("  arguments (in full):", ...fullArgs(rec.args).split("\n").map((l) => `    ${l}`));
+  } else {
+    const card = argsCard(rec.args);
+    lines.push("  arguments:", ...card.lines.map((l) => `    ${l}`));
+    if (card.truncated) lines.push(`  (cut short: see it all with npx taintwall-mcp show ${cleanForDisplay(rec.id, 64)})`);
+  }
   if (rec.tainted) lines.push("  note:    this session had read outside text (an email, a web page, a file) before asking");
   if (rec.injection && rec.injection.score > 0) lines.push(`  warning: that text looks like a prompt injection (score ${rec.injection.score.toFixed(2)}: ${cleanForDisplay(rec.injection.reasons.join("; "), 300)})`);
   return lines;
@@ -63,7 +71,7 @@ export async function pendingCommand(dir: string, io: CliIO, json = false): Prom
   const answered = new Set<string>();
   for (const r of recs) if (await store.getAnswer(r.id)) answered.add(r.id);
   if (json) {
-    io.out(JSON.stringify(recs.map((r) => ({ id: r.id, tool: r.tool, summary: r.summary, server: r.agent, session: r.requester, createdAt: r.createdAt, tainted: r.tainted, injection: r.injection, approved: answered.has(r.id) })), null, 2));
+    io.out(JSON.stringify(recs.map((r) => ({ id: r.id, tool: r.tool, arguments: fullArgs(r.args), server: r.agent, session: r.requester, createdAt: r.createdAt, tainted: r.tainted, injection: r.injection, approved: answered.has(r.id) })), null, 2));
     return 0;
   }
   if (!recs.length) { io.out("Nothing is waiting for approval."); return 0; }
@@ -83,8 +91,17 @@ async function load(dir: string, id: string, io: CliIO): Promise<{ store: FileAp
   return { store, key, rec };
 }
 
+/** Prints one waiting request with every argument in full (redacted the same way as the card). */
+export async function showCommand(dir: string, id: string, io: CliIO): Promise<number> {
+  const l = await load(dir, id, io);
+  if (!l) return 1;
+  io.out(describe(l.rec, !!(await l.store.getAnswer(l.rec.id)), true).join("\n"));
+  return 0;
+}
+
 async function confirm(io: CliIO, rec: ApprovalRecord, word: "yes" | "no", verb: string): Promise<boolean> {
-  io.out(describe(rec, false).join("\n"));
+  // The person always sees the whole call, never a shortened card, before answering.
+  io.out(describe(rec, false, true).join("\n"));
   const a = await io.ask(`\nType ${word} to ${verb} this exact call: `);
   if (a === null) {
     io.err(`This command needs a terminal so that a person sees the request before it is ${verb === "approve" ? "approved" : "declined"}. Run it yourself in a terminal window.`);

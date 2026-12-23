@@ -4,6 +4,12 @@
 // a reader never sees half a file and two writers never lose each other's changes.
 //
 // Good for one machine and a handful of processes. For servers, use the Postgres store.
+//
+// Trust boundary: any process running as the same user can read the key and write this file. The folder, the key
+// and the file must belong to the current user and be closed to everyone else, or they are refused.
+//
+// Once a request is finished (executed, denied, expired, failed, unknown) its arguments, result and card text are
+// removed from the file. Only waiting and running requests keep their exact arguments, because those are what run.
 import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -29,11 +35,29 @@ const clone = <T>(v: T): T => structuredClone(v);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const own = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
 
-/** Makes the folder (0700) if it is missing. */
+/** Refuses a file or folder that another user owns, or that other users can read or write. */
+export function checkPrivate(path: string, st: { uid: number; mode: number }, what: string): void {
+  if (process.platform === "win32") return;
+  const uid = process.getuid?.();
+  if (uid !== undefined && st.uid !== uid) throw new Error(`taintwall: ${path} belongs to another user; use a ${what} of your own`);
+  if ((st.mode & 0o077) !== 0) throw new Error(`taintwall: other users can open ${path}; run chmod ${what === "folder" ? "700" : "600"} on it`);
+}
+
+/** Makes the folder (0700) if it is missing, and refuses one that is not private to this user. */
 export function ensurePrivateDir(dir: string): void {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const st = lstatSync(dir);
   if (!st.isDirectory()) throw new Error(`taintwall: ${dir} is not a folder`);
+  checkPrivate(dir, st, "folder");
+}
+
+const TERMINAL: ApprovalStatus[] = ["executed", "denied", "expired", "failed", "unknown"];
+/** A finished request keeps no arguments, result or card text on disk. */
+function scrub(r: ApprovalRecord): void {
+  if (!TERMINAL.includes(r.status)) return;
+  r.args = null;
+  r.result = null;
+  r.summary = r.tool;
 }
 
 /** Writes a file in one step: a temporary file (0600) is written, flushed and renamed over the target. */
@@ -70,7 +94,7 @@ export function loadOrCreateKey(dir: string): string {
   }
   const st = lstatSync(path);
   if (!st.isFile()) throw new Error(`taintwall: ${path} is not a plain file`);
-  if (process.platform !== "win32" && (st.mode & 0o077) !== 0) throw new Error(`taintwall: ${path} can be read by other users; run chmod 600 on it`);
+  checkPrivate(path, st, "file");
   const key = readFileSync(path, "utf8").trim();
   if (!/^[0-9a-f]{64}$/.test(key)) throw new Error(`taintwall: ${path} is not a valid key file; delete it to make a new one (waiting approvals will stop working)`);
   return key;
@@ -91,6 +115,7 @@ export class FileApprovalStore implements ApprovalStore {
     try {
       const st = lstatSync(this.path);
       if (!st.isFile()) throw new Error(`taintwall: ${this.path} is not a plain file`);
+      checkPrivate(this.path, st, "file");
       text = readFileSync(this.path, "utf8");
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, records: {}, answers: {} };
@@ -104,34 +129,55 @@ export class FileApprovalStore implements ApprovalStore {
     return d;
   }
 
-  private async lock(): Promise<() => void> {
+  /** True while the lock file still holds our token. */
+  private holds(token: string): boolean {
+    try { return readFileSync(this.lockPath, "utf8") === token; } catch { return false; }
+  }
+
+  /** Takes the lock. The lock file holds a random token, so a process only ever removes its own lock. A lock left
+   *  by a process that died is taken over by renaming it aside first: only one process can move it, and if what it
+   *  moved turns out to be fresh, it is put back. */
+  private async lock(): Promise<{ token: string; release: () => void }> {
+    const token = randomBytes(16).toString("hex");
     const start = Date.now();
     for (;;) {
       try {
         const fd = openSync(this.lockPath, "wx", 0o600);
-        try { writeSync(fd, String(process.pid)); } finally { closeSync(fd); }
-        return () => { try { unlinkSync(this.lockPath); } catch { /* already gone */ } };
+        try { writeSync(fd, token); fsyncSync(fd); } finally { closeSync(fd); }
+        return { token, release: () => { if (this.holds(token)) { try { unlinkSync(this.lockPath); } catch { /* gone */ } } } };
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-        // A lock left behind by a process that died is taken over after a while.
-        try { if (Date.now() - statSync(this.lockPath).mtimeMs > LOCK_STALE_MS) { unlinkSync(this.lockPath); continue; } } catch { continue; }
+        try {
+          if (Date.now() - statSync(this.lockPath).mtimeMs > LOCK_STALE_MS) {
+            const aside = `${this.lockPath}.${randomBytes(6).toString("hex")}.stale`;
+            renameSync(this.lockPath, aside);
+            if (Date.now() - statSync(aside).mtimeMs <= LOCK_STALE_MS) { try { linkSync(aside, this.lockPath); } catch { /* a new lock is already there */ } }
+            unlinkSync(aside);
+            continue;
+          }
+        } catch { continue; }
         if (Date.now() - start > LOCK_WAIT_MS) throw new Error(`taintwall: ${this.lockPath} is held by another process`);
         await sleep(10 + Math.random() * 30);
       }
     }
   }
 
-  /** Reads, changes and writes the file under the lock. */
+  /** Reads, changes and writes the file under the lock. If the lock was lost on the way (taken over as stale), the
+   *  change is thrown away and done again, so two writers never both win. */
   private async change<T>(fn: (d: FileData) => T): Promise<T> {
-    const release = await this.lock();
-    try {
-      const d = this.read();
-      const out = fn(d);
-      this.prune(d);
-      writeFileAtomic(this.path, JSON.stringify(d));
-      return out;
-    } finally {
-      release();
+    for (let attempt = 0; ; attempt++) {
+      const { token, release } = await this.lock();
+      try {
+        const d = this.read();
+        const out = fn(d);
+        for (const r of Object.values(d.records)) scrub(r);
+        this.prune(d);
+        if (!this.holds(token)) { if (attempt < 5) continue; throw new Error(`taintwall: lost the lock on ${this.lockPath}`); }
+        writeFileAtomic(this.path, JSON.stringify(d));
+        return out;
+      } finally {
+        release();
+      }
     }
   }
 

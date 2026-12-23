@@ -4,13 +4,16 @@
 
 - **MCP proxy** (`taintwall-mcp`, a new bin): put the guard in front of any stdio MCP server, for Claude Desktop,
   Claude Code, Cursor or any MCP client, without writing code. Every message passes through unchanged except
-  `tools/call`, which goes through the guard; results are checked for taint and redacted (text only, binary data is
-  left alone). The config is the library's own policy, budget, rate limit and path options as JSON (or a `.js` config
-  for functions). Tools you don't list run as `write` and count as outside text. A call that needs a person returns
+  `tools/call`, which goes through the guard. Results are checked for taint and redacted (text only; binary data is
+  left alone). `resources/read` and `prompts/get` answers count as outside text too. Anything that only looks like a
+  tool call (wrong case, no id, a repeated key, a nested batch) is refused, and MCP tasks aren't passed on yet. The
+  config is the library's own policy, budget, rate limit and path options as JSON (or a `.js` config for functions).
+  Tools you don't list are `critical` and count as outside text. Every argument gets its own line on the approval
+  card, and `taintwall-mcp show <id>` prints the full call. A call that needs a person returns
   an error result with the approval id; `npx taintwall-mcp approve <id>` (in a terminal) approves it, and the
   identical retry runs once. `deny` and `pending` too. Clients that support MCP elicitation are asked in the client.
-  Approvals persist in a private file store (`~/.taintwall`, 0600, atomic writes) and stay bound to the exact tool and
-  arguments. No new runtime dependency. Docs: [docs/mcp-proxy.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md).
+  Approvals persist in a private file store (`~/.taintwall`, 0600, owner checked, atomic writes, a token lock) and stay
+  bound to the exact tool and arguments. Finished requests keep no arguments on disk. No new runtime dependency. Docs: [docs/mcp-proxy.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md).
 
 ## 0.2.1 (2026-12-23)
 

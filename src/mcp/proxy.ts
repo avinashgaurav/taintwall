@@ -1,6 +1,9 @@
 // The MCP proxy: sits between an MCP client (Claude Desktop, Claude Code, Cursor) and one MCP server that speaks
-// stdio. Every message passes through unchanged, except tools/call: each one goes through the guard first, and its
-// result is recorded (taint) and redacted on the way back.
+// stdio. Messages pass through unchanged, except:
+//   - tools/call: each one goes through the guard first; its result is recorded (taint) and redacted on the way back.
+//   - resources/read and prompts/get answers: they count as outside text (taint) and are redacted.
+//   - MCP tasks: not passed on yet (a task would run a tool and hand back its result outside the guard).
+//   - anything that could be read as a tools/call by a looser parser is refused, never passed on (fail closed).
 //
 //   client  <-- stdin/stdout -->  taintwall-mcp  <-- child stdin/stdout -->  MCP server
 //
@@ -11,13 +14,20 @@ import { basename, isAbsolute } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { hmacApprover, signAnswerHmac, type ApprovalAnswer } from "../approvals.js";
 import { createGuard, type Guard } from "../guard.js";
-import { redactDeep, redactText, MAX_REDACT_LEN } from "../redact.js";
+import { Policy } from "../policy.js";
+import { redactDeep, redactText } from "../redact.js";
 import { FileApprovalStore, loadOrCreateKey } from "../stores/file.js";
 import type { ApprovalRecord } from "../stores/types.js";
 import type { AuditEvent, Run, ToolCall } from "../types.js";
 import { randomId } from "../util.js";
 import { PROXY_DEFAULT_BUDGET, toPolicy, type ProxyConfig } from "./config.js";
-import { idKey, isObject, isNotification, isRequest, isResponse, parseLine, readLines, type JsonRpcId, type JsonRpcMessage } from "./jsonrpc.js";
+import { argsCard, cleanForDisplay, redactLong } from "./display.js";
+import {
+  caseVariantKey, duplicateKey, hasUnsafeInteger, idFromHead, idKey, isObject, isNotification, isRequest, isResponse,
+  MAX_LINE_BYTES, parseLine, readLines, validId, type JsonRpcId, type JsonRpcMessage,
+} from "./jsonrpc.js";
+
+export { cleanForDisplay } from "./display.js";
 
 export interface ProxyOptions {
   config: ProxyConfig;
@@ -31,6 +41,8 @@ export interface ProxyOptions {
   stdout?: Writable;
   log?: (msg: string) => void;
   env?: NodeJS.ProcessEnv;
+  /** Longest message accepted either way. Default 64 MB. */
+  maxLineBytes?: number;
 }
 
 /** A JSON-RPC error from the MCP server, kept so the client sees the server's own code. */
@@ -38,31 +50,18 @@ class RpcError extends Error {
   constructor(readonly code: number, message: string, readonly data?: unknown) { super(message); }
 }
 
+interface CallState { upstreamId: string | null; cancelled: boolean; abort: AbortController }
+
 const ELICIT_TIMEOUT_MS = 10 * 60_000;
-const SUMMARY_SHOWN = 300;
-
-/** Removes control characters (terminal escapes) and cuts the text. */
-export function cleanForDisplay(text: string, max = SUMMARY_SHOWN): string {
-  // eslint-disable-next-line no-control-regex
-  // Newlines too: a value must not be able to draw a fake line ("Approval id: ...") on the card.
-  const s = String(text ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, " ");
-  return s.length <= max ? s : `${s.slice(0, max)} [+${s.length - max} more characters]`;
-}
-
-/** Redacts a long text in pieces cut at line ends, so nothing is cut off (redactText alone stops at 100,000). */
-function redactLong(s: string): string {
-  if (s.length <= MAX_REDACT_LEN) return redactText(s).text;
-  const out: string[] = [];
-  let i = 0;
-  const piece = MAX_REDACT_LEN - 10_000;
-  while (i < s.length) {
-    let end = Math.min(s.length, i + piece);
-    if (end < s.length) { const nl = s.lastIndexOf("\n", end); if (nl > i + piece / 2) end = nl + 1; }
-    out.push(redactText(s.slice(i, end)).text);
-    i = end;
-  }
-  return out.join("");
-}
+/** Tool names the proxy accepts (the MCP spec's recommended characters, plus ":" and "/"). */
+export const TOOL_NAME = /^[\w.\-:/]{1,128}$/;
+/** Most tools/call requests in progress or waiting at once. */
+const MAX_CALLS = 64;
+/** Most other client requests remembered while waiting for the server's answer. */
+const MAX_TRACKED = 10_000;
+const TOP_KEYS = ["jsonrpc", "id", "method", "params", "result", "error"] as const;
+const CALL_PARAM_KEYS = ["name", "arguments", "task", "_meta"] as const;
+const BINARY_KEYS = new Set(["type", "data", "blob", "uri", "mimeType", "_meta", "annotations"]);
 
 /** Redacts an MCP tool result: text, resource text and structured content. Binary data (images, audio, blobs) and
  *  URIs are left alone, so they still work. */
@@ -78,13 +77,26 @@ export function redactToolResult(result: unknown): unknown {
 }
 
 function redactContent(item: unknown): unknown {
-  if (!isObject(item)) return redactDeep(item);
+  if (Array.isArray(item)) return item.map(redactContent);
+  if (!isObject(item)) return typeof item === "string" ? redactLong(item) : redactDeep(item);
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(item)) {
-    if (k === "type" || k === "data" || k === "blob" || k === "uri" || k === "mimeType" || k === "_meta" || k === "annotations") out[k] = v;
+    if (BINARY_KEYS.has(k)) out[k] = v;
     else if (k === "text" && typeof v === "string") out[k] = redactLong(v);
-    else if (k === "resource" && isObject(v)) out[k] = redactContent(v);
+    else if ((k === "resource" || k === "content") && (isObject(v) || Array.isArray(v))) out[k] = redactContent(v);
     else out[k] = redactDeep(v);
+  }
+  return out;
+}
+
+/** Redacts a resources/read or prompts/get answer the same way as a tool result. */
+function redactReadResult(method: string, result: unknown): unknown {
+  if (!isObject(result)) return redactDeep(result);
+  const out: Record<string, unknown> = { ...result };
+  if (method === "resources/read" && Array.isArray(result.contents)) out.contents = result.contents.map(redactContent);
+  if (method === "prompts/get") {
+    if (Array.isArray(result.messages)) out.messages = result.messages.map(redactContent);
+    if (typeof result.description === "string") out.description = redactText(result.description).text;
   }
   return out;
 }
@@ -105,17 +117,22 @@ export class McpProxy {
   private readonly child: ChildProcess;
   private readonly out: Writable;
   private readonly log: (msg: string) => void;
+  /** Records taint from resources/read and prompts/get answers. */
+  private readonly readTaint: Policy;
   private seq = 0;
   /** Prefix of every id the proxy itself sends (to the server or the client). Random per session, so it never
    *  matches an id the client or the server chose. */
   private readonly idPrefix = `taintwall-${randomId(6).replace(/[^A-Za-z0-9]/g, "x")}-`;
   /** Requests the proxy sent to the server (tools/call it let through), by our own id. */
   private readonly upstream = new Map<string, { resolve: (r: unknown) => void; reject: (e: Error) => void }>();
-  /** Requests the proxy sent to the client (elicitation), by our own id. */
+  /** Requests the proxy sent to the client (elicitation), by id key. */
   private readonly toClient = new Map<string, (m: JsonRpcMessage) => void>();
-  /** Client tools/call requests in progress: client id -> our upstream id once sent, and whether it was cancelled. */
-  private readonly calls = new Map<string, { upstreamId: string | null; cancelled: boolean }>();
-  private queue: Promise<void> = Promise.resolve();
+  /** Client tools/call requests in progress, by client id key. */
+  private readonly calls = new Map<string, CallState>();
+  /** Other client requests waiting for the server's answer: id key -> method. */
+  private readonly clientRequests = new Map<string, string>();
+  /** The guard's decision and the tool's run happen one call at a time. A person's answer is waited for outside it. */
+  private queue: Promise<unknown> = Promise.resolve();
   private clientCanElicit = false;
   private active = 0;
   private exiting = false;
@@ -129,8 +146,10 @@ export class McpProxy {
     this.key = loadOrCreateKey(opts.dir);
     this.store = new FileApprovalStore(opts.dir);
     const ttlMs = c.approvals?.ttlMs ?? 30 * 60_000;
+    const policy = toPolicy(c.policy);
+    this.readTaint = new Policy({ isTaintSource: () => true, ...(policy.maxOutsidePieces !== undefined ? { maxOutsidePieces: policy.maxOutsidePieces } : {}) });
     this.guard = createGuard({
-      policy: toPolicy(c.policy),
+      policy,
       stores: { approvals: this.store },
       approvals: {
         approver: hmacApprover(this.key),
@@ -151,10 +170,11 @@ export class McpProxy {
       audit: { write: (e: AuditEvent) => this.audit(e) },
       onBudgetExceeded: (_r, reason) => this.log(`budget: ${reason}`),
     });
-    this.run = this.guard.startRun({ requester: `session-${randomId(6)}`, agent: c.name ? redactText(c.name).text.slice(0, 80) : serverName(opts.command, opts.args) });
+    this.run = this.guard.startRun({ requester: `session-${randomId(6)}`, agent: c.name ? redactText(cleanForDisplay(c.name, 80)).text : serverName(opts.command, opts.args) });
     this.done = new Promise((r) => { this.finish = r; });
 
-    this.child = spawn(opts.command, opts.args, { stdio: ["pipe", "pipe", "inherit"], env: opts.env ?? process.env, shell: process.platform === "win32" });
+    // No shell, on any platform: the arguments go to the program exactly as given.
+    this.child = spawn(opts.command, opts.args, { stdio: ["pipe", "pipe", "inherit"], env: opts.env ?? process.env });
     this.child.on("error", (e) => {
       this.log(`could not start the MCP server: ${(e as NodeJS.ErrnoException).code ?? e.message}`);
       void this.shutdown(127);
@@ -166,22 +186,27 @@ export class McpProxy {
     });
     this.child.stdin!.on("error", () => { /* the server went away; its exit is handled above */ });
     this.out.on("error", () => { void this.stopChild(); });
-    readLines(this.child.stdout!, (line) => this.fromServer(line), (n) => this.log(`dropped a message from the server: ${n} bytes is over the limit`));
+    const max = opts.maxLineBytes ?? MAX_LINE_BYTES;
+    readLines(this.child.stdout!, (line) => this.fromServer(line), (n, head) => this.serverTooLong(n, head), max);
     const input = opts.stdin ?? process.stdin;
-    readLines(input, (line) => this.fromClient(line), (n) => {
+    readLines(input, (line) => this.fromClient(line), (n, head) => {
       this.log(`dropped a message from the client: ${n} bytes is over the limit`);
-      this.send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "taintwall-mcp: message too large" } });
+      const id = idFromHead(head);
+      this.rpcError(validId(id) ? id : null, -32600, "taintwall-mcp: message too large");
+    }, max);
+    input.on("end", () => {
+      for (const s of this.calls.values()) s.abort.abort();
+      void this.stopChild();
     });
-    input.on("end", () => { void this.stopChild(); });
     this.log(`session ${this.run.requester} started for ${this.run.agent}`);
   }
 
   private audit(e: AuditEvent) {
     // Never the arguments or the result: only what happened.
-    const bits = [`${e.outcome}`, `tool=${e.tool}`];
+    const bits = [`${e.outcome}`, `tool=${cleanForDisplay(e.tool, 128)}`];
     if (e.level) bits.push(`level=${e.level}`);
     if (e.approvalId) bits.push(`approval=${e.approvalId}`);
-    if (e.reason && e.outcome !== "allowed") bits.push(`reason=${JSON.stringify(e.reason.slice(0, 200))}`);
+    if (e.reason && e.outcome !== "allowed") bits.push(`reason=${JSON.stringify(cleanForDisplay(e.reason, 200))}`);
     this.log(bits.join(" "));
   }
 
@@ -190,6 +215,8 @@ export class McpProxy {
   private send(msg: unknown) { this.writeLine(JSON.stringify(msg)); }
   private writeLine(line: string) { if (!this.out.writableEnded) this.out.write(`${line}\n`); }
   private toServer(line: string) { if (this.child.stdin && !this.child.stdin.destroyed) this.child.stdin.write(`${line}\n`); }
+  /** An error for the client that does not touch the calls in progress. */
+  private rpcError(id: JsonRpcId, code: number, message: string) { this.send({ jsonrpc: "2.0", id, error: { code, message } }); }
 
   private reply(id: JsonRpcId | undefined, result: unknown) {
     const k = idKey(id);
@@ -213,21 +240,56 @@ export class McpProxy {
     const parsed = parseLine(line);
     if (parsed === undefined) {
       this.log("the client sent a line that is not JSON; answered with a parse error");
-      this.send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+      this.rpcError(null, -32700, "Parse error");
       return;
     }
-    // A batch (older MCP versions) is split; its answers come back one by one.
+    const dup = duplicateKey(line);
+    if (dup !== null) {
+      this.log("refused a client message with a key that appears twice");
+      this.rpcError(isObject(parsed) && validId(parsed.id) ? parsed.id : null, -32600, `taintwall-mcp: the key ${JSON.stringify(cleanForDisplay(dup, 40))} appears twice; the message was not passed on`);
+      return;
+    }
+    // A batch (older MCP versions) is split; its answers come back one by one. Only plain objects are allowed in it.
     if (Array.isArray(parsed)) {
-      if (!parsed.some((m) => isObject(m) && m.method === "tools/call") && !parsed.some((m) => isObject(m) && this.toClient.has(idKey(m.id)))) { this.toServer(line); return; }
+      if (!parsed.length || !parsed.every(isObject)) { this.rpcError(null, -32600, "taintwall-mcp: a batch must hold only request objects; it was not passed on"); return; }
       for (const m of parsed) this.clientMessage(m, JSON.stringify(m));
       return;
     }
     this.clientMessage(parsed, line);
   }
 
+  /** `line` is what gets passed on. It is the client's own text (after the checks above, so a looser parser on the
+   *  server reads the same message we checked), which keeps large numbers in passed-on messages exact. */
   private clientMessage(m: unknown, line: string) {
-    if (!isObject(m)) { this.toServer(line); return; }
+    if (!isObject(m)) { this.rpcError(null, -32600, "taintwall-mcp: a message must be a JSON object"); return; }
     const msg = m as JsonRpcMessage;
+    const idOrNull = validId(msg.id) ? msg.id : null;
+    const variant = caseVariantKey(m, TOP_KEYS);
+    if (variant !== null) {
+      this.log("refused a client message with a key in the wrong case");
+      this.rpcError(idOrNull, -32600, `taintwall-mcp: the key ${JSON.stringify(cleanForDisplay(variant, 40))} must be spelled in lower case; the message was not passed on`);
+      return;
+    }
+    if (msg.method !== undefined && typeof msg.method !== "string") { this.rpcError(idOrNull, -32600, "taintwall-mcp: method must be text"); return; }
+    const folded = (msg.method ?? "").toLowerCase();
+    if (folded.startsWith("tasks/")) {
+      this.log("refused an MCP tasks request (not supported yet)");
+      if (idOrNull !== null) this.rpcError(idOrNull, -32601, "taintwall-mcp does not pass on MCP tasks yet");
+      return;
+    }
+    if (folded === "tools/call") {
+      // Only an exact, well-formed request is checked and run. Anything else that looks like one is refused.
+      if (msg.method !== "tools/call" || idOrNull === null) {
+        this.log("refused a malformed tools/call (wrong case, or no usable id)");
+        this.rpcError(idOrNull, -32600, "taintwall-mcp: tools/call must be a request with method \"tools/call\" and a text or number id; it was not passed on");
+        return;
+      }
+      if (!isObject(msg.params)) { this.rpcError(idOrNull, -32602, "taintwall-mcp: tools/call needs params"); return; }
+      const pv = caseVariantKey(msg.params, CALL_PARAM_KEYS);
+      if (pv !== null) { this.rpcError(idOrNull, -32600, `taintwall-mcp: the key ${JSON.stringify(cleanForDisplay(pv, 40))} must be spelled in lower case; the call was not passed on`); return; }
+      this.enqueue(msg);
+      return;
+    }
     if (isResponse(msg)) {
       const k = idKey(msg.id);
       const waiting = this.toClient.get(k);
@@ -235,67 +297,78 @@ export class McpProxy {
       this.toServer(line);
       return;
     }
-    if (isRequest(msg) && msg.method === "initialize") {
-      this.clientCanElicit = isObject(msg.params?.capabilities?.elicitation);
+    if (isRequest(msg)) {
+      if (msg.method === "initialize") this.clientCanElicit = isObject(msg.params?.capabilities?.elicitation);
+      if (this.clientRequests.size >= MAX_TRACKED) this.clientRequests.delete(this.clientRequests.keys().next().value!);
+      this.clientRequests.set(idKey(msg.id), msg.method!);
       this.toServer(line);
       return;
     }
-    if (isRequest(msg) && msg.method === "tools/call") { this.enqueue(msg); return; }
     if (isNotification(msg) && msg.method === "notifications/cancelled") {
       const target = this.calls.get(idKey(msg.params?.requestId));
       if (target) {
         target.cancelled = true;
-        if (target.upstreamId) this.send2server({ jsonrpc: "2.0", method: "notifications/cancelled", params: { ...msg.params, requestId: target.upstreamId } });
+        target.abort.abort();
+        if (target.upstreamId) this.toServer(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { ...msg.params, requestId: target.upstreamId } }));
         return;
       }
     }
     this.toServer(line);
   }
 
-  private send2server(msg: unknown) { this.toServer(JSON.stringify(msg)); }
-
-  /** tools/call requests are handled one at a time, approvals included, so a call is never checked before an
-   *  earlier call's result has tainted the session. */
   private enqueue(msg: JsonRpcMessage) {
     const k = idKey(msg.id);
-    this.calls.set(k, { upstreamId: null, cancelled: false });
+    if (this.calls.has(k)) { this.rpcError(msg.id!, -32600, "taintwall-mcp: this request id is already in use by a call in progress"); return; }
+    if (this.calls.size >= MAX_CALLS) { this.rpcError(msg.id!, -32000, `taintwall-mcp: ${MAX_CALLS} tool calls are already in progress; try again later`); return; }
+    this.calls.set(k, { upstreamId: null, cancelled: false, abort: new AbortController() });
     this.active++;
-    this.queue = this.queue.then(() => this.toolCall(msg)).catch((e) => {
-      this.log(`internal error on tools/call: ${(e as Error)?.message ?? e}`);
+    this.toolCall(msg).catch((e) => {
+      this.log(`internal error on tools/call: ${cleanForDisplay((e as Error)?.message ?? String(e), 200)}`);
       this.replyError(msg.id, -32603, "taintwall-mcp: internal error; the call did not run");
     }).finally(() => { this.active--; });
+  }
+
+  /** Runs fn after everything queued before it. */
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(fn, fn);
+    this.queue = next.catch(() => {});
+    return next;
   }
 
   // ---------- tools/call ----------
 
   private async toolCall(msg: JsonRpcMessage) {
     const id = msg.id!;
-    const state = this.calls.get(idKey(id));
-    if (!state || state.cancelled) { this.calls.delete(idKey(id)); return; }
-    if (this.exiting) { this.replyError(id, -32000, "taintwall-mcp: the MCP server has exited"); return; }
-    const params = isObject(msg.params) ? msg.params : {};
+    const state = this.calls.get(idKey(id))!;
+    const params = msg.params as Record<string, any>;
     const name = params.name;
-    if (typeof name !== "string" || !name) { this.replyError(id, -32602, "tools/call needs a tool name"); return; }
+    if (typeof name !== "string" || !TOOL_NAME.test(name)) { this.replyError(id, -32602, "taintwall-mcp: the tool name must be 1 to 128 letters, digits or _ . - : /"); return; }
     const args = params.arguments === undefined ? {} : params.arguments;
+    if (hasUnsafeInteger(args)) { this.replyError(id, -32602, "taintwall-mcp: a number in the arguments is too large to pass on exactly; send it as text"); return; }
     const call: ToolCall = { tool: name, args };
     let rpcErr: RpcError | null = null;
     const exec = async (a: unknown, signal: AbortSignal) => {
       try { return await this.callServer(params, name, a, signal, state); } catch (e) { if (e instanceof RpcError) rpcErr = e; throw e; }
     };
-    const r = await this.guard.call(this.run, call, exec);
+    const r = await this.serial(async () => (state.cancelled || this.exiting ? null : this.guard.call(this.run, call, exec)));
+    if (r === null) {
+      if (state.cancelled) this.calls.delete(idKey(id));
+      else this.replyError(id, -32000, "taintwall-mcp: the MCP server has exited");
+      return;
+    }
     switch (r.status) {
       case "ok":
         this.reply(id, this.redact(r.output));
         return;
       case "blocked":
         this.log(`blocked ${name}: ${r.code}`);
-        this.reply(id, textResult(`taintwall blocked this call: ${r.reason}. Tell the user why. Do not try to do it another way.`));
+        this.reply(id, textResult(`taintwall blocked this call: ${cleanForDisplay(r.reason, 500)}. Tell the user why. Do not try to do it another way.`));
         return;
       case "error":
         this.sendError(id, rpcErr, r.error);
         return;
       case "needs_approval":
-        await this.needsApproval(id, params, r.approvalId, r.reason);
+        await this.needsApproval(id, params, r.approvalId, r.reason, state);
         return;
     }
   }
@@ -308,17 +381,20 @@ export class McpProxy {
     else this.reply(id, textResult(`The tool did not finish: ${msg}`));
   }
 
-  /** Sends one tools/call to the server under our own id and waits for its answer. */
-  private callServer(params: Record<string, any>, name: string, args: unknown, signal: AbortSignal, state?: { upstreamId: string | null; cancelled: boolean }): Promise<unknown> {
+  /** Sends one tools/call to the server under our own id and waits for its answer. A task request (params.task) is
+   *  dropped: the call runs normally, so its result comes back through the guard. */
+  private callServer(params: Record<string, any>, name: string, args: unknown, signal: AbortSignal, state?: CallState): Promise<unknown> {
     if (state?.cancelled) return Promise.reject(new Error("cancelled by the client"));
     if (this.exiting) return Promise.reject(new Error("the MCP server has exited"));
     const uid = `${this.idPrefix}${++this.seq}`;
     if (state) state.upstreamId = uid;
+    const { task: _task, ...rest } = params;
+    void _task;
     return new Promise((resolve, reject) => {
       const onAbort = () => {
         if (!this.upstream.has(uid)) return;
         this.upstream.delete(uid);
-        this.send2server({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: uid, reason: "taintwall: timed out or stopped" } });
+        this.toServer(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: uid, reason: "taintwall: timed out or stopped" } }));
         reject(signal.reason instanceof Error ? signal.reason : new Error("stopped"));
       };
       this.upstream.set(uid, {
@@ -326,28 +402,31 @@ export class McpProxy {
         reject: (e) => { signal.removeEventListener("abort", onAbort); reject(e); },
       });
       signal.addEventListener("abort", onAbort, { once: true });
-      this.send2server({ jsonrpc: "2.0", id: uid, method: "tools/call", params: { ...params, name, arguments: args } });
+      this.toServer(JSON.stringify({ jsonrpc: "2.0", id: uid, method: "tools/call", params: { ...rest, name, arguments: args } }));
     });
   }
 
   // ---------- approvals ----------
 
-  private async needsApproval(id: JsonRpcId, params: Record<string, any>, approvalId: string, reason: string) {
+  private async needsApproval(id: JsonRpcId, params: Record<string, any>, approvalId: string, reason: string, state: CallState) {
     const rec = await this.store.get(approvalId);
     if (!rec) { this.reply(id, textResult("taintwall: the approval request could not be found. Try again.")); return; }
     // Approved in the terminal: run the stored call once.
     const answer = await this.store.getAnswer(approvalId);
-    if (answer?.approve) { await this.runApproved(id, params, rec, answer); return; }
-    if (this.clientCanElicit && this.opts.config.approvals?.elicitation !== false) {
-      const choice = await this.elicit(rec, reason);
+    if (answer?.approve) { await this.serial(() => this.runApproved(id, params, rec, answer, state)); return; }
+    const card = argsCard(rec.args);
+    // A card with anything cut short is never approved in the client: the person must see the whole call first.
+    if (this.clientCanElicit && this.opts.config.approvals?.elicitation !== false && !card.truncated) {
+      const choice = await this.elicit(rec, reason, card.lines, state.abort.signal);
+      if (state.cancelled) { this.calls.delete(idKey(id)); return; }
       if (choice !== null) {
         const a = { approvalId: rec.id, callHash: rec.callHash, approve: choice, approver: "mcp-client", at: Date.now() };
-        await this.runApproved(id, params, rec, { ...a, proof: signAnswerHmac(a, this.key) });
+        await this.serial(() => this.runApproved(id, params, rec, { ...a, proof: signAnswerHmac(a, this.key) }, state));
         return;
       }
     }
-    this.log(`waiting for approval ${rec.id} (${rec.tool})`);
-    this.reply(id, textResult(this.pendingText(rec, reason)));
+    this.log(`waiting for approval ${rec.id} (${cleanForDisplay(rec.tool, 128)})`);
+    this.reply(id, textResult(this.pendingText(rec, reason, card)));
   }
 
   private cmd(sub: string, approvalId?: string): string {
@@ -356,18 +435,19 @@ export class McpProxy {
   }
 
   /** What the model sees when a call waits for a person: what, why, and the exact commands. */
-  pendingText(rec: ApprovalRecord, reason: string): string {
+  pendingText(rec: ApprovalRecord, reason: string, card = argsCard(rec.args)): string {
     const lines = [
       "taintwall: this action needs a person's approval before it can run. It did not run.",
       "",
-      `Tool: ${rec.tool}`,
-      `Arguments: ${cleanForDisplay(rec.summary.startsWith(`${rec.tool} `) ? rec.summary.slice(rec.tool.length + 1) : rec.summary)}`,
-      `Why: ${reason}`,
+      `Tool: ${cleanForDisplay(rec.tool, 128)}`,
+      "Arguments:",
+      ...card.lines.map((l) => `  ${l}`),
+      `Why: ${cleanForDisplay(reason, 300)}`,
     ];
     if (rec.injection && rec.injection.score > 0) lines.push(`Warning: text this session read looks like a prompt injection (score ${rec.injection.score.toFixed(2)}: ${cleanForDisplay(rec.injection.reasons.join("; "), 200)})`);
+    lines.push(`Approval id: ${rec.id}`, "");
+    if (card.truncated) lines.push("Some arguments are cut short here. The user can see the full call with:", `  ${this.cmd("show", rec.id)}`);
     lines.push(
-      `Approval id: ${rec.id}`,
-      "",
       "Ask the user to approve it in a terminal:",
       `  ${this.cmd("approve", rec.id)}`,
       "or to decline it:",
@@ -382,20 +462,19 @@ export class McpProxy {
 
   /** Runs (or declines) a waiting request with a signed answer, through the library's decide(): the answer must match
    *  the exact stored call, and the request moves on in one step, so it runs at most once. */
-  private async runApproved(id: JsonRpcId, params: Record<string, any>, rec: ApprovalRecord, answer: ApprovalAnswer) {
+  private async runApproved(id: JsonRpcId, params: Record<string, any>, rec: ApprovalRecord, answer: ApprovalAnswer, state: CallState) {
     let rpcErr: RpcError | null = null;
-    const state = this.calls.get(idKey(id));
     const d = await this.guard.decide(answer, (tool) => tool !== rec.tool ? undefined : async (args: unknown, ctx: { signal?: AbortSignal }) => {
       try { return await this.callServer(params, tool, args, ctx.signal ?? new AbortController().signal, state); } catch (e) { if (e instanceof RpcError) rpcErr = e; throw e; }
     }, { taint: this.run.taint });
     await this.store.deleteAnswer(rec.id).catch(() => {});
     if (d.ok && d.status === "executed") {
-      this.log(`ran approved call ${rec.id} (${rec.tool})`);
+      this.log(`ran approved call ${rec.id} (${cleanForDisplay(rec.tool, 128)})`);
       this.reply(id, this.redact(d.result));
       return;
     }
     if (d.ok && d.status === "denied") {
-      this.log(`declined ${rec.id} (${rec.tool})`);
+      this.log(`declined ${rec.id} (${cleanForDisplay(rec.tool, 128)})`);
       this.reply(id, textResult("taintwall: the person declined this action. It did not run. Do not try to do it another way."));
       return;
     }
@@ -404,32 +483,42 @@ export class McpProxy {
     this.reply(id, textResult(`taintwall: the approval could not be used: ${"error" in d ? d.error : "unknown problem"} Nothing was run.`));
   }
 
-  /** Asks the person in the client (MCP elicitation). True: approve. False: decline. Null: no answer, so fall back
-   *  to the terminal. */
-  private elicit(rec: ApprovalRecord, reason: string): Promise<boolean | null> {
-    const eid = `${this.idPrefix}elicit-${++this.seq}`;
+  /** Asks the person in the client (MCP elicitation). True: approve. False: decline. Null: no answer (closed, timed
+   *  out, the call was cancelled or the client went away), so fall back to the terminal. The id is fully random, so
+   *  nobody else can answer it. */
+  private elicit(rec: ApprovalRecord, reason: string, card: string[], signal: AbortSignal): Promise<boolean | null> {
+    const eid = `${this.idPrefix}e-${randomId(16)}`;
+    const k = idKey(eid);
     const message = [
-      `taintwall: an agent wants to run "${rec.tool}" and it needs your approval.`,
-      `Arguments: ${cleanForDisplay(rec.summary, 1000)}`,
-      `Why: ${reason}`,
+      `taintwall: an agent wants to run "${cleanForDisplay(rec.tool, 128)}" and it needs your approval.`,
+      "Arguments:",
+      ...card.map((l) => `  ${l}`),
+      `Why: ${cleanForDisplay(reason, 300)}`,
       ...(rec.injection && rec.injection.score > 0 ? [`Warning: text this session read looks like a prompt injection (score ${rec.injection.score.toFixed(2)}).`] : []),
       "Approve only if you asked for this.",
     ].join("\n");
     return new Promise((resolve) => {
-      const timer = setTimeout(() => { this.toClient.delete(idKey(eid)); resolve(null); }, ELICIT_TIMEOUT_MS);
+      if (signal.aborted) { resolve(null); return; }
+      const done = (v: boolean | null) => { clearTimeout(timer); signal.removeEventListener("abort", onAbort); this.toClient.delete(k); resolve(v); };
+      const onAbort = () => {
+        if (!this.toClient.has(k)) return;
+        this.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: eid, reason: "the tool call was cancelled" } });
+        done(null);
+      };
+      const timer = setTimeout(() => done(null), ELICIT_TIMEOUT_MS);
       timer.unref?.();
-      this.toClient.set(idKey(eid), (m) => {
-        clearTimeout(timer);
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.toClient.set(k, (m) => {
         const r = m.result;
-        if (!isObject(r) || m.error) { resolve(null); return; }
-        if (r.action === "decline") { resolve(false); return; }
-        if (r.action !== "accept") { resolve(null); return; }
+        if (!isObject(r) || m.error) { done(null); return; }
+        if (r.action === "decline") { done(false); return; }
+        if (r.action !== "accept") { done(null); return; }
         const v = isObject(r.content) ? r.content.approve : undefined;
-        resolve(v === true || v === "true" ? true : v === false || v === "false" ? false : null);
+        done(v === true || v === "true" ? true : v === false || v === "false" ? false : null);
       });
       this.send({
         jsonrpc: "2.0", id: eid, method: "elicitation/create",
-        params: { message, requestedSchema: { type: "object", properties: { approve: { type: "boolean", title: "Approve this action", description: `Run ${rec.tool} once with exactly these arguments` } }, required: ["approve"] } },
+        params: { message, requestedSchema: { type: "object", properties: { approve: { type: "boolean", title: "Approve this action", description: `Run ${cleanForDisplay(rec.tool, 128)} once with exactly these arguments` } }, required: ["approve"] } },
       });
     });
   }
@@ -439,15 +528,37 @@ export class McpProxy {
   private fromServer(line: string) {
     const parsed = parseLine(line);
     if (parsed === undefined) { this.log("the server sent a line that is not JSON; dropped it"); return; }
-    const ours = (m: unknown) => isObject(m) && isResponse(m as JsonRpcMessage) && typeof m.id === "string" && m.id.startsWith(this.idPrefix);
-    if (Array.isArray(parsed)) {
-      if (!parsed.some(ours)) { this.writeLine(line); return; }
-      for (const m of parsed) if (ours(m)) this.serverResponse(m as JsonRpcMessage);
-      const rest = parsed.filter((m) => !ours(m));
-      if (rest.length) this.send(rest);
+    if (Array.isArray(parsed)) { for (const m of parsed) this.serverMessage(m, JSON.stringify(m)); return; }
+    this.serverMessage(parsed, line);
+  }
+
+  private serverMessage(m: unknown, line: string) {
+    if (!isObject(m)) { this.writeLine(line); return; }
+    const msg = m as JsonRpcMessage;
+    const ours = typeof msg.id === "string" && msg.id.startsWith(this.idPrefix);
+    if (isResponse(msg)) {
+      if (ours) { this.serverResponse(msg); return; }
+      const k = idKey(msg.id);
+      const method = this.clientRequests.get(k);
+      if (method !== undefined) this.clientRequests.delete(k);
+      if (method === "initialize" && isObject(msg.result) && isObject(msg.result.capabilities) && "tasks" in msg.result.capabilities) {
+        // Tasks are not passed on yet, so the client must not be told they are there.
+        const { tasks: _t, ...caps } = msg.result.capabilities;
+        void _t;
+        this.send({ ...msg, result: { ...msg.result, capabilities: caps } });
+        return;
+      }
+      if ((method === "resources/read" || method === "prompts/get") && msg.result !== undefined) {
+        // A resource or a prompt is text from outside, like a tool result.
+        if (this.readTaint.observe(this.run, method, msg.result)) this.log(`tainted by ${method}`);
+        this.send({ ...msg, result: this.opts.config.redactOutputs === false ? msg.result : redactReadResult(method, msg.result) });
+        return;
+      }
+      this.writeLine(line);
       return;
     }
-    if (ours(parsed)) { this.serverResponse(parsed as JsonRpcMessage); return; }
+    // A request from the server that uses the proxy's own id space is dropped: it could be mistaken for ours.
+    if (ours) { this.log("dropped a server request that used the proxy's own id"); return; }
     this.writeLine(line);
   }
 
@@ -457,6 +568,15 @@ export class McpProxy {
     this.upstream.delete(String(m.id));
     if (m.error) p.reject(new RpcError(typeof m.error.code === "number" ? m.error.code : -32603, String(m.error.message ?? "error"), m.error.data));
     else p.resolve(m.result);
+  }
+
+  /** A server message too long to pass on: answer whoever was waiting for it, so nobody hangs. */
+  private serverTooLong(n: number, head: string) {
+    this.log(`dropped a message from the server: ${n} bytes is over the limit`);
+    const id = idFromHead(head);
+    if (typeof id === "string" && this.upstream.has(id)) { this.serverResponse({ id, error: { code: -32000, message: "the server's answer was too large to pass on" } }); return; }
+    const k = idKey(id);
+    if (validId(id) && this.clientRequests.has(k)) { this.clientRequests.delete(k); this.rpcError(id, -32000, "taintwall-mcp: the server's answer was too large to pass on"); }
   }
 
   // ---------- shutting down ----------
@@ -477,10 +597,9 @@ export class McpProxy {
   private async shutdown(code: number) {
     if (this.exiting) return;
     this.exiting = true;
+    for (const s of this.calls.values()) s.abort.abort();
     for (const [, p] of this.upstream) p.reject(new Error("the MCP server exited before it answered"));
     this.upstream.clear();
-    for (const [, w] of this.toClient) w({ error: { code: -32000, message: "exiting" } });
-    this.toClient.clear();
     // Let calls in progress write their answers (up to 2 seconds), then flush stdout.
     const until = Date.now() + 2000;
     while (this.active > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 10));

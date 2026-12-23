@@ -126,7 +126,8 @@ export function resolvePath(p: string, base: string): string {
 }
 
 /** Loads a config file: JSON, or a .js / .mjs module whose default export is the config. Paths in it (approvals.dir,
- *  paths.root) are relative to the config file's folder. */
+ *  paths.root) are relative to the config file's folder. A .js or .mjs config is code, and it runs: keep it where only
+ *  you can write it. */
 export async function loadConfig(file: string): Promise<{ config: ProxyConfig; base: string }> {
   const path = resolve(file);
   let raw: unknown;
@@ -147,9 +148,9 @@ export function nameMatcher(patterns: string[]): (name: string) => boolean {
   return (name) => res.some((r) => r.test(name));
 }
 
-/** Turns the proxy config's policy into the library's PolicyConfig, with the proxy's defaults:
- *  - a tool that is not listed runs as "write": it runs while the session is clean and needs approval once tainted;
- *  - a tool that is not listed is a taint source: its output counts as outside text. */
+/** Turns the proxy config's policy into the library's PolicyConfig. As in the library, a tool that is not listed is
+ *  "critical" (it always waits for a person) unless policy.defaultLevel says otherwise. The proxy adds one default:
+ *  a tool that is not listed is a taint source, so its output counts as outside text. */
 export function toPolicy(p: ProxyConfig["policy"] = {}): PolicyConfig {
   const tools: Record<string, ToolPolicy> = { ...(p.tools ?? {}) };
   const listed = (name: string) => Object.prototype.hasOwnProperty.call(tools, name);
@@ -157,7 +158,7 @@ export function toPolicy(p: ProxyConfig["policy"] = {}): PolicyConfig {
   const isTaintSource = typeof src === "function" ? src : Array.isArray(src) ? nameMatcher(src) : (name: string) => !listed(name);
   const sens = p.sensitiveWhenTainted;
   const sensitiveWhenTainted = typeof sens === "function" ? sens : Array.isArray(sens) ? ((m) => (name: string) => m(name))(nameMatcher(sens)) : undefined;
-  const out: PolicyConfig = { ...p, tools, defaultLevel: (p.defaultLevel ?? "write") as Level, isTaintSource };
+  const out: PolicyConfig = { ...p, tools, defaultLevel: (p.defaultLevel ?? "critical") as Level, isTaintSource };
   if (sensitiveWhenTainted) out.sensitiveWhenTainted = sensitiveWhenTainted; else delete out.sensitiveWhenTainted;
   return out;
 }

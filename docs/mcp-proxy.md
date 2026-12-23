@@ -2,7 +2,12 @@
 
 [Back to the README](../README.md)
 
-`taintwall-mcp` sits between an MCP client (Claude Desktop, Claude Code, Cursor) and any MCP server that runs over stdio. Every message passes through unchanged, except tool calls. Each tool call goes through the guard first: it runs, waits for a person, or is blocked. Each result is checked for outside text (taint) and redacted on the way back.
+`taintwall-mcp` sits between an MCP client (Claude Desktop, Claude Code, Cursor) and any MCP server that runs over stdio. Messages pass through unchanged, except:
+
+- **Tool calls.** Each one goes through the guard first: it runs, waits for a person, or is blocked. Each result is checked for outside text (taint) and redacted on the way back.
+- **Resource reads and prompts** (`resources/read`, `prompts/get`). Their answers count as outside text and are redacted.
+- **MCP tasks.** They aren't passed on yet. A task-style tool call runs as a normal call, so its result still comes back through the guard.
+- **Anything that only looks like a tool call** is refused, never passed on. That covers: no id or a null id, a method in the wrong case, a key in the wrong case (`METHOD`, `Name`), a key that appears twice, a nested batch, and a number too large to pass on exactly. A looser parser on the server can't read one of these as a call the guard never saw.
 
 ```
 client  <->  taintwall-mcp  <->  MCP server
@@ -85,11 +90,13 @@ What each part means (same as in the library, see [taint rules](taint-rules.md),
 - `urlArgs` and `pathArgs`: argument names that hold a web address or a file path. The proxy can't see what the user typed, so every web address in a `urlArgs` argument needs approval.
 - `isTaintSource` and `sensitiveWhenTainted`: in the library these are functions. Here they also take a list of tool names, with `*` as a wildcard, for example `"isTaintSource": ["gmail_*"]`.
 
-**Tools you don't list** run as `write` and their output counts as outside text. So they run while the session is clean, they taint it, and once it is tainted they need approval. Set `"defaultLevel": "critical"` to make every unlisted tool wait for a person.
+**Tools you don't list** are `critical`, as in the library: every call waits for a person. Their output also counts as outside text. With no config at all, every tool call waits for a person, and the proxy says so on stderr. To let unlisted tools run while the session is clean, set `"defaultLevel": "write"`. They then need approval once the session has read outside text.
+
+Tool names must be 1 to 128 letters, digits or `_ . - : /`. Calls to other names are refused.
 
 **Budget.** A session is one run. The proxy's defaults are 1,000 tool calls and 24 hours per session; change them with `budget`. When the budget is used up, calls are blocked until the client restarts the server.
 
-**Functions.** Settings that need a function (`alwaysApprove`, `summarize`, a `level` that depends on the arguments) work in a `.js` or `.mjs` config whose default export is the config object:
+**Functions.** A `.js` or `.mjs` config is code, and it runs when the proxy starts. Keep it where only you can write it. Settings that need a function (`alwaysApprove`, `summarize`, a `level` that depends on the arguments) work in a `.js` or `.mjs` config whose default export is the config object:
 
 ```js
 export default {
@@ -111,7 +118,9 @@ When a call needs a person, it doesn't run. The model gets an error result like 
 taintwall: this action needs a person's approval before it can run. It did not run.
 
 Tool: send_email
-Arguments: {"body":"...","to":"someone@example.com"}
+Arguments:
+  body: "..."
+  to: "someone@example.com"
 Why: this run has read outside text (read_email), so this action needs approval
 Approval id: Hx3kP9QwZr2mVb8T
 
@@ -125,24 +134,39 @@ In a terminal:
 
 ```bash
 npx taintwall-mcp pending                    # what is waiting
-npx taintwall-mcp approve Hx3kP9QwZr2mVb8T   # shows the call, then type "yes"
-npx taintwall-mcp deny Hx3kP9QwZr2mVb8T      # shows the call, then type "no"
+npx taintwall-mcp show Hx3kP9QwZr2mVb8T      # every argument, in full
+npx taintwall-mcp approve Hx3kP9QwZr2mVb8T   # shows the full call, then type "yes"
+npx taintwall-mcp deny Hx3kP9QwZr2mVb8T      # shows the full call, then type "no"
 ```
 
 Then tell the agent to try again. The identical call runs once.
 
 How it holds:
 
+- **Every argument is on the card.** Each argument gets its own line and its own share of the space, so a long argument (say an injected email body) can't push `to` or `url` off the card. If anything is cut short, the card says so and points to `show`. `approve` and `deny` always print the full call.
+
 - **Bound to the exact call.** The approval carries the hash of the tool name and arguments. If the model changes one argument, it's a new request that needs a new approval.
 - **Single use.** The approved call runs once. The next identical call needs a new approval.
 - **Signed.** `approve` signs the answer with a key in `~/.taintwall/key`. The proxy runs it through the library's own `decide()`, which checks the signature, the hash and the time.
 - **Needs a terminal.** `approve` and `deny` refuse to run without one, so a plain shell tool of the agent can't answer for you. This is defence in depth, not a wall: a tool that can fake a terminal could still do it. Don't add `taintwall-mcp approve` to your client's list of commands that run without asking.
-- **Across processes.** Waiting requests live in `~/.taintwall/approvals.json` (folder 0700, file 0600, written whole through a rename, with a lock file). Set another folder with `--dir`, `approvals.dir` in the config, or `$TAINTWALL_DIR`. Use the same folder for the proxy and the `approve` command.
+- **Across processes.** Waiting requests live in `~/.taintwall/approvals.json`. The folder is 0700 and the file 0600. Each change is written whole through a rename, under a lock file that holds a random token, so a process only ever removes its own lock. Set another folder with `--dir`, `approvals.dir` in the config, or `$TAINTWALL_DIR`. Use the same folder for the proxy and the `approve` command. A folder, key or file that belongs to another user, or that other users can open, is refused.
+- **What stays on disk.** A waiting request keeps its exact arguments in `approvals.json`, because those are what run. Once it is finished (run, declined, expired, failed), its arguments, result and card text are removed.
 - Requests expire after 30 minutes (`approvals.ttlMs`). Each session can have 10 waiting at once (`approvals.maxPending`).
 
 ### Asking inside the client
 
-If the client supports MCP elicitation (it says so when it connects), the proxy asks you in the client instead: a yes or no form that shows the call. Approve and the call runs at once. Decline and it doesn't run. If you close the form without answering, or the client doesn't support elicitation, the proxy falls back to the terminal flow. Turn it off with `"approvals": { "elicitation": false }`.
+If the client supports MCP elicitation (it says so when it connects), the proxy asks you in the client instead: a yes or no form that shows the call. Approve and the call runs at once. Decline and it doesn't run. The proxy falls back to the terminal flow when:
+
+- you close the form without answering;
+- the call is cancelled;
+- the client doesn't support elicitation;
+- any argument had to be cut short on the form.
+
+While you decide, other tool calls keep working. Turn it off with `"approvals": { "elicitation": false }`.
+
+## Trust boundary
+
+taintwall-mcp protects you from a model that has been tricked by text it read. It does not protect you from a program running as you. Any process running as your user can read `~/.taintwall/key` and write `approvals.json`, and so approve a call. That includes the MCP server behind the proxy (it runs as you, with your environment) and any shell tool the agent has. Use a separate user account if you need that boundary too.
 
 ## Sessions and taint
 
@@ -155,6 +179,9 @@ Logs go to stderr only (stdout is the protocol). They say what happened (allowed
 ## Known limits
 
 - **One server per proxy, stdio only.** Servers that run over HTTP aren't covered yet.
+- **Not checked:** tool descriptions from `tools/list`, notifications from the server, and requests from the server to the client (sampling, roots, the server's own elicitation). They pass through as they are, and they don't taint the session.
+- **MCP tasks** aren't passed on: `tasks/*` requests are refused and the server's tasks capability is hidden from the client.
+- **Windows:** the server command runs without a shell, so use `cmd /c npx ...` (or `npx.cmd`) as the command.
 - **Taint is per server.** If the agent reads an email through one server and sends it through another, each proxy only sees its own side. Put both sets of tools behind one server, or make the sending tools `critical`.
 - **The proxy can't see what the user typed**, so every `urlArgs` web address needs approval.
 - **JSON-RPC batches** (from older MCP versions) are split, and their answers come back one by one.

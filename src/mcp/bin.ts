@@ -5,9 +5,10 @@
 //   taintwall-mcp pending [--dir d] [--json]
 //   taintwall-mcp approve <id> [--dir d]
 //   taintwall-mcp deny <id> [--dir d]
+//   taintwall-mcp show <id> [--dir d]
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { approveCommand, denyCommand, pendingCommand, terminalIO } from "./cli.js";
+import { approveCommand, denyCommand, pendingCommand, showCommand, terminalIO } from "./cli.js";
 import { loadConfig, resolvePath, type ProxyConfig } from "./config.js";
 import { McpProxy } from "./proxy.js";
 
@@ -20,6 +21,7 @@ Answer approvals (in a terminal):
   taintwall-mcp pending [--json]
   taintwall-mcp approve <id>
   taintwall-mcp deny <id>
+  taintwall-mcp show <id>       every argument of a waiting call, in full
 
 Options:
   --config <file>  JSON (or .js/.mjs) config: which tools bring in outside text, which are risky, budgets.
@@ -74,6 +76,7 @@ async function main(argv: string[]): Promise<number> {
     if (sub === "pending") return await pendingCommand(dir, io, p.json);
     if (sub === "approve") return await approveCommand(dir, p.positional[1] ?? "", io);
     if (sub === "deny") return await denyCommand(dir, p.positional[1] ?? "", io);
+    if (sub === "show") return await showCommand(dir, p.positional[1] ?? "", io);
   } catch (e) {
     io.err(`taintwall-mcp: ${(e as Error).message}`);
     return 1;
@@ -81,16 +84,19 @@ async function main(argv: string[]): Promise<number> {
   if (sub) {
     // A server command given without "--" (taintwall-mcp npx some-server): allowed, but only when it is not a typo
     // of a subcommand.
-    if (/^(approve|deny|pending|list|help)$/i.test(sub)) { process.stderr.write(`${HELP}\n`); return 2; }
+    if (/^(approve|deny|pending|show|list|help)$/i.test(sub)) { process.stderr.write(`${HELP}\n`); return 2; }
     p.command = p.positional;
   }
 
   const [command, ...args] = p.command;
   if (!command) { process.stderr.write(`${HELP}\n`); return 2; }
   const log = p.quiet ? () => {} : (m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`);
+  if (!p.config) process.stderr.write("[taintwall-mcp] no --config given: every tool call will wait for a person's approval. See docs/mcp-proxy.md to list your tools.\n");
+  // Only for tests: a smaller message limit.
+  const maxEnv = Number(process.env.TAINTWALL_MCP_MAX_LINE_BYTES);
   let proxy: McpProxy;
   try {
-    proxy = new McpProxy({ config, dir, customDir: dir !== join(homedir(), ".taintwall"), command, args, log });
+    proxy = new McpProxy({ config, dir, customDir: dir !== join(homedir(), ".taintwall"), command, args, log, ...(Number.isSafeInteger(maxEnv) && maxEnv > 0 ? { maxLineBytes: maxEnv } : {}) });
   } catch (e) {
     process.stderr.write(`taintwall-mcp: ${(e as Error).message}\n`);
     return 1;
