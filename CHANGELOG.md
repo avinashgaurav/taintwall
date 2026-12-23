@@ -5,7 +5,9 @@
 - **Genkit**: `guardGenkitTools` (and `guardGenkitTool`) wrap Genkit tools so a call you make yourself, and a call from a
   `generate()`, prompt or resume without `genkitGuard` in `use`, goes through the guard too. Use both: with the
   middleware, each call is checked exactly once (the middleware gives the checked tool run a one-use pass, which tool
-  arguments and nested tool calls cannot get). `genkitExecutors` runs approved calls with the original tools. Closes #22.
+  arguments and nested tool calls cannot get). `genkitExecutors` runs approved calls with the original tools. If the pass does not reach the tool (a middleware
+  after `genkitGuard`, or a Genkit version that copies the call), the call is refused with a "pass mismatch" reason
+  and audited. New `guard.recordRefusal` writes that audit event. Closes #22.
 
 ## 0.2.1 (2026-12-23)
 

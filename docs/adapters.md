@@ -146,6 +146,17 @@ blocked call returns the refusal instead of running, and the result comes back r
 output schemas still check what it gets and returns. Redaction can change a value's format, so the redacted copy is
 not checked against the output schema again.
 
+So a direct call does not throw when the tool fails: a tool that throws, or input or output that fails its schema,
+returns `{ status: "error", error }` (redacted), as the middleware gives the model. A copy keeps the original's
+TypeScript type, but what it returns can be a refusal object (`{ status: "blocked" }` or `{ status: "error" }`) or
+redacted data, so check for those before you use the value. Wrapping a copy again, with the same or another guard,
+wraps the original, so the new copy replaces the first.
+
+If the middleware checked a call but the tool received a different input or context object than it handed on (a
+middleware after `genkitGuard`, or a Genkit version that copies them), the copy refuses the call with a
+"taintwall pass mismatch" reason and writes it to the audit log. Check that `genkitGuard` is last in `use` and that
+your Genkit version is supported.
+
 Genkit runs a turn's tool calls at once. Both parts use `guard.call`, which runs the calls of one run one at a
 time, so a write in the same turn as a read is checked after the read has tainted the run.
 
@@ -153,7 +164,9 @@ A call that needs approval does not run. It becomes a Genkit interrupt: `generat
 `"interrupted"`, and `res.interrupts` holds the call with `metadata.interrupt.taintwall.approvalId`. When the person
 approves, `guard.decide` runs the stored call, and you resume with its result. `genkitExecutors(tools)` gives
 `guard.decide` executors that run the original tools (a guarded copy would ask for approval again); it accepts the
-copies or the originals. Pass the conversation's taint, so the result taints the next turn.
+copies or the originals. The tool runs outside any `generate()`, so it gets no request context (`ctx.context` is
+empty); write your own executor if the tool needs it. For a multipart tool the executor returns only its `output`,
+since that is all `respondTool` carries back. Pass the conversation's taint, so the result taints the next turn.
 
 ```ts
 import { respondTool } from "genkit";
@@ -178,6 +191,8 @@ reads outside text. Metadata on the result and its parts is redacted too. If a r
 `genkitGuard` in `use`; the guarded copies close most of the rest. Each of these still runs tools unchecked:
 
 - A tool passed by name, or an original passed anywhere, in a call without `genkitGuard`: only the copies are guarded.
+  This includes `.prompt` files and `definePrompt({ tools: ["save_note"] })`: names resolve to the unguarded
+  originals unless the call has `use: [genkitGuard(...)]`.
 - An original tool you call yourself (`await saveNote(input)`). Call the copy instead.
 - `generate({ returnToolRequests: true })`, where Genkit does not run tools: run the requests with the copies, or
   `guard.call`.

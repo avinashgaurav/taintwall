@@ -342,6 +342,11 @@ export class Guard {
     run.taint.sources.push(call.tool);
   }
 
+  /** Writes an audit event for a call an adapter refused before it reached check (a policy block). For adapters. */
+  async recordRefusal(run: Run, call: ToolCall, reason: string): Promise<void> {
+    await this.block(run, call, "policy", reason);
+  }
+
   /** Runs a tool defined with defineTool, through the guard. */
   async run<R = unknown>(run: Run, tool: string, args: unknown): Promise<GuardedResult<R>> {
     const def = this.defs.get(tool);

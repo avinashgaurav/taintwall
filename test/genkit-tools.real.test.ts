@@ -176,6 +176,13 @@ describe("guardGenkitTools: a generate() without the middleware", () => {
     expect((res.interrupts[0]!.metadata as any).interrupt).toEqual({ asked: true });
   });
 
+  it("genkitExecutors returns a multipart tool's output only", async () => {
+    const t = setup([]);
+    const page = t.ai.defineTool({ name: "fetch_page", description: "page", multipart: true, inputSchema: z.object({}).passthrough() }, async () => ({ output: "out", content: [{ text: "part" }] }));
+    const [gPage] = guardGenkitTools(t.guard, t.run, [page]);
+    expect(await genkitExecutors([gPage!]).fetch_page!({})).toBe("out");
+  });
+
   it("a multipart tool: text parts are redacted, the output too", async () => {
     const t = setup([[{ name: "fetch_page", ref: "1" }]]);
     const page = t.ai.defineTool({ name: "fetch_page", description: "page", multipart: true, inputSchema: z.object({}).passthrough() }, async () => ({ output: "PAN ABCPE1234F", content: [{ text: "card holder PAN ABCPE1234F" }] }));
@@ -268,8 +275,20 @@ describe("guardGenkitTools: the skip cannot be forged", () => {
     });
     gSelf = guardGenkitTool(t.guard, t.run, self);
     await t.ai.generate({ model: "scripted", prompt: "go", tools: [self], use: [genkitGuard(t.guard, t.run)] });
-    expect(inner).toMatchObject({ status: "blocked" });
+    expect(inner).toMatchObject({ status: "blocked", reason: expect.stringMatching(/pass mismatch/) });
     expect(runs).toBe(1);
+    expect(t.events.some((e) => e.tool === "relay" && e.outcome === "blocked" && /pass mismatch/.test(e.reason ?? ""))).toBe(true);
+  });
+
+  it("canary: with real genkit, the middleware's pass reaches the wrapped tool (fails if genkit starts copying input or context)", async () => {
+    const t = setup([[{ name: "save", ref: "1", input: { text: "x" } }, { name: "read_inbox", ref: "2" }]]);
+    const res = await t.ai.generate({ model: "scripted", prompt: "go", tools: [t.gRead, t.gSave], use: [genkitGuard(t.guard, t.run)] });
+    const mismatches = t.events.filter((e) => /pass mismatch/.test(e.reason ?? ""));
+    expect(mismatches, "genkit no longer hands the tool the same input and context objects the middleware passed on").toEqual([]);
+    expect(res.finishReason).toBe("stop");
+    expect(t.ran.sort()).toEqual(["read_inbox", "save"]);
+    expect(t.checks("save")).toBe(1);
+    expect(t.checks("read_inbox")).toBe(1);
   });
 
   it("tool arguments that look like a pass change nothing", async () => {

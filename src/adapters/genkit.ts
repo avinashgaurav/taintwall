@@ -180,7 +180,10 @@ const shortName = (name: string) => name.substring(name.lastIndexOf("/") + 1);
 /** Wraps Genkit tools so every call goes through the guard: a call you make yourself, and a call from a generate(),
  *  prompt, chat or resume that has no genkitGuard in `use`. Use the returned tools everywhere, and pass them as
  *  objects: a tool given by name resolves to the original. Use genkitGuard as well: with both, each call is checked
- *  once (the middleware checks it, and the wrapped tool skips its own check for that one call). */
+ *  once (the middleware checks it, and the wrapped tool skips its own check for that one call).
+ *  A wrapped tool keeps the original's type, but it can also return a refusal object (`{ status: "blocked" }` or
+ *  `{ status: "error" }`, when the tool threw or its schema check failed) instead of throwing, and its data comes back
+ *  redacted. Wrapping a wrapped tool again (with this or another guard) wraps the original, so it replaces the first. */
 export function guardGenkitTools<const T extends readonly GenkitToolLike[]>(guard: Guard, runOrGet: Run | (() => Run), tools: T, o: GenkitGuardOptions = {}): { -readonly [K in keyof T]: T[K] } {
   return tools.map((t) => guardGenkitTool(guard, runOrGet, t, o)) as { -readonly [K in keyof T]: T[K] };
 }
@@ -190,10 +193,7 @@ export function guardGenkitTool<T extends GenkitToolLike>(guard: Guard, runOrGet
   const current = typeof runOrGet === "function" ? runOrGet : () => runOrGet;
   // Wrapping a wrapped tool would check each call twice, and the second check would be refused as a call inside the
   // first: wrap the original instead.
-  const original = ((t as unknown as Record<symbol, unknown>)?.[ORIGINAL] ?? t) as GenkitToolLike;
-  if (typeof original !== "function" || typeof original.__action?.name !== "string") {
-    throw new Error(`taintwall: cannot guard ${JSON.stringify((t as { name?: unknown })?.name ?? "this tool")}: it is not a Genkit tool (no __action).`);
-  }
+  const original = unwrapTool(t);
   const name = shortName(original.__action.name);
   const multipart = original.__action.actionType === "tool.v2";
 
@@ -201,9 +201,19 @@ export function guardGenkitTool<T extends GenkitToolLike>(guard: Guard, runOrGet
     const run = current();
     const pass = passes.getStore();
     // genkitGuard has just checked this exact call: run it as is. The middleware records and redacts the result.
-    if (pass && !pass.used && pass.guard === guard && pass.runId === run.id && pass.tool === name && pass.input === input && opts === pass.ctx) {
-      pass.used = true;
-      return passes.exit(() => original(input, opts));
+    // (AsyncLocalStorage.exit is marked experimental in the docs of some Node versions; it has been in Node since 13.10.)
+    if (pass && !pass.used && pass.guard === guard && pass.runId === run.id && pass.tool === name) {
+      if (pass.input === input && opts === pass.ctx) {
+        pass.used = true;
+        return passes.exit(() => original(input, opts));
+      }
+      // The middleware checked a call to this tool, but what reached the tool is not the input and context it handed
+      // on: a middleware after genkitGuard, a genkit version that copies them, or a tool calling its own copy. Refuse,
+      // and say why, rather than check it again inside the same run (which the guard refuses as a nested call).
+      const reason = "taintwall pass mismatch: the call genkitGuard checked is not the one that reached the tool. Check that genkitGuard is the last middleware in use, and that your genkit version is supported.";
+      await guard.recordRefusal(run, { tool: name, args: input }, reason).catch(() => {});
+      const refusal = toModel({ status: "blocked", code: "policy", reason });
+      return multipart ? { output: refusal } : refusal;
     }
     const stopped = () => { if (opts?.abortSignal?.aborted) throw opts.abortSignal.reason ?? new Error("generation stopped"); };
     let ran = false;
@@ -275,14 +285,29 @@ export function guardGenkitTool<T extends GenkitToolLike>(guard: Guard, runOrGet
 }
 
 /** Executors for guard.decide that run approved calls with the original tools (a wrapped tool would ask again).
- *  Accepts the wrapped tools or the originals. */
+ *  Accepts the wrapped tools or the originals. The tool runs outside any generate(), so it gets no request context
+ *  (`ctx.context` is empty). For a multipart tool the executor returns only its `output`, since that is all
+ *  `respondTool` carries back to the model; its content parts are dropped. */
 export function genkitExecutors(tools: GenkitToolLike[]): Record<string, (args: unknown) => Promise<unknown>> {
   const out: Record<string, (args: unknown) => Promise<unknown>> = {};
   for (const t of tools) {
-    const original = ((t as unknown as Record<symbol, unknown>)[ORIGINAL] ?? t) as GenkitToolLike;
-    out[shortName(original.__action.name)] = (args) => original(args);
+    const original = unwrapTool(t);
+    const multipart = original.__action.actionType === "tool.v2";
+    out[shortName(original.__action.name)] = async (args) => {
+      const raw = await original(args);
+      return multipart ? raw?.output : raw;
+    };
   }
   return out;
+}
+
+/** The original tool behind a wrapped one (or the tool itself), checked to be a Genkit tool. */
+function unwrapTool(t: GenkitToolLike): GenkitToolLike {
+  const original = ((t as unknown as Record<symbol, unknown>)?.[ORIGINAL] ?? t) as GenkitToolLike;
+  if (typeof original !== "function" || typeof original.__action?.name !== "string") {
+    throw new Error(`taintwall: cannot guard ${JSON.stringify((t as { name?: unknown })?.name ?? "this tool")}: it is not a Genkit tool (no __action).`);
+  }
+  return original;
 }
 
 const toPart = (name: string, raw: any): ToolResponsePart => ({ toolResponse: { name, output: raw?.output, ...(raw?.content === undefined ? {} : { content: raw.content }) }, ...(raw?.metadata === undefined ? {} : { metadata: raw.metadata }) });
