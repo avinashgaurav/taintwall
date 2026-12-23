@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 (2026-12-23)
 
 - **Redaction: numbers written in non-ASCII digits are caught (#32).** Before, Aadhaar, card, account, PAN and
   one-time code numbers written in Devanagari digits ("आधार २३४१ २३४१ २३४६") were never hidden, because the patterns
@@ -14,6 +14,8 @@
   still stay, in any digits.
 - Under a sensitive JSON key (`account_number`, `card`, ...), a value with three or more non-ASCII digits is now
   hidden whole, as one with ASCII digits was.
+- Known limit: which digit sets are read follows the Node runtime's Unicode tables, so Node 20 does not read digit
+  sets added in Unicode 16.
 
 ## 0.3.0 (2026-12-23)
 
