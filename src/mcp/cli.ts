@@ -1,9 +1,9 @@
 // The person's side of the MCP proxy: list waiting approvals, approve one, decline one. Run in a terminal:
 //
-//   npx taintwall-mcp pending
-//   npx taintwall-mcp approve <id>
-//   npx taintwall-mcp deny <id>
-//   npx taintwall-mcp show <id>
+//   npx -y -p taintwall taintwall-mcp pending
+//   npx -y -p taintwall taintwall-mcp approve <id>
+//   npx -y -p taintwall taintwall-mcp deny <id>
+//   npx -y -p taintwall taintwall-mcp show <id>
 //
 // approve and deny show the full call and ask you to type "yes" (approve) or "no" (deny). They refuse to run without a
 // terminal, so an agent's own shell tool cannot answer for you without a person seeing it.
@@ -57,7 +57,7 @@ function describe(rec: ApprovalRecord, answered: boolean, full = false): string[
   } else {
     const card = argsCard(rec.args);
     lines.push("  arguments:", ...card.lines.map((l) => `    ${l}`));
-    if (card.truncated) lines.push(`  (cut short: see it all with npx taintwall-mcp show ${cleanForDisplay(rec.id, 64)})`);
+    if (card.truncated) lines.push(`  (cut short: see it all with npx -y -p taintwall taintwall-mcp show ${cleanForDisplay(rec.id, 64)})`);
   }
   if (rec.tainted) lines.push("  note:    this session had read outside text (an email, a web page, a file) before asking");
   if (rec.injection && rec.injection.score > 0) lines.push(`  warning: that text looks like a prompt injection (score ${rec.injection.score.toFixed(2)}: ${cleanForDisplay(rec.injection.reasons.join("; "), 300)})`);
@@ -76,16 +76,16 @@ export async function pendingCommand(dir: string, io: CliIO, json = false): Prom
   }
   if (!recs.length) { io.out("Nothing is waiting for approval."); return 0; }
   for (const r of recs) io.out([...describe(r, answered.has(r.id)), ""].join("\n"));
-  io.out("Approve one with: npx taintwall-mcp approve <id>   Decline with: npx taintwall-mcp deny <id>");
+  io.out("Approve one with: npx -y -p taintwall taintwall-mcp approve <id>   Decline with: npx -y -p taintwall taintwall-mcp deny <id>");
   return 0;
 }
 
 async function load(dir: string, id: string, io: CliIO): Promise<{ store: FileApprovalStore; key: string; rec: ApprovalRecord } | null> {
-  if (!id) { io.err("Give the approval id, for example: npx taintwall-mcp approve abc123"); return null; }
+  if (!id) { io.err("Give the approval id, for example: npx -y -p taintwall taintwall-mcp approve abc123"); return null; }
   const store = new FileApprovalStore(dir);
   const key = loadOrCreateKey(dir);
   const rec = await store.get(id);
-  if (!rec) { io.err(`No approval request with id ${cleanForDisplay(id, 64)}. Run npx taintwall-mcp pending to see what is waiting.`); return null; }
+  if (!rec) { io.err(`No approval request with id ${cleanForDisplay(id, 64)}. Run npx -y -p taintwall taintwall-mcp pending to see what is waiting.`); return null; }
   if (rec.status !== "pending") { io.err(`This request is not waiting any more (it is ${rec.status}).`); return null; }
   if (rec.createdAt < Date.now() - CLI_TTL_MS) { io.err("This request is too old. Ask the agent again."); return null; }
   return { store, key, rec };

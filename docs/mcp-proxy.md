@@ -18,7 +18,7 @@ You change one line in your client's config. The server and the client don't kno
 ## Quick start
 
 ```bash
-npx taintwall-mcp --config /abs/path/taintwall.mcp.json -- npx -y @modelcontextprotocol/server-filesystem /Users/me/notes
+npx -y -p taintwall taintwall-mcp --config /abs/path/taintwall.mcp.json -- npx -y @modelcontextprotocol/server-filesystem /Users/me/notes
 ```
 
 Everything after `--` is the server command, exactly as you would run it without the proxy.
@@ -48,7 +48,7 @@ Use absolute paths: Claude Desktop does not start servers in your home folder.
 ### Claude Code
 
 ```bash
-claude mcp add notes -- npx -y taintwall-mcp --config /Users/me/taintwall.mcp.json -- npx -y @modelcontextprotocol/server-filesystem /Users/me/notes
+claude mcp add notes -- npx -y -p taintwall taintwall-mcp --config /Users/me/taintwall.mcp.json -- npx -y @modelcontextprotocol/server-filesystem /Users/me/notes
 ```
 
 Cursor and other clients work the same way: put `taintwall-mcp ... --` in front of the server command.
@@ -125,7 +125,7 @@ Why: this run has read outside text (read_email), so this action needs approval
 Approval id: Hx3kP9QwZr2mVb8T
 
 Ask the user to approve it in a terminal:
-  npx taintwall-mcp approve Hx3kP9QwZr2mVb8T
+  npx -y -p taintwall taintwall-mcp approve Hx3kP9QwZr2mVb8T
 ...
 Once the user says it is approved, call this tool again with exactly the same arguments.
 ```
@@ -133,10 +133,10 @@ Once the user says it is approved, call this tool again with exactly the same ar
 In a terminal:
 
 ```bash
-npx taintwall-mcp pending                    # what is waiting
-npx taintwall-mcp show Hx3kP9QwZr2mVb8T      # every argument, in full
-npx taintwall-mcp approve Hx3kP9QwZr2mVb8T   # shows the full call, then type "yes"
-npx taintwall-mcp deny Hx3kP9QwZr2mVb8T      # shows the full call, then type "no"
+npx -y -p taintwall taintwall-mcp pending                    # what is waiting
+npx -y -p taintwall taintwall-mcp show Hx3kP9QwZr2mVb8T      # every argument, in full
+npx -y -p taintwall taintwall-mcp approve Hx3kP9QwZr2mVb8T   # shows the full call, then type "yes"
+npx -y -p taintwall taintwall-mcp deny Hx3kP9QwZr2mVb8T      # shows the full call, then type "no"
 ```
 
 Then tell the agent to try again. The identical call runs once.
