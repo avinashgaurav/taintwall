@@ -78,7 +78,7 @@ create table if not exists taintwall_seen_requests (
 );
 create index if not exists taintwall_seen_requests_at on taintwall_seen_requests (at);
 
--- The audit chain (new after 0.4.0; only written with the guard's auditChain option). entry is the exact JSON that was
+-- The audit chain (new in 0.5.0; only written with the guard's auditChain option). entry is the exact JSON that was
 -- hashed. seq is the primary key, so two servers can never both add the same place in the chain. at and hash are
 -- copies for queries; they are not verified.
 create table if not exists taintwall_audit (

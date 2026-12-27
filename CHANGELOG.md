@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-27)
+
+No breaking API changes; the new library features are opt in. Three things can show up without opting in: `BlockCode`
+gains `audit_failed` and `AuditEvent.outcome` gains `"alert"` (a `switch` that must cover every case needs a branch
+for each), and a failed audit write is now reported with `console.error` once per distinct error instead of staying
+silent. In the MCP proxy, alerts are on by default; in the library they are off until you pass `alerts`.
 
 - **Alerts on unusual tool use, opt in.** `createGuard({ alerts: { onAlert, rules? } })` calls `onAlert` when a
   requester has many blocked calls (5 in 60 seconds), many new approval requests (10 in 10 minutes), a tool result with
@@ -12,9 +17,9 @@
   memory. `guard.flushAlerts()` waits for pending alerts before exit. See docs/production.md.
 - **New audit outcome `"alert"`.** With an audit sink, each alert (and each dropped alert) is written as an audit
   event with outcome `"alert"`. Code that switches on `AuditEvent.outcome` should handle it.
-- **MCP proxy:** alerts print to stderr on one line (free text JSON-quoted), even with `--quiet`, and are flushed on
-  shutdown. `"alerts": false` in the config turns them
-  off; `"alerts": { "rules": { ... } }` changes them.
+- **MCP proxy:** alerts are on by default. They print to stderr on one line (free text JSON-quoted), even with
+  `--quiet`, and are flushed on shutdown. `"alerts": false` in the config turns them off; `"alerts": { "rules": { ... } }`
+  changes them.
 - **Tamper-evident audit log.** New `auditChain` guard option (off by default). Each audit event gets `seq`, `prev`
   and `hash` (HMAC-SHA256, keyed from `approvals.hashKey` or `auditChain: { key }`, 16 bytes or more), kept in one
   chain per store. A chain id is hashed into the first entry.
@@ -27,7 +32,8 @@
   for it.
 - New `AuditStore` (optional in `Stores`): memory, `FileAuditStore` (lock file) and Postgres (one append at a time
   per process, unique `seq` and retry across servers). Safe with many parallel writers.
-- Postgres: new `taintwall_audit` table. Run `migrate(sql)` again; nothing else changes. No new dependencies.
+- Postgres: new `taintwall_audit` table, used only with `auditChain`. If you turn it on, run `migrate(sql)` again;
+  nothing else changes. No new dependencies.
 - **MCP proxy: `--preset filesystem`.** Built-in tool levels for `@modelcontextprotocol/server-filesystem`, so a setup
   that can't ship a config file (a shared template) no longer makes every read wait for a person. Reads and listings
   run and taint the session (your files can hold outside text); `get_file_info` and `list_allowed_directories` don't
