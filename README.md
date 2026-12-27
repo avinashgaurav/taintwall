@@ -7,12 +7,12 @@
 
 [![CI](https://github.com/avinashgaurav/taintwall/actions/workflows/ci.yml/badge.svg)](https://github.com/avinashgaurav/taintwall/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/avinashgaurav/taintwall/actions/workflows/codeql.yml/badge.svg)](https://github.com/avinashgaurav/taintwall/actions/workflows/codeql.yml)
-[![npm](https://img.shields.io/npm/v/taintwall?label=npm%20taintwall)](https://www.npmjs.com/package/taintwall)
+[![npm taintwall](https://img.shields.io/npm/v/taintwall?label=npm%20taintwall)](https://www.npmjs.com/package/taintwall)
 [![npm taintwall-mcp](https://img.shields.io/npm/v/taintwall-mcp?label=npm%20taintwall-mcp)](https://www.npmjs.com/package/taintwall-mcp)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/avinashgaurav/taintwall/blob/main/LICENSE)
 
 **Listed on:**
-[![MCP Registry](https://img.shields.io/badge/MCP_Registry-listed-1C3FAA)](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.avinashgaurav/taintwall-mcp)
+[![Listed on the MCP Registry](https://img.shields.io/badge/MCP_Registry-listed-1C3FAA)](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.avinashgaurav/taintwall-mcp)
 [![Glama score](https://glama.ai/mcp/servers/avinashgaurav/taintwall/badges/score.svg)](https://glama.ai/mcp/servers/avinashgaurav/taintwall)
 [![awesome-mcp-servers](https://img.shields.io/badge/awesome--mcp--servers-security-1C3FAA)](https://github.com/TensorBlock/awesome-mcp-servers/blob/main/docs/security.md)
 [![awesome-ai-security-tools](https://img.shields.io/badge/awesome--ai--security--tools-watchlist-1C3FAA)](https://github.com/scadastrangelove/awesome-ai-security-tools/blob/main/WATCHLIST.md)
