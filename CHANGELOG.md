@@ -18,6 +18,19 @@
   before install. See docs/egress-guard.md.
 - `guard.withRun(run, fn)` and `guard.currentRun()`: mark which run the code in `fn` belongs to. Guarded tool calls set
   it by themselves.
+- **`taintwall check`** (a new `taintwall` bin): lists the AI tools in a project that do not go through taintwall, so
+  you can see what it does not protect. It only reports. It reads MCP client configs (Claude Desktop, Claude Code,
+  Cursor, VS Code, Gemini CLI, Codex; your user-level ones with `--user-configs`) and flags every local server not run
+  exactly through `taintwall-mcp`, every remote server (the stdio proxy cannot cover it; accept one in
+  `taintwall-check.json` with a reason), and a custom registry. It reads JS and TS files and flags tool definitions
+  for each framework taintwall has an adapter for (Vercel AI SDK, Claude, Gemini, OpenAI and the Agents SDK,
+  LangChain.js, Genkit, Google ADK, Strands) unless a `taintwall` adapter is called on them. A tool not seen going
+  into an adapter call (only another file calls it, or the call takes other things) is "possibly covered" (a gap)
+  unless `--lenient`. Each gap has a line number and a one-line fix, or use
+  `--json`. Exit code 0 means no gaps, 1 gaps, 2 a usage error, 3 an incomplete scan. Only arguments that pass a
+  strict check are printed; env values, headers and anything else are hidden. It is a heuristic: it can miss tools and
+  can flag guarded ones. It uses the TypeScript compiler when taintwall can load `typescript` (now an optional peer
+  dependency), never from the scanned project. See docs/check.md.
 
 ## 0.3.1 (2026-12-23)
 

@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github", "--token", "plainvalue", "--api-key=sk-test-FAKEabcdef0123456789FAKE"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "FAKE_ENV_SECRET_9f8e7d6c5b4a3210" }
+    },
+    "notes": {
+      "command": "npx",
+      "args": ["-y", "taintwall-mcp", "--config", "taintwall.mcp.json", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "/tmp/notes"]
+    },
+    "notes-long-form": {
+      "command": "npx",
+      "args": ["-y", "-p", "taintwall", "taintwall-mcp", "--", "node", "server.js"]
+    },
+    "global": { "command": "taintwall-mcp", "args": ["--", "node", "server.js"] },
+    "linear": { "type": "http", "url": "https://mcp.example.com/mcp?token=FAKE_QUERY_SECRET_123456", "headers": { "Authorization": "Bearer FAKE_HEADER_SECRET_abcdef" } },
+    "old": { "command": "node", "args": ["old.js"], "disabled": true }
+  }
+}

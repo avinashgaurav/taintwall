@@ -104,6 +104,7 @@ A tool that isn't in your policy is treated as **critical**. You can change that
 | [Adapters](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md) | Vercel AI SDK, Claude, Gemini, Strands Agents, LangChain.js, Firebase Genkit, Google ADK, OpenAI |
 | [MCP proxy](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md) | `taintwall-mcp`: guard any stdio MCP server from Claude Desktop, Claude Code or Cursor, with approvals in a terminal or in the client |
 | [Egress guard](https://github.com/avinashgaurav/taintwall/blob/main/docs/egress-guard.md) | Opt in: checks fetch, http/https and TCP connections made in this Node process, tied to taint |
+| [taintwall check](https://github.com/avinashgaurav/taintwall/blob/main/docs/check.md) | Find tools and MCP servers in a project that do not go through taintwall |
 | [Running in production](https://github.com/avinashgaurav/taintwall/blob/main/docs/production.md) | Postgres store, kill switch, field encryption, device keys |
 
 ## Adapters
@@ -116,6 +117,8 @@ await generateText({ model, tools: guardVercelTools(guard, run, tools), prompt }
 ```
 
 **Any MCP client and server, no code:** `npx -y taintwall-mcp --config taintwall.mcp.json -- <server command>` puts the guard in front of any stdio MCP server for Claude Desktop, Claude Code or Cursor. See [docs/mcp-proxy.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md).
+
+**Find the gaps:** taintwall only guards calls that go through an adapter or the MCP proxy. `npx -y -p taintwall taintwall check` lists tools and MCP servers in a project that seem to skip it, with a one-line fix each. It is a heuristic, so it can miss things. See [docs/check.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/check.md).
 
 Each adapter, the Strands and ADK plugins, the Genkit middleware and guarded tools (use both), what each one does not cover, and the approval flow: [docs/adapters.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md). For any
 other framework, use `guard.check(run, call)` before the tool and `guard.observe(run, call, output)` after.
