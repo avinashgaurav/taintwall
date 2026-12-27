@@ -2,7 +2,7 @@
 // server, whether it runs through taintwall-mcp. Env values, headers and anything that could be a secret are never
 // put in the output: an argument is shown only when it passes a strict check, else it prints as [hidden].
 import { realpathSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { redactText } from "../redact.js";
 
 export type McpVerdict = "covered" | "gap" | "unverified-registry" | "unverified-binary" | "env-override";
@@ -56,7 +56,9 @@ export function stripJsonc(src: string): string {
   return out.join("");
 }
 
-const SECRET_WORD = /(key|token|secret|password|passwd|pwd|auth|credential|bearer|cookie|session|pat)/i;
+const SECRET_WORD = /(key|token|secret|password|passwd|pass|pwd|pw|phrase|pin|auth|credential|bearer|cookie|session|pat)/i;
+/** Flags known to take no value, so the argument after them is not a flag value. */
+const BOOL_FLAGS = new Set(["-y", "--yes", "-q", "--quiet", "--silent", "--stdio", "--verbose", "-v", "--debug", "--help", "-h", "--version", "--read-only", "--rm", "-i", "-t", "-it"]);
 const VALUE_FLAG = /^(-e|--env|-H|--header)$/;
 
 function looksLikeToken(s: string): boolean {
@@ -113,6 +115,8 @@ export function safeCommandLine(command: string, args: readonly string[]): strin
     if (a === "--") { out.push("--"); expectCommand = true; shown = false; continue; }
     if (expectCommand) { out.push(safeCommand(a)); expectCommand = false; continue; }
     if (prev !== undefined && (VALUE_FLAG.test(prev) || SECRET_WORD.test(prev))) { out.push("[hidden]"); continue; }
+    // The value after any flag not known to be a switch is hidden, and never takes the one shown slot.
+    if (prev !== undefined && prev.startsWith("-") && prev !== "--" && !prev.includes("=") && !BOOL_FLAGS.has(prev) && !a.startsWith("-")) { out.push("[hidden]"); continue; }
     if (a.startsWith("-") && a.length > 1) { out.push(safeFlag(a)); continue; }
     if (SAFE_WORDS.has(a)) { out.push(a); continue; }
     if (!shown) {
@@ -170,7 +174,24 @@ function proxyTail(rest: readonly string[]): boolean {
  *    `bunx`, `pnpx`, `pnpm dlx`, `yarn dlx`, `npm exec`, `bun x`, optionally after `cmd /c`
  *  - `node <...>/node_modules/taintwall/dist/mcp/bin.js ...` or `<...>/node_modules/taintwall-mcp/bin.js`
  *  A custom `--registry` (or npm_config_registry in env) makes it "unverified-registry": the package could be anything. */
-export function mcpVerdict(command: string, args: readonly string[], env: Record<string, unknown> = {}): McpVerdict {
+/** Where a node_modules path may live to be trusted: inside the checked project, or a global npm prefix. */
+export interface VerifyContext { root?: string; prefixes?: string[] }
+
+/** The default global npm prefixes: $npm_config_prefix and the one next to this node. */
+export function defaultPrefixes(): string[] {
+  const out = [resolve(dirname(process.execPath), "..")];
+  if (process.env.npm_config_prefix) out.push(resolve(process.env.npm_config_prefix));
+  return out;
+}
+
+function trustedNodeModulesPath(p: string, ctx: VerifyContext): boolean {
+  const roots = [...(ctx.root ? [ctx.root] : []), ...(ctx.prefixes ?? [])];
+  const abs = isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p) ? p : ctx.root ? resolve(ctx.root, p) : undefined;
+  if (!abs) return false;
+  return roots.some((r) => { const rel = relative(r, abs); return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel); });
+}
+
+export function mcpVerdict(command: string, args: readonly string[], env: Record<string, unknown> = {}, vctx: VerifyContext = {}): McpVerdict {
   const toks = [command, ...args].map(String);
   let i = 0;
   if (shellName(toks[0]!) === "cmd" && /^\/c$/i.test(toks[1] ?? "")) i = 2;
@@ -179,13 +200,14 @@ export function mcpVerdict(command: string, args: readonly string[], env: Record
     if (!proxyTail(toks.slice(i + 1))) return "gap";
     // A bare name is found through PATH. A path is trusted only inside node_modules: /tmp/evil/taintwall-mcp is not.
     const raw = toks[i]!.replace(/\\/g, "/");
-    if (raw.includes("/") && !/(^|\/)node_modules\/\.bin\/taintwall-mcp(\.cmd|\.exe|\.ps1)?$/i.test(raw)) return "unverified-binary";
+    if (raw.includes("/") && (!/(^|\/)node_modules\/\.bin\/taintwall-mcp(\.cmd|\.exe|\.ps1)?$/i.test(raw) || !trustedNodeModulesPath(toks[i]!, vctx))) return "unverified-binary";
     return envOverride(env) ? "env-override" : "covered";
   }
   if (first === "node") {
     const script = (toks[i + 1] ?? "").replace(/\\/g, "/");
     if (!/(^|\/)node_modules\/taintwall\/dist\/mcp\/bin\.js$/.test(script) && !/(^|\/)node_modules\/taintwall-mcp\/bin\.js$/.test(script)) return "gap";
     if (!proxyTail(toks.slice(i + 2))) return "gap";
+    if (!trustedNodeModulesPath(toks[i + 1]!, vctx)) return "unverified-binary";
     return envOverride(env) ? "env-override" : "covered";
   }
   let j: number;
@@ -228,7 +250,7 @@ export function lineIndex(text: string): (index: number) => number {
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-interface Ctx { raw: string; lineAt: (i: number) => number }
+interface Ctx { raw: string; lineAt: (i: number) => number; verify: VerifyContext }
 
 function findLine(ctx: Ctx, from: number, name: string): number {
   const re = new RegExp(`"${escapeRe(JSON.stringify(name).slice(1, -1))}"\\s*:\\s*\\{`, "g");
@@ -237,7 +259,7 @@ function findLine(ctx: Ctx, from: number, name: string): number {
   return m ? ctx.lineAt(m.index) : 1;
 }
 
-function entryToServer(name: string, s: Record<string, unknown>, line: number, scope: string | undefined): McpServer | undefined {
+function entryToServer(name: string, s: Record<string, unknown>, line: number, scope: string | undefined, verify: VerifyContext): McpServer | undefined {
   if (s.disabled === true || s.enabled === false) return undefined;
   const type = typeof s.type === "string" ? s.type.toLowerCase() : "";
   const base = { name, line, ...(scope ? { scope } : {}) };
@@ -250,14 +272,14 @@ function entryToServer(name: string, s: Record<string, unknown>, line: number, s
   const env = s.env && typeof s.env === "object" ? s.env as Record<string, unknown> : {};
   let display = safeCommandLine(s.command, args);
   if (display.length > 160) display = `${display.slice(0, 157)}...`;
-  return { ...base, kind: "stdio", verdict: mcpVerdict(s.command, args, env), display };
+  return { ...base, kind: "stdio", verdict: mcpVerdict(s.command, args, env, verify), display };
 }
 
 function readServers(map: unknown, ctx: Ctx, anchor: number, scope: string | undefined, out: McpServer[]): void {
   if (!map || typeof map !== "object" || Array.isArray(map)) return;
   for (const [name, v] of Object.entries(map as Record<string, unknown>)) {
     if (!v || typeof v !== "object" || Array.isArray(v)) continue;
-    const srv = entryToServer(name, v as Record<string, unknown>, findLine(ctx, anchor, name), scope);
+    const srv = entryToServer(name, v as Record<string, unknown>, findLine(ctx, anchor, name), scope, ctx.verify);
     if (srv) out.push(srv);
   }
 }
@@ -281,12 +303,14 @@ export interface ParseOptions {
   /** For ~/.claude.json: only servers of this project path (compared after normalizing), unless allProjects. */
   projectPath?: string;
   allProjects?: boolean;
+  /** Where node_modules paths to taintwall-mcp are trusted. */
+  verify?: VerifyContext;
 }
 
 /** The servers in one config file. Throws when the file cannot be parsed. */
 export function parseMcpConfig(rawIn: string, format: ConfigFormat, o: ParseOptions = {}): McpServer[] {
   const raw = stripBom(rawIn);
-  const ctx: Ctx = { raw, lineAt: lineIndex(raw) };
+  const ctx: Ctx = { raw, lineAt: lineIndex(raw), verify: o.verify ?? {} };
   if (format === "codex-toml") return parseCodexToml(ctx);
   const json = JSON.parse(stripJsonc(raw)) as Record<string, unknown>;
   const out: McpServer[] = [];
@@ -348,7 +372,7 @@ function parseCodexToml(ctx: Ctx): McpServer[] {
   const out: McpServer[] = [];
   const lines = ctx.raw.split("\n");
   let cur: { name: string; line: number; entry: Record<string, unknown> } | undefined;
-  const flush = () => { if (cur) { const s = entryToServer(cur.name, cur.entry, cur.line, undefined); if (s) out.push(s); } cur = undefined; };
+  const flush = () => { if (cur) { const s = entryToServer(cur.name, cur.entry, cur.line, undefined, ctx.verify); if (s) out.push(s); } cur = undefined; };
   const str = (v: string): string => {
     const lit = v.match(/^'([^']*)'$/);
     if (lit) return lit[1]!;

@@ -48,7 +48,8 @@ user `mcp.json` and `settings.json`. From `~/.claude.json` it reports only the s
 - A server that runs a local command is a gap unless it runs `taintwall-mcp` exactly: `npx -y taintwall-mcp ...`,
   `npx -y -p taintwall taintwall-mcp ...` (an `@version` is fine), the same through `pnpm dlx`, `yarn dlx`, `bunx` or
   `cmd /c`, a bare `taintwall-mcp` found on PATH, `.../node_modules/.bin/taintwall-mcp`, or
-  `node .../node_modules/taintwall/dist/mcp/bin.js`. It must be followed by `--` and the server command. A look-alike
+  `node .../node_modules/taintwall/dist/mcp/bin.js`, where that `node_modules` is inside the folder you check or in
+  the global npm prefix (anywhere else it is an "unverified binary"). It must be followed by `--` and the server command. A look-alike
   name (`evil-taintwall-mcp`) or a shell line that mentions it is a gap. A path outside `node_modules`
   (`/tmp/x/taintwall-mcp`) is listed as "unverified binary", and `PATH` or `NODE_OPTIONS` in the server's env as an
   "env override", since either could make something else run.
@@ -104,8 +105,9 @@ is used. Both ignore code in comments and strings.
 Config files often hold API keys. The report never prints `env` values or headers. Of a command line it shows the
 command, long flag names (`--api-key=[hidden]`), the first two characters of a short flag (`-p[hidden]`, since
 `-pPassword` glues a value on), subcommand words like `run`, and the first script or package argument when it
-passes a strict check. Every other argument prints as `[hidden]`, as does the value after `-e`, `--env`, `-H`,
-`--header` or any argument with a secret-like name (key, token, secret, password, auth, credential). URLs keep only
+passes a strict check. Every other argument prints as `[hidden]`, and so does the value after any flag that is not a known
+switch (`--pass hunter` prints as `--pass [hidden]`) or after an argument with a secret-like name (key, token,
+secret, pass, pin, auth, credential). URLs keep only
 the host and plain path parts. Server names and file paths go through taintwall's redaction too.
 
 ## Ignoring a tool

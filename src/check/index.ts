@@ -5,7 +5,7 @@ import { readdirSync, readFileSync, realpathSync, statSync, type Stats } from "n
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { loadTypeScript, readFacts, type Engine } from "./facts.js";
-import { configFormat, lineIndex, parseMcpConfig, safeText, stripBom, stripJsonc, userConfigPaths, type ConfigFormat, type McpServer } from "./mcp.js";
+import { configFormat, defaultPrefixes, lineIndex, parseMcpConfig, safeText, stripBom, stripJsonc, userConfigPaths, type ConfigFormat, type McpServer } from "./mcp.js";
 import { findToolDefs, genkitToolWrapped, RULES, tracedInto, wrapperCalls, type ToolDef, type WrapperCall } from "./source.js";
 
 const DOCS = "https://github.com/avinashgaurav/taintwall/blob/main/docs";
@@ -72,6 +72,8 @@ export interface CheckOptions {
   engine?: "auto" | Engine;
   maxFiles?: number;
   maxFileBytes?: number;
+  /** For tests: global npm prefixes where a node_modules taintwall-mcp is trusted. */
+  npmPrefixes?: string[];
 }
 
 export const NOT_SCANNED = [
@@ -257,7 +259,7 @@ export async function runCheck(path: string, o: CheckOptions = {}): Promise<Chec
     } catch { incomplete.push(`${cf.shown}: could not be read`); continue; }
     let servers: McpServer[];
     try {
-      servers = parseMcpConfig(raw, cf.format, { projectPath: rootReal, allProjects: o.allProjects ?? false });
+      servers = parseMcpConfig(raw, cf.format, { projectPath: rootReal, allProjects: o.allProjects ?? false, verify: { root: rootReal, prefixes: o.npmPrefixes ?? defaultPrefixes() } });
     } catch { incomplete.push(`${cf.shown}: could not be parsed`); continue; }
     mcpConfigs++;
     for (const s of servers) {

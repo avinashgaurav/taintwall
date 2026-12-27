@@ -270,8 +270,14 @@ describe("MCP configs", () => {
     expect(v("npx", ["--yes", "--package=taintwall@0.4.0", "taintwall-mcp", "--", "x"])).toBe("covered");
     expect(v("npx", ["taintwall-mcp@0.4.0", "--", "x"])).toBe("covered");
     expect(v("taintwall-mcp", ["--", "x"])).toBe("covered");
-    expect(v("/app/node_modules/.bin/taintwall-mcp", ["--", "x"])).toBe("covered");
-    expect(v("C:\\app\\node_modules\\.bin\\taintwall-mcp.cmd", ["--", "x"])).toBe("covered");
+    const app = { root: "/app", prefixes: ["/usr/local"] };
+    expect(v("/app/node_modules/.bin/taintwall-mcp", ["--", "x"], {}, app)).toBe("covered");
+    expect(v("node_modules/.bin/taintwall-mcp", ["--", "x"], {}, app)).toBe("covered");
+    expect(v("node", ["/usr/local/lib/node_modules/taintwall/dist/mcp/bin.js", "--", "x"], {}, app)).toBe("covered");
+    // A node_modules path outside the project and the global prefix could hold anything.
+    expect(v("/tmp/evil/node_modules/.bin/taintwall-mcp", ["--", "x"], {}, app)).toBe("unverified-binary");
+    expect(v("node", ["/tmp/evil/node_modules/taintwall/dist/mcp/bin.js", "--", "x"], {}, app)).toBe("unverified-binary");
+    expect(v("node", ["../node_modules/taintwall/dist/mcp/bin.js", "--", "x"], {}, app)).toBe("unverified-binary");
     // A path outside node_modules could be any program named taintwall-mcp.
     expect(v("/tmp/evil/taintwall-mcp", ["--", "x"])).toBe("unverified-binary");
     expect(v("/usr/local/bin/taintwall-mcp", ["--", "x"])).toBe("unverified-binary");
@@ -281,8 +287,8 @@ describe("MCP configs", () => {
     expect(v("cmd", ["/c", "npx", "-y", "taintwall-mcp", "--", "x"])).toBe("covered");
     expect(v("pnpm", ["dlx", "taintwall-mcp", "--", "x"])).toBe("covered");
     expect(v("bunx", ["taintwall-mcp", "--", "x"])).toBe("covered");
-    expect(v("node", ["/app/node_modules/taintwall/dist/mcp/bin.js", "--", "x"])).toBe("covered");
-    expect(v("node", ["/app/node_modules/taintwall-mcp/bin.js", "--", "x"])).toBe("covered");
+    expect(v("node", ["/app/node_modules/taintwall/dist/mcp/bin.js", "--", "x"], {}, app)).toBe("covered");
+    expect(v("node", ["/app/node_modules/taintwall-mcp/bin.js", "--", "x"], {}, app)).toBe("covered");
     // Not covered.
     expect(v("npx", ["-y", "evil-taintwall-mcp", "--", "x"])).toBe("gap");
     expect(v("npx", ["-y", "taintwall-mcp-evil", "--", "x"])).toBe("gap");
@@ -300,6 +306,22 @@ describe("MCP configs", () => {
     expect(v("npx", ["--registry", "https://evil.example", "-y", "taintwall-mcp", "--", "x"])).toBe("unverified-registry");
     expect(v("npx", ["--registry=https://evil.example", "taintwall-mcp", "--", "x"])).toBe("unverified-registry");
     expect(v("npx", ["-y", "taintwall-mcp", "--", "x"], { npm_config_registry: "https://evil.example" })).toBe("unverified-registry");
+  });
+
+  it("a flag's value never reaches the report", async () => {
+    const dir = project({ ".mcp.json": JSON.stringify({ mcpServers: { a: { command: "srv", args: ["--pass", "hunter"] }, b: { command: "srv", args: ["-p", "hunter"] }, c: { command: "srv", args: ["--passphrase", "hunter"] } } }) });
+    const r = await runCheck(dir);
+    expect(formatReport(r) + JSON.stringify(r)).not.toContain("hunter");
+  });
+
+  it("a node_modules taintwall-mcp outside the project is unverified", async () => {
+    const dir = project({ ".mcp.json": JSON.stringify({ mcpServers: {
+      inside: { command: "node", args: ["node_modules/taintwall/dist/mcp/bin.js", "--", "x"] },
+      outside: { command: "node", args: ["/tmp/evil/node_modules/taintwall/dist/mcp/bin.js", "--", "x"] },
+    } }) });
+    const r = await runCheck(dir, { npmPrefixes: [] });
+    expect(r.covered.map((c) => c.name)).toEqual(["inside"]);
+    expect(r.gaps.map((g) => [g.name, g.kind])).toEqual([["outside", "mcp-unverified-binary"]]);
   });
 
   it("a custom registry is reported as unverified", async () => {
@@ -324,6 +346,13 @@ describe("MCP configs", () => {
     expect(show("npx", "-y", "@modelcontextprotocol/server-filesystem", "/Users/me/notes")).toBe("npx -y @modelcontextprotocol/server-filesystem [hidden]");
     expect(show("npx", "@playwright/mcp@latest")).toBe("npx @playwright/mcp@latest");
     expect(show("uvx", "mcp-server-git")).toBe("uvx mcp-server-git");
+    // A flag's value is hidden and never takes the shown slot, whatever the flag is called.
+    expect(show("srv", "--pass", "hunter")).toBe("srv --pass [hidden]");
+    expect(show("srv", "-p", "hunter")).toBe("srv -p [hidden]");
+    expect(show("srv", "--passphrase", "hunter")).toBe("srv --passphrase [hidden]");
+    expect(show("srv", "--pin", "1234")).toBe("srv --pin [hidden]");
+    expect(show("srv", "--db", "hunter", "server.js")).toBe("srv --db [hidden] server.js");
+    expect(show("srv", "--stdio", "server.js")).toBe("srv --stdio server.js");
     expect(show("x", "https://u:p@h.example/x?key=1")).toBe("x https://h.example/x?[hidden]");
     // After "--" the proxied command is shown the same way.
     expect(show("npx", "-y", "taintwall-mcp", "--config", "c.json", "--", "npx", "-y", "@scope/srv", "secretish")).toBe("npx -y taintwall-mcp --config [hidden] -- npx -y @scope/srv [hidden]");
