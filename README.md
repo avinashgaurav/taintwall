@@ -3,6 +3,8 @@
 [![CI](https://github.com/avinashgaurav/taintwall/actions/workflows/ci.yml/badge.svg)](https://github.com/avinashgaurav/taintwall/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/taintwall)](https://www.npmjs.com/package/taintwall)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/avinashgaurav/taintwall/blob/main/LICENSE)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-avinashgaurav-taintwall-cd2c13ab/badge.svg)](https://www.tensorblock.co/mcp/servers/github-avinashgaurav-taintwall-cd2c13ab)
+
 
 **A guard that stops an AI agent from acting on instructions hidden in an email or web page.**
 
