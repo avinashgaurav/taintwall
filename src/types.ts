@@ -74,6 +74,7 @@ export interface Run {
   readonly signal: AbortSignal;
 }
 
+/** "alert": an alert on unusual tool use was raised (or dropped), see GuardOptions.alerts. */
 export type AuditOutcome = "allowed" | "needs_approval" | "blocked" | "approved" | "denied" | "executed" | "failed" | "unknown" | "tainted" | "killed" | "alert";
 
 /** One line of the audit log. Who asked and which agent acted are always both recorded. */

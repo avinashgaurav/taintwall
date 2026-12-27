@@ -113,15 +113,18 @@ function redactReadResult(method: string, result: unknown): unknown {
 
 const textResult = (text: string, isError = true) => ({ content: [{ type: "text", text }], isError });
 
-/** A short name for the server, for approval cards: the command and its first argument, with any secret hidden. */
-/** One line for stderr: "alert kind=... count=... window=...s tool=... detail=...". The alert is already redacted. */
+/** One line for stderr: alert kind=... count=... window=...s tool="..." detail="...". Free text is JSON-quoted, so a
+ *  tool name can't add fake fields. The alert is already redacted. */
 export function formatAlert(a: Alert): string {
   const bits = [`alert kind=${a.kind}`, `count=${a.count}`, `window=${Math.round(a.windowMs / 1000)}s`];
-  if (a.tool) bits.push(`tool=${cleanForDisplay(a.tool, 128)}`);
+  if (a.requester === "*") bits.push("requester=*");
+  if (a.tool) bits.push(`tool=${JSON.stringify(cleanForDisplay(a.tool, 128))}`);
+  if (a.droppedSince) bits.push(`dropped=${a.droppedSince}`);
   bits.push(`detail=${JSON.stringify(cleanForDisplay(a.detail, 300))}`);
   return bits.join(" ");
 }
 
+/** A short name for the server, for approval cards: the command and its first argument, with any secret hidden. */
 export function serverName(command: string, args: string[]): string {
   const first = args.find((a) => !a.startsWith("-"));
   return redactText([basename(command), first && isAbsolute(first) ? basename(first) : first].filter(Boolean).join(" ")).text.slice(0, 80);
@@ -688,6 +691,8 @@ export class McpProxy {
     const until = Date.now() + 2000;
     while (this.active > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
     this.guard.endRun(this.run);
+    // Alerts raised by the last calls are printed before we exit (up to 1 second).
+    await this.guard.flushAlerts(1000);
     await new Promise<void>((r) => { if (this.out.writableEnded || this.out.destroyed) r(); else this.out.write("", () => r()); });
     // stderr too: on macOS a pipe is written in the background, and the process exits right after this.
     const err = this.opts.stderr ?? process.stderr;

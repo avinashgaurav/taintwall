@@ -5,7 +5,7 @@
 //   approval request for critical calls -> audit
 import { AsyncLocalStorage } from "node:async_hooks";
 import { setMaxListeners } from "node:events";
-import { AlertTracker, type Alert, type AlertKind, type AlertOptions } from "./alerts.js";
+import { AlertTracker, GLOBAL_FACTOR, type Alert, type AlertKind, type AlertOptions } from "./alerts.js";
 import { Approvals, type ApprovalAnswer, type ApprovalsOptions, type DecideResult } from "./approvals.js";
 import { checkBudget, DEFAULT_LIMITS, emptyLedger, mergeLimits } from "./budget.js";
 import { DeviceRegistry } from "./devices.js";
@@ -69,7 +69,8 @@ export interface GuardOptions {
   /** Called when a run hits its budget (raise an alarm here). */
   onBudgetExceeded?: (run: Run, reason: string) => void;
   /** Alerts on unusual tool use (many blocks or approval requests, a high injection score, a run near its budget, an
-   *  unlisted tool, a denied call asked for again). Off unless given. onAlert never changes or delays a decision. */
+   *  unlisted tool, a denied call asked for again). Off unless given. onAlert never changes a decision and is not
+   *  waited for; keep it fast, since slow synchronous code in it still blocks the event loop. */
   alerts?: AlertOptions;
   /** Revoke every device when the kill switch is pulled. Default true. */
   killRevokesDevices?: boolean;
@@ -137,64 +138,113 @@ export class Guard {
 
   // ---------- alerts ----------
 
-  /** Sends an alert (debounced) and writes an audit event of outcome "alert". Never throws, never waits. */
-  private alert(run: Run, debounceKey: string, a: { kind: AlertKind; count: number; windowMs: number; detail: string; tool?: string; perRun?: boolean }): Alert | null {
+  /** Sends an alert (debounced) and writes an audit event of outcome "alert", awaited in order with the other audit
+   *  writes. A dropped alert (onAlert busy) is audited too, once per kind per window. Never throws. */
+  private async alert(run: Run, debounceKey: string, a: { kind: AlertKind; count: number; windowMs: number; detail: string; tool?: string; perRun?: boolean; requester?: string }, o: { force?: boolean } = {}): Promise<Alert | null> {
     const t = this.alertTracker;
     if (!t) return null;
+    let sent: Alert | null = null;
     try {
-      const sent = t.fire(debounceKey, { kind: a.kind, requester: run.requester, count: a.count, windowMs: a.windowMs, detail: a.detail, ...(a.perRun ? { runId: run.id } : {}), ...(a.tool ? { tool: a.tool } : {}) });
-      if (sent) void this.audit(run, { tool: sent.tool ?? "*", outcome: "alert", reason: `${sent.kind}: ${sent.detail}` });
-      return sent;
-    } catch { return null; }
+      const r = t.fire(debounceKey, { kind: a.kind, requester: a.requester ?? run.requester, count: a.count, windowMs: a.windowMs, detail: a.detail, ...(a.perRun ? { runId: run.id } : {}), ...(a.tool ? { tool: a.tool } : {}) }, o);
+      if (r.status === "sent") {
+        sent = r.alert;
+        await this.audit(run, { tool: sent.tool ?? "*", outcome: "alert", reason: `${sent.kind}: ${sent.detail}${sent.droppedSince ? ` (${sent.droppedSince} dropped before this)` : ""}` });
+      } else if (r.status === "dropped" && !t.isDebounced(a.kind, "\0dropped")) {
+        t.mark(a.kind, "\0dropped", a.windowMs);
+        await this.audit(run, { tool: a.tool ?? "*", outcome: "alert", reason: `alert_dropped: ${a.kind}: onAlert is busy (${t.dropped} dropped in all)` });
+      }
+      if (t.takeSaturated()) {
+        const w = 10 * 60_000;
+        const s2 = t.fire("\0saturated", { kind: "tracker_saturated", requester: "*", count: 1, windowMs: w, detail: "too many alert counters: some were dropped, so alerts may be missed. Raise alerts.maxKeys or look for a requester flooding calls" });
+        if (s2.status === "sent") await this.audit(run, { tool: "*", outcome: "alert", reason: `tracker_saturated: ${s2.alert.detail}` });
+      }
+    } catch { /* an alert must never break a call */ }
+    return sent;
+  }
+
+  /** The backstop across all requesters: alerts when one kind is seen GLOBAL_FACTOR times its threshold. */
+  private async globalAlert(run: Run, kind: AlertKind, threshold: number, windowMs: number, tool: string): Promise<void> {
+    const t = this.alertTracker!;
+    const limit = threshold * GLOBAL_FACTOR;
+    const n = t.countGlobal(kind, windowMs, limit);
+    if (n >= limit) await this.alert(run, `\0global`, { kind, requester: "*", count: n, windowMs, tool, detail: `${n} ${kind.replace(/_/g, " ")} events across all requesters in ${fmtWindow(windowMs)}` });
   }
 
   /** Counts an event for a count rule and alerts when its threshold is reached in the window. */
-  private countAlert(run: Run, kind: "blocked_calls" | "approval_requests", tool: string, detail: (n: number, windowMs: number) => string): void {
+  private async countAlert(run: Run, kind: "blocked_calls" | "approval_requests", tool: string, detail: (n: number, windowMs: number) => string): Promise<void> {
     const t = this.alertTracker;
     const r = t?.rule(kind === "blocked_calls" ? "blockedCalls" : "approvalRequests");
     if (!t || !r) return;
-    const n = t.count(`${kind}\0${run.requester}`, r.windowMs, r.threshold);
-    if (n >= r.threshold) this.alert(run, `${kind}\0${run.requester}`, { kind, count: n, windowMs: r.windowMs, tool, detail: detail(n, r.windowMs) });
+    const n = t.count(kind, run.requester, run.requester, r.windowMs, r.threshold);
+    if (n >= r.threshold) await this.alert(run, run.requester, { kind, count: n, windowMs: r.windowMs, tool, detail: detail(n, r.windowMs) });
+    await this.globalAlert(run, kind, r.threshold, r.windowMs, tool);
   }
 
   /** Alerts when the run is near its hop, depth or time budget, or over any budget (`over` is the reason). */
-  private budgetAlert(run: Run, over: string | null): void {
+  private async budgetAlert(run: Run, over: string | null): Promise<void> {
     const r = this.alertTracker?.rule("budget");
     if (!r) return;
-    if (over) { this.alert(run, `budget\0over\0${run.requester}\0${run.rootId}`, { kind: "budget", count: 1, windowMs: r.windowMs, perRun: true, detail: `over budget: ${over}` }); return; }
+    if (over) { await this.alert(run, `over\0${run.requester}\0${run.rootId}`, { kind: "budget", count: 1, windowMs: r.windowMs, perRun: true, detail: `over budget: ${over}` }); return; }
     const l = run.limits, g = run.ledger;
-    const parts: [string, number, number][] = [];
-    if (l.maxHops !== undefined && l.maxHops > 0) parts.push(["hops", g.hops, l.maxHops]);
-    if (l.maxDepth !== undefined && l.maxDepth > 0) parts.push(["helper depth", run.depth, l.maxDepth]);
-    if (l.maxDurationMs !== undefined && l.maxDurationMs > 0) parts.push(["minutes", Math.round((this.now() - run.startedAt) / 60_000), Math.round(l.maxDurationMs / 60_000)]);
-    const near = parts.filter(([name, used, max]) => (name === "minutes" ? (this.now() - run.startedAt) / l.maxDurationMs! : used / max) >= r.nearRatio);
+    const elapsed = Math.max(0, this.now() - run.startedAt);
+    const parts: [string, number, number, number][] = [];
+    if (l.maxHops !== undefined && l.maxHops > 0) parts.push(["hops", g.hops, l.maxHops, g.hops / l.maxHops]);
+    if (l.maxDepth !== undefined && l.maxDepth > 0) parts.push(["helper depth", run.depth, l.maxDepth, run.depth / l.maxDepth]);
+    if (l.maxDurationMs !== undefined && l.maxDurationMs > 0) parts.push(["minutes", Math.round(elapsed / 60_000), Math.round(l.maxDurationMs / 60_000), elapsed / l.maxDurationMs]);
+    const near = parts.filter((p) => p[3] >= r.nearRatio);
     if (!near.length) return;
-    this.alert(run, `budget\0near\0${run.requester}\0${run.rootId}`, { kind: "budget", count: 1, windowMs: r.windowMs, perRun: true, detail: `near budget: ${near.map(([name, used, max]) => `${name} ${used} of ${max}`).join(", ")}` });
+    await this.alert(run, `near\0${run.requester}\0${run.rootId}`, { kind: "budget", count: 1, windowMs: r.windowMs, perRun: true, detail: `near budget: ${near.map(([name, used, max]) => `${name} ${used} of ${max}`).join(", ")}` });
   }
 
-  private unlistedAlert(run: Run, tool: string): void {
-    const r = this.alertTracker?.rule("unlistedTool");
-    if (!r || this.policy.tool(tool)) return;
-    this.alert(run, `unlisted_tool\0${run.requester}\0${run.rootId}\0${tool}`, { kind: "unlisted_tool", count: 1, windowMs: r.windowMs, perRun: true, tool, detail: "a tool that is not in the policy was called" });
+  /** A tool not in the policy: at most one alert per requester per window, naming up to 5 new tools and a count. */
+  private async unlistedAlert(run: Run, tool: string): Promise<void> {
+    const t = this.alertTracker;
+    const r = t?.rule("unlistedTool");
+    if (!t || !r || this.policy.tool(tool)) return;
+    const mark = t.runMark("unlisted_tool", run.requester, `${run.requester}\0${run.rootId}`);
+    mark.seen ??= [];
+    if (mark.seen.includes(tool)) return;
+    if (mark.seen.length < 200) mark.seen.push(tool);
+    mark.pending ??= [];
+    if (mark.pending.length < 5) mark.pending.push(tool);
+    mark.newCount = (mark.newCount ?? 0) + 1;
+    const n = mark.newCount;
+    const names = mark.pending.join(", ");
+    const sent = await this.alert(run, run.requester, { kind: "unlisted_tool", count: n, windowMs: r.windowMs, perRun: true, tool: mark.pending[0]!, detail: `${n} tool${n === 1 ? "" : "s"} not in the policy called: ${names}${n > mark.pending.length ? ` and ${n - mark.pending.length} more` : ""}` });
+    if (sent) { mark.pending = []; mark.newCount = 0; }
+    await this.globalAlert(run, "unlisted_tool", 2, r.windowMs, tool);
   }
 
-  /** A critical call whose exact action a person denied before: count the retry. */
-  private deniedRetryAlert(run: Run, tool: string, hash: string): void {
+  /** A critical call whose exact action (approval hash) a person denied before: count the retry. */
+  private async deniedRetryAlert(run: Run, tool: string, hash: string): Promise<void> {
     const t = this.alertTracker;
     const r = t?.rule("deniedRetry");
     if (!t || !r) return;
-    const key = `denied\0${run.requester}\0${hash}`;
-    if (!t.wasDenied(key, r.windowMs)) return;
-    const n = t.count(key, r.windowMs, r.threshold);
-    if (n >= r.threshold) this.alert(run, `denied_retry\0${run.requester}\0${hash}`, { kind: "denied_retry", count: n, windowMs: r.windowMs, tool, detail: `a call a person denied was asked for again ${n} times` });
+    const key = `${run.requester}\0${hash}`;
+    if (!t.wasDenied(key)) return;
+    const n = t.count("denied_retry", run.requester, key, r.windowMs, r.threshold);
+    if (n >= r.threshold) await this.alert(run, key, { kind: "denied_retry", count: n, windowMs: r.windowMs, tool, detail: `a call a person denied was asked for again ${n} times` });
+    await this.globalAlert(run, "denied_retry", r.threshold, r.windowMs, tool);
   }
 
-  private injectionAlert(run: Run, tool: string, output: unknown): void {
-    const r = this.alertTracker?.rule("injection");
-    if (!r) return;
+  /** A high injection score: once per run per window, and again when a later result scores higher. */
+  private async injectionAlert(run: Run, tool: string, output: unknown): Promise<void> {
+    const t = this.alertTracker;
+    const r = t?.rule("injection");
+    if (!t || !r) return;
     const s = scoreInjection([headTail(toText(output))], this.opts.injection);
     if (s.score < r.minScore) return;
-    this.alert(run, `injection\0${run.requester}\0${run.rootId}`, { kind: "injection", count: 1, windowMs: r.windowMs, perRun: true, tool, detail: `tool result scored ${s.score} for prompt injection${s.reasons.length ? `: ${s.reasons.join("; ")}` : ""}` });
+    const key = `${run.requester}\0${run.rootId}`;
+    const mark = t.runMark("injection", run.requester, key);
+    const higher = mark.score !== undefined && s.score > mark.score;
+    const sent = await this.alert(run, key, { kind: "injection", count: 1, windowMs: r.windowMs, perRun: true, tool, detail: `tool result scored ${s.score} for prompt injection${s.reasons.length ? `: ${s.reasons.join("; ")}` : ""}` }, { force: higher });
+    if (sent) mark.score = Math.max(mark.score ?? 0, s.score);
+  }
+
+  /** Waits (up to ms, default the alert timeout) for alerts still being delivered. Call it before the process exits:
+   *  an alert raised just before exit may otherwise not reach onAlert. */
+  async flushAlerts(ms?: number): Promise<void> {
+    await this.alertTracker?.flush(ms);
   }
 
   // ---------- runs ----------
@@ -241,7 +291,8 @@ export class Guard {
     run.ledger.hops++;
     const b = checkBudget(run, this.now());
     if (!b.ok) this.opts.onBudgetExceeded?.(run, b.reason!);
-    this.budgetAlert(run, b.ok ? null : b.reason!);
+    // hop() is synchronous, so this alert and its audit event are not awaited.
+    void this.budgetAlert(run, b.ok ? null : b.reason!);
     return b.ok;
   }
 
@@ -319,7 +370,6 @@ export class Guard {
    *  a step of the run. */
   async askApproval(run: Run, call: ToolCall, summary: string, reason: string): Promise<{ ok: true; approvalId: string; reused: boolean } | { ok: false; code: "rate_limit" | "approvals_full" | "policy"; reason: string }> {
     if (await this.isKilled()) return { ok: false, code: "policy", reason: "the kill switch is on" };
-    this.countAlert(run, "approval_requests", call.tool, (n, w) => `${n} approval requests in ${fmtWindow(w)}`);
     const injection = run.taint.tainted && run.taint.outside.length ? scoreInjection(run.taint.outside, this.opts.injection) : null;
     const same = await this.approvals.findReusable(run, call);
     if (same) {
@@ -333,6 +383,7 @@ export class Guard {
     try { req = await this.approvals.request(run, call, "critical", summary, injection); } catch { return { ok: false, code: "policy", reason: "the approval request could not be saved; try again later" }; }
     if (!req.ok) { await this.audit(run, { tool: call.tool, outcome: "blocked", reason: `approvals_full: ${req.reason}` }, call.args); return { ok: false, code: "approvals_full", reason: req.reason }; }
     await this.audit(run, { tool: call.tool, level: "critical", outcome: "needs_approval", reason, approvalId: req.id }, call.args);
+    if (!req.reused) await this.countAlert(run, "approval_requests", call.tool, (n, w) => `${n} new approval requests in ${fmtWindow(w)}`);
     return { ok: true, approvalId: req.id, reused: req.reused };
   }
 
@@ -361,7 +412,7 @@ export class Guard {
 
   private async block(run: Run, call: ToolCall, code: Exclude<Decision, { action: "allow" | "approve" }>["code"], reason: string): Promise<Decision> {
     await this.audit(run, { tool: call.tool, outcome: "blocked", reason: `${code}: ${reason}` }, call.args);
-    if (code !== "killed") this.countAlert(run, "blocked_calls", call.tool, (n, w) => `${n} blocked calls in ${fmtWindow(w)} (last: ${code})`);
+    if (code !== "killed") await this.countAlert(run, "blocked_calls", call.tool, (n, w) => `${n} blocked calls in ${fmtWindow(w)} (last: ${code})`);
     return { action: "block", code, reason };
   }
 
@@ -371,9 +422,9 @@ export class Guard {
     if (await this.isKilled()) return this.block(run, call, "killed", "the kill switch is on; nothing runs until it is reset");
     if (run.signal.aborted) return this.block(run, call, "killed", "this run was stopped");
     const b = checkBudget(run, this.now());
-    if (!b.ok) { this.opts.onBudgetExceeded?.(run, b.reason!); this.budgetAlert(run, b.reason!); return this.block(run, call, "budget", b.reason!); }
+    if (!b.ok) { this.opts.onBudgetExceeded?.(run, b.reason!); await this.budgetAlert(run, b.reason!); return this.block(run, call, "budget", b.reason!); }
     run.ledger.steps++;
-    if (this.alertTracker) { this.budgetAlert(run, null); this.unlistedAlert(run, call.tool); }
+    if (this.alertTracker) { await this.budgetAlert(run, null); await this.unlistedAlert(run, call.tool); }
 
     const rules = this.opts.paths;
     const pathArgs = this.policy.tool(call.tool)?.pathArgs ?? [];
@@ -400,12 +451,10 @@ export class Guard {
       return { action: "allow", level };
     }
 
-    if (this.alertTracker) {
-      this.countAlert(run, "approval_requests", call.tool, (n, w) => `${n} approval requests in ${fmtWindow(w)}`);
-      this.deniedRetryAlert(run, call.tool, hash);
-    }
+    if (this.alertTracker) await this.deniedRetryAlert(run, call.tool, hash);
     const injection = run.taint.tainted && run.taint.outside.length ? scoreInjection(run.taint.outside, this.opts.injection) : null;
-    // An identical request from the same requester that is still waiting is reused, and is not counted again.
+    // An identical request from the same requester that is still waiting is reused. It is not counted again by the
+    // rate limit or by the approval_requests alert.
     const same = await this.approvals.findReusable(run, call);
     if (same) {
       await this.stores.approvals.mergeRisk(same.id, run.taint.tainted, injection);
@@ -425,6 +474,7 @@ export class Guard {
     }
     if (!req.ok) return this.block(run, call, "approvals_full", req.reason);
     await this.audit(run, { tool: call.tool, level, outcome: "needs_approval", reason, approvalId: req.id }, call.args);
+    if (!req.reused) await this.countAlert(run, "approval_requests", call.tool, (n, w) => `${n} new approval requests in ${fmtWindow(w)}`);
     return { action: "approve", level: "critical", approvalId: req.id, reason, injection };
   }
 
@@ -433,7 +483,7 @@ export class Guard {
     this.touch(run);
     const tainted = this.policy.observe(run, call.tool, output);
     if (tainted) await this.audit(run, { tool: call.tool, outcome: "tainted", reason: "the result is outside text" });
-    if (tainted && this.alertTracker) { try { this.injectionAlert(run, call.tool, output); } catch { /* an alert must not break a call */ } }
+    if (tainted && this.alertTracker) { try { await this.injectionAlert(run, call.tool, output); } catch { /* an alert must not break a call */ } }
     const redactions: RedactionCounts = {};
     const out = this.opts.redactOutputs === false ? output : redactDeep(output, redactions);
     if (Object.keys(redactions).length) await this.egress.recordRedactions(redactions);
@@ -565,7 +615,8 @@ export class Guard {
     });
     if (r.ok && r.status === "denied" && this.alertTracker) {
       const rec = await this.stores.approvals.get(answer.approvalId).catch(() => null);
-      if (rec) this.alertTracker.markDenied(`denied\0${rec.requester}\0${rec.callHash}`);
+      const r2 = this.alertTracker.rule("deniedRetry");
+      if (rec && r2) this.alertTracker.markDenied(rec.requester, `${rec.requester}\0${rec.callHash}`, r2.windowMs);
     }
     if (!(r.ok && r.status === "executed")) return r;
     const tainted = this.policy.taints(tool, r.result);

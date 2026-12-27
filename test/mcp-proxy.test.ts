@@ -782,8 +782,8 @@ describe("mcp proxy: alerts", () => {
     await s.call("mystery", { secret_arg: "do-not-print-me" });
     await s.call("read_email");
     await waitStderr(s, /alert kind=injection/);
-    expect(s.stderr).toMatch(/^\[taintwall-mcp\] alert kind=unlisted_tool count=1 window=\d+s tool=mystery detail="[^"\n]*"$/m);
-    expect(s.stderr).toMatch(/^\[taintwall-mcp\] alert kind=injection .*tool=read_email/m);
+    expect(s.stderr).toMatch(/^\[taintwall-mcp\] alert kind=unlisted_tool count=1 window=\d+s tool="mystery" detail="[^"\n]*"$/m);
+    expect(s.stderr).toMatch(/^\[taintwall-mcp\] alert kind=injection .*tool="read_email"/m);
     expect(s.stderr).not.toContain("do-not-print-me");
     expect(s.stderr).not.toMatch(/^\[taintwall-mcp\] alert\b(?!.*kind=)/m);
   });
