@@ -22,7 +22,7 @@ No breaking changes.
   quoted and every `cmd.exe` special character escaped (the cross-spawn approach, no new dependency), and with
   `NoDefaultCurrentDirectoryInExePath=1`. An argument with `"`, `%`, `!`, a control character or a fullwidth quote is
   refused, because `cmd.exe` can't pass it through a batch file safely. A `.exe` still runs directly, with no shell,
-  and nothing changes on macOS or Linux. A `windows-latest` CI job runs the launch tests and a real round trip.
+  and nothing changes on macOS or Linux. Windows support is experimental: the escaping is tested with Windows simulated, not yet on a real Windows machine.
 
 ## 0.4.0 (2026-12-27)
 
