@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-27)
 
 - **MCP proxy: keep keys out of the AI app's config.** The proxy can hold a server's API keys and pass each one only to
   a server command you allowed, so the client's config doesn't hold them.
