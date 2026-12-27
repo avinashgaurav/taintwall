@@ -217,16 +217,27 @@ export class McpProxy {
   }
 
   /** Copies the server's stderr to ours, one line at a time, with secret values and other secrets hidden. A line
-   *  longer than 64 KB is passed on in pieces. */
+   *  longer than 64 KB is passed on in pieces, never cutting a secret in two. */
   private pipeStderr(from: Readable, to: Writable) {
+    const MAX = 64 * 1024;
     let buf = "";
     const out = (line: string) => { if (!to.writableEnded) to.write(`${redactText(this.scrub.text(line)).text}\n`); };
+    /** Passes on the first pieces of `text` that are over MAX, cut so no secret is split; returns the rest. */
+    const drain = (text: string): string => {
+      while (text.length > MAX) {
+        let cut = this.scrub.safeCut(text.slice(0, MAX));
+        if (cut <= 0) cut = MAX;
+        out(text.slice(0, cut));
+        text = text.slice(cut);
+      }
+      return text;
+    };
     from.setEncoding("utf8");
     from.on("data", (c: string) => {
       buf += c;
       let nl;
-      while ((nl = buf.indexOf("\n")) >= 0) { out(buf.slice(0, nl).replace(/\r$/, "")); buf = buf.slice(nl + 1); }
-      while (buf.length > 64 * 1024) { out(buf.slice(0, 64 * 1024)); buf = buf.slice(64 * 1024); }
+      while ((nl = buf.indexOf("\n")) >= 0) { out(drain(buf.slice(0, nl).replace(/\r$/, ""))); buf = buf.slice(nl + 1); }
+      buf = drain(buf);
     });
     from.on("end", () => { if (buf) out(buf); buf = ""; });
   }
@@ -663,6 +674,9 @@ export class McpProxy {
     while (this.active > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
     this.guard.endRun(this.run);
     await new Promise<void>((r) => { if (this.out.writableEnded || this.out.destroyed) r(); else this.out.write("", () => r()); });
+    // stderr too: on macOS a pipe is written in the background, and the process exits right after this.
+    const err = this.opts.stderr ?? process.stderr;
+    await new Promise<void>((r) => { if (err.writableEnded || err.destroyed) r(); else err.write("", () => r()); });
     this.finish(code);
   }
 }

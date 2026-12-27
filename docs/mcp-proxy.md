@@ -126,7 +126,8 @@ npx -y taintwall-mcp secret delete github
 
 You can also pipe the value in: `pbpaste | npx -y taintwall-mcp secret set github`. The value is never read from the
 command line, because other programs can see command lines (`ps`) and your shell keeps them in its history.
-Names are 1 to 64 letters, digits or `_ . -`. Values must be at least 8 characters.
+Names are 1 to 64 letters, digits or `_ . -`. Values must be at least 8 characters. Saving a new name may come from a
+pipe; replacing a key that exists, or deleting one, needs a terminal and a typed `yes`.
 
 **2. Allow the server that may get it**, in a terminal, with the exact server command from your client's config:
 
@@ -136,11 +137,28 @@ npx -y taintwall-mcp secret allow --list github
 npx -y taintwall-mcp secret revoke github -- npx -y @modelcontextprotocol/server-github
 ```
 
-`allow` shows the full command (with the program found on your PATH) and asks you to type `yes`. It refuses to run
-without a terminal. The proxy gives a key only to a command allowed for it, with the same program and the same
-arguments. Anything else (another server, or `sh -c 'echo $TOKEN'`) does not start, and the proxy prints the exact
-`secret allow` command to run if you do trust it. Your client may find programs on a different PATH than your
-terminal; if so, run the command the proxy prints.
+`allow` shows the full command and the environment it will run with, and asks you to type `yes`. It refuses to run
+without a terminal. What it records:
+
+- **The program**, found on your PATH, with links followed (its real path), and **the arguments**, exactly.
+- **The script**, when the first argument is a local file (`node server.js`): its real path and a hash of its content.
+  If the script changes, the proxy refuses to start and tells you to check it and allow it again.
+- **PATH and HOME** from the terminal you ran `allow` in.
+- **Extra variables** you name with `--env NAME` (you can repeat it). Their values come from the AI app's environment
+  each time the server starts.
+
+The proxy gives a key only to a command allowed for it. Anything else (another server, other arguments, or
+`sh -c 'echo $TOKEN'`) does not start, and the proxy prints a `secret allow` command you can run if you do trust it.
+That command shows the program path the AI app's PATH found: check that path before you run it. Your client may find
+programs on a different PATH than your terminal.
+
+**The server does not get the AI app's environment.** A changed client config could otherwise run its own code inside
+an allowed server: a `PATH` with its own `node` first, `npm_config_registry`, a `HOME` with a planted `.npmrc`,
+`PYTHONPATH`, `NODE_OPTIONS` and many more. So a server that gets a key starts with only: PATH and HOME as recorded by
+`allow`; locale, time zone, temp folder, user name, shell and terminal (`LANG`, `LC_*`, `TZ`, `TMPDIR`, `TEMP`, `TMP`,
+`USER`, `LOGNAME`, `SHELL`, `TERM`, and the system folders on Windows); the names you allowed with `--env`; and its
+keys. If a server needs another variable, allow it with `--env NAME`. A binding with no PATH or HOME recorded does not
+start.
 
 **3. Tell the proxy which variable gets which key**, in the config:
 
@@ -155,8 +173,8 @@ What the proxy does with them:
 
 - It reads the keys when it starts and sets them only in the server's environment. If a key is missing or not
   allowed for this command, the server does not start.
-- It never passes `TAINTWALL_SECRET_*` variables to any server. When a server gets a key, the proxy also removes
-  variables that make programs load extra code (`NODE_OPTIONS`, `LD_PRELOAD`, `DYLD_*` and a few more).
+- It never passes `TAINTWALL_SECRET_*` variables (in any case) to any server, and `--env` can't pass code-loading
+  variables such as `NODE_OPTIONS`, `LD_PRELOAD` or `DYLD_*`.
 - Exact copies of a key that the server sends back (results, errors, notifications, its own stderr) are replaced with
   `[secret]`. The proxy's own logs name keys, never their values.
 
@@ -198,9 +216,12 @@ accounts with access to your profile folder may read the files. The encryption s
   app with a shell tool is such a program. Guard that shell tool with taintwall, or don't give the app one.
 - **Scrubbing catches exact copies only.** A server that sends the key back in base64, URL-encoded, split across two
   values, or in another case is not caught.
-- **The allowed program can still load other code.** The check covers the program and its arguments. A program like
-  `npx` downloads and runs a package, and finds other programs on PATH. Allow pinned versions and absolute paths
-  where you can.
+- **Packages that `npx` downloads are not pinned.** The check covers the program, its arguments and a local script.
+  `npx -y some-server` downloads whatever that name points to when it runs. Allow a pinned version
+  (`some-server@1.2.3`), or install the server and allow `node /path/to/server.js`, so its script is hashed.
+- **The bindings file is not signed.** A program running as you can edit `~/.taintwall/secret-bindings.json`. Signing
+  it with a key from the Keychain would mean a second macOS dialog on every start, so it is not done; it is the same
+  threat as that program reading the Keychain.
 
 ## Approvals
 

@@ -13,7 +13,7 @@
 // Names are kept in a plain index file (names only), so `list` works on every store.
 import { spawn } from "node:child_process";
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { accessSync, constants, existsSync, lstatSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { userInfo } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { redactText } from "../redact.js";
@@ -29,6 +29,8 @@ const MAX_SECRET_LENGTH = 64 * 1024;
 export const MIN_PASSPHRASE_LENGTH = 8;
 export const KEYCHAIN_SERVICE = "taintwall-mcp";
 const KEYCHAIN_PREFIX = "tw1:";
+/** Where a new value waits while an old one is replaced. */
+export const KEYCHAIN_STAGING = "taintwall-mcp-staging";
 /** macOS: new Keychain items trust no app, so macOS asks you each time one is read. One-line switch; `secret set
  *  --no-prompt` opts out per item. */
 export const KEYCHAIN_PROMPT_ON_READ_DEFAULT = true;
@@ -81,7 +83,7 @@ export function checkSecretName(name: string): void {
 
 export function checkEnvName(name: string): void {
   if (typeof name !== "string" || !ENV_NAME.test(name) || RESERVED_NAMES.has(name)) throw new Error(`taintwall-mcp: ${JSON.stringify(String(name).slice(0, 70))} is not a valid environment variable name`);
-  if (name.startsWith(SECRET_ENV_PREFIX)) throw new Error(`taintwall-mcp: ${name}: variables starting with ${SECRET_ENV_PREFIX} are never passed to the server`);
+  if (name.toUpperCase().startsWith(SECRET_ENV_PREFIX)) throw new Error(`taintwall-mcp: ${name}: variables starting with ${SECRET_ENV_PREFIX} are never passed to the server`);
 }
 
 export function checkSecretValue(value: string): void {
@@ -142,11 +144,13 @@ export class KeychainStore implements SecretStore {
     this.index = new NameIndex(dir, "keychain");
   }
   private kc(): string[] { return this.keychain ? [this.keychain] : []; }
-  private ids(name: string) { return ["-s", KEYCHAIN_SERVICE, "-a", name]; }
+  private ids(name: string, service = KEYCHAIN_SERVICE) { return ["-s", service, "-a", name]; }
 
   async get(name: string): Promise<string | undefined> {
     checkSecretName(name);
-    const r = await this.run(this.bin, ["find-generic-password", ...this.ids(name), "-w", ...this.kc()]);
+    let r = await this.run(this.bin, ["find-generic-password", ...this.ids(name), "-w", ...this.kc()]);
+    // A replace that stopped half way leaves the new value under the staging service: use it.
+    if (r.code === 44) r = await this.run(this.bin, ["find-generic-password", ...this.ids(name, KEYCHAIN_STAGING), "-w", ...this.kc()]);
     if (r.code === 44) return undefined;   // errSecItemNotFound
     if (r.code !== 0) throw new Error(`taintwall-mcp: the macOS Keychain did not give secret "${name}" (${tidy(r.stderr) || `exit ${r.code}`}). If macOS asked, choose Allow.`);
     const data = r.stdout.replace(/\r?\n$/, "");
@@ -155,44 +159,56 @@ export class KeychainStore implements SecretStore {
   }
 
   /** True when an item exists. Reads only its attributes, which never needs the value (and never asks). */
-  private async exists(name: string): Promise<boolean> {
-    const r = await this.run(this.bin, ["find-generic-password", ...this.ids(name), ...this.kc()]);
+  private async exists(name: string, service = KEYCHAIN_SERVICE): Promise<boolean> {
+    const r = await this.run(this.bin, ["find-generic-password", ...this.ids(name, service), ...this.kc()]);
     if (r.code === 44) return false;
     if (r.code !== 0) throw new Error(`taintwall-mcp: the macOS Keychain could not look up "${name}" (${tidy(r.stderr) || `exit ${r.code}`})`);
     return true;
   }
 
+  /** Adds one item through `security -i` (the value hex-encoded on stdin, never in argv) and checks it is there. */
+  private async add(name: string, value: string, prompt: boolean, service: string): Promise<void> {
+    const hex = Buffer.from(KEYCHAIN_PREFIX + Buffer.from(value, "utf8").toString("base64"), "utf8").toString("hex");
+    // The name is safe unquoted: only letters, digits and _ . -
+    const kc = this.keychain ? ` ${JSON.stringify(this.keychain)}` : "";
+    const line = `add-generic-password -s ${service} -a ${name} -l "taintwall-mcp ${name}"${prompt ? ' -T ""' : ""} -X ${hex}${kc}\n`;
+    const r = await this.run(this.bin, ["-i"], line);
+    if (r.code !== 0 || /error|returned -\d+/i.test(r.stderr)) throw new Error(`taintwall-mcp: the macOS Keychain did not save secret "${name}" (${tidy(r.stderr) || `exit ${r.code}`})`);
+    // `security -i` can exit 0 without saving, so check it is there.
+    if (!(await this.exists(name, service))) throw new Error(`taintwall-mcp: the macOS Keychain did not save secret "${name}"`);
+  }
+
+  /** Saves a value. A replace never updates in place (that asks macOS for access, and keeps the old access setting):
+   *  the new value is saved under a staging service first, then the old item is deleted and the new one added, then
+   *  the staging copy goes. If it stops part way, the value is still found (get() falls back to the staging copy). */
   async set(name: string, value: string, opts: SetOptions = {}): Promise<void> {
     checkSecretName(name);
     checkSecretValue(value);
     const prompt = opts.promptOnRead ?? KEYCHAIN_PROMPT_ON_READ_DEFAULT;
     // The name goes in the index first, so a saved key is never hidden from `list`.
-    const listed = this.index.has(name);
     await this.index.add(name);
+    let staged = false;
     try {
-      // Replace, so the item's access setting always matches this call.
+      await this.removeAll(name, KEYCHAIN_STAGING);
+      await this.add(name, value, prompt, KEYCHAIN_STAGING);
+      staged = true;
       await this.removeAll(name);
-      const hex = Buffer.from(KEYCHAIN_PREFIX + Buffer.from(value, "utf8").toString("base64"), "utf8").toString("hex");
-      // The name is safe unquoted: only letters, digits and _ . -
-      const kc = this.keychain ? ` ${JSON.stringify(this.keychain)}` : "";
-      const line = `add-generic-password -s ${KEYCHAIN_SERVICE} -a ${name} -l "taintwall-mcp ${name}"${prompt ? ' -T ""' : ""} -X ${hex}${kc}\n`;
-      const r = await this.run(this.bin, ["-i"], line);
-      if (r.code !== 0 || /error|returned -\d+/i.test(r.stderr)) throw new Error(`taintwall-mcp: the macOS Keychain did not save secret "${name}" (${tidy(r.stderr) || `exit ${r.code}`})`);
-      // `security -i` can exit 0 without saving, so check it is there.
-      if (!(await this.exists(name))) throw new Error(`taintwall-mcp: the macOS Keychain did not save secret "${name}"`);
+      await this.add(name, value, prompt, KEYCHAIN_SERVICE);
+      await this.removeAll(name, KEYCHAIN_STAGING);
     } catch (e) {
       // Keep the index true to the Keychain: no item, no name.
-      if (!(await this.exists(name).catch(() => true))) await this.index.remove(name).catch(() => {});
-      void listed;
+      const left = (await this.exists(name).catch(() => true)) || (await this.exists(name, KEYCHAIN_STAGING).catch(() => true));
+      if (!left) await this.index.remove(name).catch(() => {});
+      if (staged) throw new Error(`${(e as Error).message}. The new value is kept as a staging copy and is still used; run secret set ${name} again`);
       throw e;
     }
   }
 
   /** Deletes every item with this name (there can be copies). True if there was one. */
-  private async removeAll(name: string): Promise<boolean> {
+  private async removeAll(name: string, service = KEYCHAIN_SERVICE): Promise<boolean> {
     let had = false;
     for (let i = 0; i < 20; i++) {
-      const r = await this.run(this.bin, ["delete-generic-password", ...this.ids(name), ...this.kc()]);
+      const r = await this.run(this.bin, ["delete-generic-password", ...this.ids(name, service), ...this.kc()]);
       if (r.code === 44) return had;
       if (r.code !== 0) throw new Error(`taintwall-mcp: the macOS Keychain could not delete secret "${name}" (${tidy(r.stderr) || `exit ${r.code}`})`);
       had = true;
@@ -203,6 +219,7 @@ export class KeychainStore implements SecretStore {
   async delete(name: string): Promise<boolean> {
     checkSecretName(name);
     const had = await this.removeAll(name);
+    await this.removeAll(name, KEYCHAIN_STAGING);
     await this.index.remove(name);   // only after the Keychain says it is gone
     return had;
   }
@@ -387,22 +404,35 @@ export class FileSecretStore implements SecretStore {
     checkSecretName(name);
     checkSecretValue(value);
     ensurePrivateDir(this.dir);
-    await withFileLock(`${this.path}.lock`, async () => {
-      const existing = this.read();
-      const { file, key } = existing ? { file: existing, key: await this.keyFor(existing) } : await this.create();
-      file.entries[name] = seal(key, value, name);
-      writeFileAtomic(this.path, `${JSON.stringify(file, null, 2)}\n`);
-    });
+    // The passphrase is asked for before the lock is taken, so a person typing never holds it. If the file changed
+    // meanwhile (made by another process), try again.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const before = this.read();
+      const prepared = before ? { file: null, key: await this.keyFor(before) } : await this.create();
+      const salt = before ? before.kdf.salt : prepared.file!.kdf.salt;
+      const done = await withFileLock(`${this.path}.lock`, () => {
+        const cur = this.read();
+        if (cur ? cur.kdf.salt !== salt : before !== null) return false;
+        const file = cur ?? prepared.file!;
+        file.entries[name] = seal(prepared.key, value, name);
+        writeFileAtomic(this.path, `${JSON.stringify(file, null, 2)}\n`);
+        return true;
+      });
+      if (done) return;
+    }
+    throw new Error(`taintwall-mcp: ${this.path} kept changing; try again`);
   }
 
   async delete(name: string): Promise<boolean> {
     checkSecretName(name);
-    if (!existsSync(this.path)) return false;
-    return withFileLock(`${this.path}.lock`, async () => {
+    const before = this.read();
+    if (!before || !own(before.entries, name)) return false;
+    // Deleting needs the passphrase too, so a wrong one can't remove a key. Asked for before the lock.
+    await this.keyFor(before);
+    return withFileLock(`${this.path}.lock`, () => {
       const f = this.read();
       if (!f || !own(f.entries, name)) return false;
-      // Deleting needs the passphrase too, so a wrong one can't remove a key.
-      await this.keyFor(f);
+      if (f.kdf.salt !== before.kdf.salt) throw new Error(`taintwall-mcp: ${this.path} changed; try again`);
       delete f.entries[name];
       writeFileAtomic(this.path, `${JSON.stringify(f, null, 2)}\n`);
       return true;
@@ -467,10 +497,32 @@ export function resolveCommand(command: string, env: NodeJS.ProcessEnv = process
   return command;
 }
 
-/** The program (found on PATH) and its arguments, and a hash of them. */
-export function commandFingerprint(command: string, args: string[], env: NodeJS.ProcessEnv = process.env): { argv: string[]; fp: string } {
-  const argv = [resolveCommand(command, env), ...args];
-  return { argv, fp: createHash("sha256").update(JSON.stringify(argv)).digest("hex") };
+const sha256 = (b: string | Buffer) => createHash("sha256").update(b).digest("hex");
+const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
+
+export interface Fingerprint {
+  /** The program's real path (links followed) and the arguments: what is shown and what runs. */
+  argv: string[];
+  /** A hash of argv: the same command, whatever its script holds. */
+  key: string;
+  /** A hash of argv plus the script's content: what an allow binds to. */
+  fp: string;
+  /** When the first argument is a local file (node server.js): its real path and sha256. */
+  script?: { path: string; sha256: string };
+}
+
+/** The program (found on PATH, links followed) and its arguments, and hashes of them. When the first argument is a
+ *  local file, its content is hashed too, so an edited script needs a new allow. */
+export function commandFingerprint(command: string, args: string[], env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): Fingerprint {
+  const argv = [real(resolveCommand(command, env, cwd)), ...args];
+  const key = sha256(JSON.stringify(argv));
+  let script: Fingerprint["script"];
+  const first = args[0];
+  if (first && !first.startsWith("-")) {
+    const p = resolve(cwd, first);
+    try { if (statSync(p).isFile()) script = { path: real(p), sha256: sha256(readFileSync(p)) }; } catch { /* not a local file */ }
+  }
+  return { argv, key, fp: script ? sha256(JSON.stringify([argv, script])) : key, ...(script ? { script } : {}) };
 }
 
 /** Quotes a command for showing it to a person to copy into a POSIX shell. */
@@ -478,9 +530,41 @@ export function shellQuote(argv: string[]): string {
   return argv.map((a) => /^[\w./:=@%+,-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`).join(" ");
 }
 
-interface Binding { fp: string; command: string[]; at: number }
+/** The environment recorded when a command is allowed: PATH and the home folder, from the terminal that ran allow. */
+export interface BindingEnv { PATH?: string; HOME?: string; USERPROFILE?: string }
 
-/** Which server commands may get which secret: `secret-bindings.json` in the taintwall folder (0600). */
+export interface Binding {
+  key: string;
+  fp: string;
+  command: string[];
+  script?: { path: string; sha256: string };
+  /** Used as is for the server, never the client's. */
+  env: BindingEnv;
+  /** Extra variables passed through from the proxy's environment (secret allow --env NAME). */
+  pass: string[];
+  at: number;
+}
+
+/** Variables that may never be passed with --env: they unlock the store, are recorded, or load code. */
+export function checkPassName(name: string): void {
+  checkEnvName(name);
+  const u = name.toUpperCase();
+  if (u === "PATH" || u === "HOME" || u === "USERPROFILE") throw new Error(`taintwall-mcp: ${name} is recorded when you allow a command; it is not passed with --env`);
+  if (CODE_LOADING_ENV.test(u)) throw new Error(`taintwall-mcp: ${name} makes programs load extra code; it is never passed to a server that gets a secret`);
+}
+
+/** What `secret allow` records from the terminal it runs in. */
+export function recordEnv(env: NodeJS.ProcessEnv = process.env): BindingEnv {
+  const out: BindingEnv = {};
+  if (env.PATH) out.PATH = env.PATH;
+  if (env.HOME) out.HOME = env.HOME;
+  if (process.platform === "win32" && env.USERPROFILE) out.USERPROFILE = env.USERPROFILE;
+  return out;
+}
+
+export type BindingCheck = { status: "ok"; binding: Binding } | { status: "changed"; binding: Binding } | { status: "no" };
+
+/** Which server commands may get which secret: `secret-bindings.json` in the secrets folder (0600). */
 export class SecretBindings {
   readonly path: string;
   constructor(private readonly dir: string) { this.path = join(dir, "secret-bindings.json"); }
@@ -491,7 +575,11 @@ export class SecretBindings {
     if (!v || typeof v.bindings !== "object" || v.bindings === null) return out;
     for (const [name, list] of Object.entries(v.bindings)) {
       if (!SECRET_NAME.test(name) || RESERVED_NAMES.has(name) || !Array.isArray(list)) continue;
-      out.set(name, list.filter((b): b is Binding => b && typeof b.fp === "string" && Array.isArray(b.command)));
+      out.set(name, list.filter((b): b is Binding => b && typeof b.fp === "string" && typeof b.key === "string" && Array.isArray(b.command)).map((b) => ({
+        ...b,
+        env: b.env && typeof b.env === "object" ? b.env : {},
+        pass: Array.isArray(b.pass) ? b.pass.filter((n: unknown): n is string => typeof n === "string") : [],
+      })));
     }
     return out;
   }
@@ -503,34 +591,69 @@ export class SecretBindings {
   }
 
   list(name: string): Binding[] { checkSecretName(name); return this.read().get(name) ?? []; }
-  isAllowed(name: string, fp: string): boolean { return this.list(name).some((b) => b.fp === fp); }
 
-  async allow(name: string, argv: string[], fp: string): Promise<boolean> {
+  /** ok: allowed. changed: this command was allowed, but its program or script is not the same now. no: never. */
+  check(name: string, f: Fingerprint): BindingCheck {
+    const list = this.list(name);
+    const exact = list.find((b) => b.fp === f.fp);
+    if (exact) return { status: "ok", binding: exact };
+    const same = list.find((b) => b.key === f.key);
+    return same ? { status: "changed", binding: same } : { status: "no" };
+  }
+
+  /** Allows a command (replacing an older allow of the same command). */
+  async allow(name: string, f: Fingerprint, env: BindingEnv, pass: string[] = []): Promise<void> {
     checkSecretName(name);
+    for (const n of pass) checkPassName(n);
     ensurePrivateDir(this.dir);
-    return withFileLock(`${this.path}.lock`, () => {
+    await withFileLock(`${this.path}.lock`, () => {
       const m = this.read();
-      const list = m.get(name) ?? [];
-      if (list.some((b) => b.fp === fp)) return false;
-      m.set(name, [...list, { fp, command: argv, at: Date.now() }]);
+      const list = (m.get(name) ?? []).filter((b) => b.key !== f.key);
+      m.set(name, [...list, { key: f.key, fp: f.fp, command: f.argv, ...(f.script ? { script: f.script } : {}), env, pass: [...new Set(pass)].sort(), at: Date.now() }]);
       this.write(m);
-      return true;
     });
   }
 
-  async revoke(name: string, fp: string): Promise<boolean> {
+  async revoke(name: string, f: Fingerprint): Promise<boolean> {
     checkSecretName(name);
     if (!existsSync(this.path)) return false;
     return withFileLock(`${this.path}.lock`, () => {
       const m = this.read();
       const list = m.get(name) ?? [];
-      const next = list.filter((b) => b.fp !== fp);
+      const next = list.filter((b) => b.key !== f.key);
       if (next.length === list.length) return false;
       m.set(name, next);
       this.write(m);
       return true;
     });
   }
+}
+
+/** Variables a server that gets a secret still inherits from the proxy: locale, time zone, temp folder, user name,
+ *  shell and terminal, and on Windows the system folders. Everything else comes from the binding. */
+const SAFE_ENV = /^(LANG|LANGUAGE|LC_[A-Z_]+|TZ|TMPDIR|TEMP|TMP|USER|LOGNAME|USERNAME|SHELL|TERM)$/;
+const WINDOWS_ENV = /^(SYSTEMROOT|COMSPEC|PATHEXT|WINDIR|SYSTEMDRIVE)$/;
+
+/** The environment for a server that gets secrets. It is not the proxy's (which the client's config controls): only
+ *  SAFE_ENV, the names the binding passes, PATH and the home folder recorded in the binding, and the secrets. */
+export function serverEnv(base: NodeJS.ProcessEnv, bindings: Binding[], secrets: Map<string, string>): NodeJS.ProcessEnv {
+  const first = bindings[0];
+  if (!first) throw new Error("taintwall-mcp: no binding");
+  const sig = (b: Binding) => JSON.stringify([b.env.PATH ?? null, b.env.HOME ?? null, b.env.USERPROFILE ?? null]);
+  if (bindings.some((b) => sig(b) !== sig(first))) throw new Error("taintwall-mcp: the secrets for this server were allowed with different PATH or home folders. Run secret allow again for each of them from the same terminal");
+  if (!first.env.PATH || !(first.env.HOME || first.env.USERPROFILE)) throw new Error("taintwall-mcp: the allow for this server has no PATH or home folder recorded. Run secret allow again in a terminal");
+  const pass = new Set(bindings.flatMap((b) => b.pass).map((n) => n.toUpperCase()));
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(base)) {
+    const u = k.toUpperCase();
+    if (u.startsWith(SECRET_ENV_PREFIX) || CODE_LOADING_ENV.test(u)) continue;
+    if (SAFE_ENV.test(u) || (process.platform === "win32" && WINDOWS_ENV.test(u)) || pass.has(u)) out[k] = v;
+  }
+  out.PATH = first.env.PATH;
+  if (first.env.HOME) out.HOME = first.env.HOME;
+  if (first.env.USERPROFILE) out.USERPROFILE = first.env.USERPROFILE;
+  for (const [k, v] of secrets) out[k] = v;
+  return out;
 }
 
 // ---------- using them ----------
@@ -574,9 +697,9 @@ export function parseEnvSecret(spec: string): [string, string] {
   return [envName, secret];
 }
 
-/** Replaces every exact copy of a secret value with [secret]. Only string values are touched, never object keys, and
- *  in a JSON-RPC message only params, result and error (so jsonrpc, id and method are never changed). Exact copies
- *  only: an encoded, split or re-cased copy is not caught. */
+/** Replaces every exact copy of a secret value with [secret]. Only string values are touched, never object keys. In a
+ *  JSON-RPC message every string is scrubbed except `jsonrpc`; an `id` (chosen by the client) is kept unless it is
+ *  exactly a secret. Exact copies only: an encoded, split or re-cased copy is not caught. */
 export class SecretScrubber {
   private readonly values: string[];
   constructor(values: Iterable<string>) {
@@ -607,10 +730,29 @@ export class SecretScrubber {
 
   private message(m: unknown): unknown {
     if (Array.isArray(m)) return m.map((x) => this.message(x));
-    if (!m || typeof m !== "object") return m;
+    if (!m || typeof m !== "object") return this.deep(m);
     const out: Record<string, unknown> = {};
-    for (const [k, x] of Object.entries(m)) Object.defineProperty(out, k, { value: k === "params" || k === "result" || k === "error" ? this.deep(x) : x, enumerable: true, writable: true, configurable: true });
+    for (const [k, x] of Object.entries(m)) {
+      const v = k === "jsonrpc" ? x : k === "id" ? (typeof x === "string" && this.values.includes(x) ? "[secret]" : x) : this.deep(x);
+      Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+    }
     return out;
+  }
+
+  /** For text read in pieces: how much of `buf` can be scrubbed and passed on now. The rest (up to the longest secret,
+   *  less one character) is kept, so a secret cut across two pieces is still caught whole. */
+  safeCut(buf: string): number {
+    const longest = this.values[0]?.length ?? 1;
+    let cut = Math.max(0, buf.length - (longest - 1));
+    for (let moved = true; moved;) {
+      moved = false;
+      for (const v of this.values) {
+        // An occurrence that starts before the cut and ends after it: cut before it.
+        let i = buf.lastIndexOf(v, cut - 1);
+        while (i >= 0 && i < cut && i + v.length > cut) { cut = i; moved = true; i = buf.lastIndexOf(v, cut - 1); }
+      }
+    }
+    return cut;
   }
 
   /** One JSON-RPC line. Unchanged (byte for byte) unless a secret is in it. */

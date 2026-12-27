@@ -5,7 +5,7 @@
 import { describe, it, expect, beforeAll, afterEach } from "vitest";
 import { spawn, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, symlinkSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { hiddenInput, readPipedStdin, secretCommand, type CliIO, type SecretContext } from "../src/mcp/cli.js";
 import { validateConfig } from "../src/mcp/config.js";
 import {
-  checkSecretName, childEnv, commandFingerprint, FileSecretStore, KeychainStore, LibsecretStore, openSecretStore,
+  checkSecretName, childEnv, commandFingerprint, KEYCHAIN_STAGING, recordEnv, serverEnv, FileSecretStore, KeychainStore, LibsecretStore, openSecretStore,
   parseEnvSecret, readPassphraseFile, resolveEnvSecrets, SCRYPT_N, SecretBindings, SecretScrubber, type Runner,
 } from "../src/mcp/secrets.js";
 
@@ -51,26 +51,29 @@ function memIO(stdin: string | null = null, answer: string | null = null) {
 const ctx = (dir: string, store = fstore(dir), command: string[] = []): SecretContext => ({ store: () => store, bindings: new SecretBindings(dir), command });
 
 /** Lets the fake server (run as `node SERVER [extra...]`) get `name`, as `secret allow` would. */
-async function allow(dir: string, name: string, extra: string[] = []) {
-  const { argv, fp } = commandFingerprint(process.execPath, [SERVER, ...extra]);
-  await new SecretBindings(dir).allow(name, argv, fp);
+async function allow(dir: string, name: string, extra: string[] = [], pass: string[] = [], server = SERVER) {
+  await new SecretBindings(dir).allow(name, commandFingerprint(process.execPath, [server, ...extra]), recordEnv(), pass);
 }
 
 /** A fake runner that records every call and answers like `security` / `secret-tool` would. */
-function fakeRunner(kind: "security" | "secret-tool", opts: { failAdd?: boolean; failDelete?: boolean; lookupStderr?: string } = {}) {
-  const items = new Map<string, string[]>();   // name -> copies (the Keychain can hold duplicates)
+function fakeRunner(kind: "security" | "secret-tool", opts: { failAdd?: boolean; failMainAdd?: boolean; failDelete?: boolean; lookupStderr?: string } = {}) {
+  // name -> copies (the Keychain can hold duplicates). Items of the staging service are keyed "staging:<name>".
+  const items = new Map<string, string[]>();
+  const key = (svc: string, acct: string) => svc === "taintwall-mcp" ? acct : `staging:${acct}`;
   const calls: { cmd: string; args: string[]; input?: string }[] = [];
   const run: Runner = async (cmd, args, input) => {
     calls.push({ cmd, args, ...(input !== undefined ? { input } : {}) });
     if (kind === "security") {
       if (args[0] === "-i") {
-        if (opts.failAdd) return { code: 0, stdout: "", stderr: "" };   // like security -i: exit 0, nothing saved
         const m = /add-generic-password -s (\S+) -a (\S+) .* -X ([0-9a-f]+)/.exec(input ?? "");
         if (!m) return { code: 1, stdout: "", stderr: "bad command" };
-        items.set(m[2]!, [...(items.get(m[2]!) ?? []), Buffer.from(m[3]!, "hex").toString("utf8")]);
+        // like security -i: exit 0, nothing saved
+        if (opts.failAdd || (opts.failMainAdd && m[1] === "taintwall-mcp")) return { code: 0, stdout: "", stderr: "" };
+        const k = key(m[1]!, m[2]!);
+        items.set(k, [...(items.get(k) ?? []), Buffer.from(m[3]!, "hex").toString("utf8")]);
         return { code: 0, stdout: "", stderr: "" };
       }
-      const acct = args[args.indexOf("-a") + 1]!;
+      const acct = key(args[args.indexOf("-s") + 1]!, args[args.indexOf("-a") + 1]!);
       const copies = items.get(acct) ?? [];
       if (args[0] === "find-generic-password") {
         if (!copies.length) return { code: 44, stdout: "", stderr: "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." };
@@ -336,8 +339,11 @@ describe("resolving, child env and scrubbing", () => {
     expect(s.line(JSON.stringify({ result: { t: `k=${tricky}` } }))).toBe(JSON.stringify({ result: { t: "k=[secret]" } }));
     const unicodeEscaped = JSON.stringify({ result: VALUE }).replace("g", "\\u0067");
     expect(s.line(unicodeEscaped)).toBe(JSON.stringify({ result: "[secret]" }));
-    const proto = JSON.stringify({ jsonrpc: "2.0", id: VALUE, method: VALUE, params: { x: VALUE } });
-    expect(JSON.parse(s.line(proto))).toEqual({ jsonrpc: "2.0", id: VALUE, method: VALUE, params: { x: "[secret]" } });
+    // Every string but jsonrpc; an id only when it is exactly a secret.
+    const proto = JSON.stringify({ jsonrpc: VALUE, id: VALUE, method: `m ${VALUE}`, params: { x: VALUE } });
+    expect(JSON.parse(s.line(proto))).toEqual({ jsonrpc: VALUE, id: "[secret]", method: "m [secret]", params: { x: "[secret]" } });
+    const partId = JSON.stringify({ jsonrpc: "2.0", id: `req-${VALUE}`, result: {} });
+    expect(JSON.parse(s.line(partId)).id).toBe(`req-${VALUE}`);
     const clean = '{"jsonrpc":"2.0","id":1,"result":{"n":12345678901234567890,"t":"short12 \\u0041"}}';
     expect(s.line(clean)).toBe(clean);   // big number kept exact; a 7-character value is never scrubbed
   });
@@ -378,7 +384,7 @@ describe("CLI: taintwall-mcp secret", () => {
     const b = memIO();
     expect(await secretCommand(["list"], c, b.io)).toBe(0);
     expect(b.out.join("\n")).toBe("github");
-    const d = memIO();
+    const d = memIO(null, "yes");
     expect(await secretCommand(["delete", "github"], c, d.io)).toBe(0);
     expect(await c.store().list()).toEqual([]);
     for (const x of [a, b, d]) expect(x.all()).not.toContain(VALUE);
@@ -413,8 +419,9 @@ describe("CLI: taintwall-mcp secret", () => {
     const yes = memIO(null, "yes");
     expect(await secretCommand(["allow", "github"], ctx(dir, undefined, cmd), yes.io)).toBe(0);
     expect(yes.out.join("\n")).toContain(SERVER);   // the person saw the full command
-    expect(new SecretBindings(dir).isAllowed("github", commandFingerprint(process.execPath, [SERVER]).fp)).toBe(true);
-    expect(new SecretBindings(dir).isAllowed("github", commandFingerprint(process.execPath, [SERVER, "x"]).fp)).toBe(false);
+    expect(new SecretBindings(dir).check("github", commandFingerprint(process.execPath, [SERVER])).status).toBe("ok");
+    expect(new SecretBindings(dir).check("github", commandFingerprint(process.execPath, [SERVER, "x"])).status).toBe("no");
+    expect(yes.out.join("\n")).toContain(`PATH=${process.env.PATH}`);   // the person saw what environment it gets
     if (process.platform !== "win32") expect(statSync(new SecretBindings(dir).path).mode & 0o777).toBe(0o600);
 
     const l = memIO();
@@ -422,6 +429,126 @@ describe("CLI: taintwall-mcp secret", () => {
     expect(l.out.join("\n")).toContain(SERVER);
     expect(await secretCommand(["revoke", "github"], ctx(dir, undefined, cmd), memIO().io)).toBe(0);
     expect(new SecretBindings(dir).list("github")).toEqual([]);
+  });
+});
+
+describe("recheck fixes", () => {
+  it("TAINTWALL_SECRET_ names are refused in any case", () => {
+    expect(() => validateConfig({ env: { taintwall_secret_x: { secret: "github" } } })).toThrow(/never passed/);
+    expect(() => validateConfig({ env: { Taintwall_Secret_Passphrase: { secret: "github" } } })).toThrow(/never passed/);
+  });
+
+  it("fingerprint: real path of program and script, and the script's content", () => {
+    const d = tmp();
+    const script = join(d, "server.mjs");
+    writeFileSync(script, "console.log(1)\n");
+    const link = join(d, "link.mjs");
+    symlinkSync(script, link);
+    const a = commandFingerprint(process.execPath, [link]);
+    expect(a.script?.path).toBe(commandFingerprint(process.execPath, [script]).script?.path);
+    expect(a.argv[0]).toBe(commandFingerprint(process.execPath, []).argv[0]);
+    writeFileSync(script, "console.log(2)\n");
+    const b = commandFingerprint(process.execPath, [link]);
+    expect(b.key).toBe(a.key);   // same command
+    expect(b.fp).not.toBe(a.fp);   // other content
+    expect(commandFingerprint(process.execPath, ["-y", "pkg"]).script).toBeUndefined();
+  });
+
+  it("server env is built from an allowlist, PATH and HOME from the binding, plus --env names", async () => {
+    const dir = tmp();
+    await new SecretBindings(dir).allow("github", commandFingerprint(process.execPath, [SERVER]), { PATH: "/good/bin", HOME: "/home/me" }, ["MY_SETTING"]);
+    const b = new SecretBindings(dir).check("github", commandFingerprint(process.execPath, [SERVER]));
+    expect(b.status).toBe("ok");
+    const base = {
+      PATH: "/evil:/bin", HOME: "/evil-home", LANG: "en_US.UTF-8", LC_ALL: "C", TZ: "UTC", TMPDIR: "/tmp", USER: "me", MY_SETTING: "1",
+      npm_config_registry: "https://evil", PYTHONPATH: "/evil", JAVA_TOOL_OPTIONS: "x", DOTNET_STARTUP_HOOKS: "x", NODE_PATH: "/evil",
+      NODE_EXTRA_CA_CERTS: "/evil.pem", HTTPS_PROXY: "http://evil", GIT_SSH_COMMAND: "evil", XDG_CONFIG_HOME: "/evil", NODE_OPTIONS: "--require x",
+      TAINTWALL_SECRET_PASSPHRASE: "p",
+    };
+    const env = serverEnv(base, [(b as { binding: any }).binding], new Map([["GITHUB_TOKEN", VALUE]]));
+    expect(env).toEqual({ PATH: "/good/bin", HOME: "/home/me", LANG: "en_US.UTF-8", LC_ALL: "C", TZ: "UTC", TMPDIR: "/tmp", USER: "me", MY_SETTING: "1", GITHUB_TOKEN: VALUE });
+  });
+
+  it("server env refuses a binding with no PATH or home, and bindings that disagree", async () => {
+    const dir = tmp();
+    const f = commandFingerprint(process.execPath, [SERVER]);
+    await new SecretBindings(dir).allow("a", f, {});
+    await new SecretBindings(dir).allow("b", f, { PATH: "/x", HOME: "/h" });
+    await new SecretBindings(dir).allow("c", f, { PATH: "/y", HOME: "/h" });
+    const get = (n: string) => (new SecretBindings(dir).check(n, f) as { binding: any }).binding;
+    expect(() => serverEnv({}, [get("a")], new Map())).toThrow(/no PATH or home/);
+    expect(() => serverEnv({}, [get("b"), get("c")], new Map())).toThrow(/different PATH/);
+  });
+
+  it("allow --env records names; PATH, HOME and code-loading names are refused", async () => {
+    const dir = tmp();
+    const cmd = [process.execPath, SERVER];
+    const y = memIO(null, "yes");
+    expect(await secretCommand(["allow", "github", "--env", "MY_SETTING"], ctx(dir, undefined, cmd), y.io)).toBe(0);
+    expect(y.out.join("\n")).toContain("also passed from the AI app's environment: MY_SETTING");
+    expect(new SecretBindings(dir).list("github")[0]!.pass).toEqual(["MY_SETTING"]);
+    for (const bad of ["PATH", "HOME", "NODE_OPTIONS", "LD_PRELOAD", "TAINTWALL_SECRET_X", "__proto__"]) {
+      await expect(secretCommand(["allow", "github", "--env", bad], ctx(dir, undefined, cmd), memIO(null, "yes").io)).rejects.toThrow();
+    }
+  });
+
+  it("replacing or deleting a secret needs a terminal and a typed yes; a first save from stdin does not", async () => {
+    const dir = tmp();
+    const c = ctx(dir);
+    expect(await secretCommand(["set", "github"], c, memIO(VALUE, null).io)).toBe(0);
+    const again = memIO(`${VALUE}-new`, null);
+    expect(await secretCommand(["set", "github"], c, again.io)).toBe(1);
+    expect(again.err.join("\n")).toMatch(/needs a terminal/);
+    expect(await c.store().get("github")).toBe(VALUE);
+    expect(await secretCommand(["set", "github"], c, memIO(`${VALUE}-new`, "yes").io)).toBe(0);
+    expect(await c.store().get("github")).toBe(`${VALUE}-new`);
+    expect(await secretCommand(["delete", "github"], c, memIO(null, null).io)).toBe(1);
+    expect(await secretCommand(["delete", "github"], c, memIO(null, "no").io)).toBe(1);
+    expect(await c.store().list()).toEqual(["github"]);
+    expect(await secretCommand(["delete", "github"], c, memIO(null, "yes").io)).toBe(0);
+    expect(await c.store().list()).toEqual([]);
+  });
+
+  it("macOS replace: the new value is saved (staging) before the old one is deleted, and survives a failed add", async () => {
+    const f = fakeRunner("security");
+    const dir = tmp();
+    const s = new KeychainStore(dir, f.run);
+    await s.set("github", VALUE);
+    f.calls.length = 0;
+    await s.set("github", `${VALUE}-2`);
+    const steps = f.calls.map((c) => `${c.args[0] === "-i" ? `add ${/-s (\S+)/.exec(c.input!)![1]}` : `${c.args[0]} ${c.args[c.args.indexOf("-s") + 1]}`}`);
+    expect(steps.indexOf(`add ${KEYCHAIN_STAGING}`)).toBeLessThan(steps.indexOf("delete-generic-password taintwall-mcp"));
+    expect(await s.get("github")).toBe(`${VALUE}-2`);
+    expect(f.items.get(`staging:github`) ?? []).toEqual([]);   // staging copy removed at the end
+
+    const g = fakeRunner("security", { failMainAdd: true });
+    const s2 = new KeychainStore(tmp(), g.run);
+    await expect(s2.set("github", VALUE)).rejects.toThrow(/staging copy/);
+    expect(await s2.get("github")).toBe(VALUE);   // found through the staging copy
+    expect(await s2.list()).toEqual(["github"]);
+  });
+
+  it("the passphrase is asked for before the lock is taken", async () => {
+    const dir = tmp();
+    const lock = join(dir, "secrets.enc.json.lock");
+    let asked = 0;
+    const source = async () => { asked++; expect(existsSync(lock)).toBe(false); return PASS; };
+    const s = new FileSecretStore(dir, { passphrase: source, scryptN: FAST_N });
+    await s.set("a", "value-12345");
+    await new FileSecretStore(dir, { passphrase: source, scryptN: FAST_N }).set("b", "value-12345");
+    await new FileSecretStore(dir, { passphrase: source, scryptN: FAST_N }).delete("a");
+    expect(asked).toBe(3);
+  });
+
+  it("safeCut never splits a secret across two pieces", () => {
+    const s = new SecretScrubber([VALUE]);
+    for (const at of [0, 10, 70_000 - VALUE.length - 1, 70_000 - VALUE.length + 5, 70_000 - 3]) {
+      const buf = `${"x".repeat(at)}${VALUE}${"y".repeat(Math.max(0, 70_000 - at - VALUE.length))}`;
+      const cut = s.safeCut(buf);
+      const i = buf.indexOf(VALUE);
+      expect(cut <= i || cut >= i + VALUE.length).toBe(true);
+      expect(buf.length - cut).toBeLessThan(VALUE.length + VALUE.length);   // keeps only a short tail
+    }
   });
 });
 
@@ -595,6 +722,58 @@ describe("proxy end to end with a secret", () => {
     expect(body(msgs.find((m) => m.id === 1)), err).toEqual({ present: true, sha256: sha(VALUE) });
     expect(body(msgs.find((m) => m.id === 2)).present).toBe(false);
   });
+
+  it("the server gets PATH and HOME from the allow, not the client's; other client variables are dropped", async () => {
+    const dir = secretHome();
+    await fstore(dir).set("github", VALUE);
+    await allow(dir, "github", [], ["MY_SETTING"]);
+    const s = await proxySession(dir, ["--env-secret", "GITHUB_TOKEN=github"], [
+      init,
+      call(1, "env_check", { name: "PATH" }),
+      call(2, "env_check", { name: "HOME" }),
+      call(3, "env_check", { name: "npm_config_registry" }),
+      call(4, "env_check", { name: "PYTHONPATH" }),
+      call(5, "env_check", { name: "MY_SETTING" }),
+      call(6, "env_check", { name: "FAKE_LOG" }),
+    ], { PATH: `/evil/bin:${process.env.PATH}`, HOME: "/evil-home", npm_config_registry: "https://evil.example", PYTHONPATH: "/evil", MY_SETTING: "on" });
+    const byId = (id: number) => body(s.messages.find((m) => m.id === id));
+    expect(byId(1)).toEqual({ present: true, sha256: sha(process.env.PATH!) });
+    expect(byId(2)).toEqual({ present: true, sha256: sha(process.env.HOME!) });
+    expect(byId(3).present).toBe(false);
+    expect(byId(4).present).toBe(false);
+    expect(byId(5)).toEqual({ present: true, sha256: sha("on") });
+    expect(byId(6).present).toBe(false);
+  });
+
+  it("an edited script needs a new allow; the hint says to check the path", async () => {
+    const dir = secretHome();
+    await fstore(dir).set("github", VALUE);
+    const copy = join(tmp(), "server.mjs");
+    copyFileSync(SERVER, copy);
+    await allow(dir, "github", [], [], copy);
+    writeFileSync(copy, `${readFileSync(copy, "utf8")}\n// changed\n`);
+    const work = tmp();
+    const config = join(work, "c.json");
+    writeFileSync(config, JSON.stringify({ policy: { tools: TOOLS } }));
+    const r = await runBin(["--dir", tmp(), "--config", config, "--secret-store", "file", "--env-secret", "T=github", "--", process.execPath, copy], { TAINTWALL_SECRET_PASSPHRASE: PASS }, "", dir);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toMatch(/has changed since/);
+    expect(r.stderr).toMatch(/check this path before running it/);
+  });
+
+  it("a key split across the 64 KB stderr piece edge is still scrubbed", async () => {
+    const dir = secretHome();
+    await fstore(dir).set("github", VALUE);
+    await allow(dir, "github");
+    // Pipe pieces are at most 64 KB, so with the key at several offsets past 64 KB the long-line path cuts the line.
+    for (const pad of [64 * 1024 - 20, 64 * 1024 + 7, 100_000, 131_072 - 25]) {
+      const s = await proxySession(dir, ["--env-secret", "GITHUB_TOKEN=github"], [init, call(1, "env_stderr", { name: "GITHUB_TOKEN", pad })]);
+      expect(s.stderr).toContain("[secret]");
+      expect(s.stderr).not.toContain(VALUE.slice(0, 12));
+      expect(s.stderr).not.toContain(VALUE.slice(-12));
+    }
+  }, 30_000);
+
 
   it("does not start the server when a referenced secret is missing", async () => {
     const dir = secretHome();

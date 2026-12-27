@@ -13,7 +13,7 @@ import { Approvals, hmacApprover, signAnswerHmac } from "../approvals.js";
 import { FileApprovalStore, loadOrCreateKey } from "../stores/file.js";
 import type { ApprovalRecord } from "../stores/types.js";
 import { argsCard, cleanForDisplay, fullArgs } from "./display.js";
-import { checkSecretName, commandFingerprint, shellQuote, type SecretBindings, type SecretStore } from "./secrets.js";
+import { checkPassName, checkSecretName, commandFingerprint, recordEnv, shellQuote, type SecretBindings, type SecretStore } from "./secrets.js";
 
 export interface CliIO {
   out: (text: string) => void;
@@ -222,7 +222,8 @@ const SECRET_HELP = `Keep API keys out of the AI app's config: the proxy holds t
 command you allowed.
 
   taintwall-mcp secret set <name> [--no-prompt]    asks for the value (hidden), or reads it from stdin
-  taintwall-mcp secret allow <name> -- <command>    in a terminal: let this exact server command get it
+  taintwall-mcp secret allow <name> [--env NAME] -- <command>
+                                                    in a terminal: let this exact server command get it
   taintwall-mcp secret allow --list <name>          which commands may get it
   taintwall-mcp secret revoke <name> -- <command>
   taintwall-mcp secret list                         names only, never values
@@ -233,6 +234,8 @@ or on the command line:      --env-secret GITHUB_TOKEN=<name>
 
 Names are 1 to 64 letters, digits or _ . -   The value is never taken from the command line.
 --no-prompt (macOS): do not ask each time the key is read. Then any program running as you can read it.
+A server that gets a secret does not inherit the client's environment: it gets PATH and HOME as they were in the
+terminal that ran allow, a few safe variables (locale, time zone, temp folder), and any --env NAME you allowed.
 Store: --secret-store keychain|libsecret|file (default: Keychain on macOS, secret-tool on Linux, else an encrypted file).`;
 
 export interface SecretContext {
@@ -243,10 +246,25 @@ export interface SecretContext {
   command: string[];
 }
 
+/** Asks a person to type yes. False (with a message) when there is no terminal or the answer is not yes. */
+async function confirmYes(io: CliIO, question: string): Promise<boolean> {
+  const a = await io.ask(question);
+  if (a === null) { io.err("This needs a terminal, so that a person sees it first. Run it yourself in a terminal window."); return false; }
+  if (a.trim().toLowerCase() !== "yes") { io.err("Nothing changed."); return false; }
+  return true;
+}
+
 /** `taintwall-mcp secret ...`. Never prints a value. */
 export async function secretCommand(argv: string[], ctx: SecretContext, io: CliIO): Promise<number> {
-  const flags = new Set<string>(argv.filter((a) => a === "--no-prompt" || a === "--list"));
-  const args = argv.filter((a) => !flags.has(a));
+  const flags = new Set<string>();
+  const pass: string[] = [];
+  const args: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "--no-prompt" || a === "--list") flags.add(a);
+    else if (a === "--env") { const n = argv[++i]; if (!n) { io.err("--env needs a variable name"); return 2; } checkPassName(n); pass.push(n); }
+    else args.push(a);
+  }
   const [sub, name, ...rest] = args;
   if (!sub || sub === "help" || sub === "--help") { io.out(SECRET_HELP); return sub ? 0 : 2; }
   if (sub === "list") {
@@ -263,40 +281,52 @@ export async function secretCommand(argv: string[], ctx: SecretContext, io: CliI
     return 2;
   }
   checkSecretName(name);
+  if (pass.length && sub !== "allow") { io.err("--env works only with secret allow"); return 2; }
 
   if (sub === "allow" && flags.has("--list")) {
     const list = ctx.bindings.list(name);
-    io.out(list.length ? list.map((b) => shellQuote(b.command)).join("\n") : `No server command may get secret ${name} yet.`);
+    if (!list.length) { io.out(`No server command may get secret ${name} yet.`); return 0; }
+    for (const b of list) io.out([shellQuote(b.command), ...(b.script ? [`  script: ${b.script.path} (sha256 ${b.script.sha256.slice(0, 16)}...)`] : []), `  PATH: ${b.env.PATH ?? "(none)"}`, `  home: ${b.env.HOME ?? b.env.USERPROFILE ?? "(none)"}`, ...(b.pass.length ? [`  also passes: ${b.pass.join(", ")}`] : [])].join("\n"));
     return 0;
   }
   if (sub === "allow" || sub === "revoke") {
     const [cmd, ...cmdArgs] = ctx.command;
     if (!cmd) { io.err(`Give the server command after --, for example: taintwall-mcp secret ${sub} ${name} -- npx -y @modelcontextprotocol/server-github`); return 2; }
-    const { argv: full, fp } = commandFingerprint(cmd, cmdArgs);
+    const f = commandFingerprint(cmd, cmdArgs);
     if (sub === "revoke") {
-      const done = await ctx.bindings.revoke(name, fp);
-      io.out(done ? `Secret ${name} will no longer be given to: ${shellQuote(full)}` : `Secret ${name} was not allowed for: ${shellQuote(full)}`);
+      const done = await ctx.bindings.revoke(name, f);
+      io.out(done ? `Secret ${name} will no longer be given to: ${shellQuote(f.argv)}` : `Secret ${name} was not allowed for: ${shellQuote(f.argv)}`);
       return done ? 0 : 1;
     }
+    const env = recordEnv();
+    if (!env.PATH || !(env.HOME || env.USERPROFILE)) { io.err("taintwall-mcp: this terminal has no PATH or HOME set, and the server needs them. Set them and try again."); return 1; }
     io.out([
       `Secret "${name}" would be given to this exact server command:`,
-      `  ${shellQuote(full)}`,
+      `  ${shellQuote(f.argv)}`,
+      ...(f.script ? [`  script: ${f.script.path} (sha256 ${f.script.sha256.slice(0, 16)}...); a changed script needs a new allow`] : []),
+      "It runs with this environment (from this terminal), not the AI app's:",
+      `  PATH=${env.PATH}`,
+      `  ${env.HOME ? `HOME=${env.HOME}` : `USERPROFILE=${env.USERPROFILE}`}`,
+      ...(pass.length ? [`  also passed from the AI app's environment: ${pass.join(", ")}`] : []),
       "That program gets the key. Allow only a command you trust and that you typed yourself.",
     ].join("\n"));
-    const a = await io.ask("\nType yes to allow it: ");
-    if (a === null) { io.err("This command needs a terminal, so that a person sees what gets the key. Run it yourself in a terminal window."); return 1; }
-    if (a.trim().toLowerCase() !== "yes") { io.err("Nothing changed."); return 1; }
-    const added = await ctx.bindings.allow(name, full, fp);
-    io.out(added ? `Allowed. The proxy will give ${name} to that command.` : "It was already allowed.");
+    if (!(await confirmYes(io, "\nType yes to allow it: "))) return 1;
+    await ctx.bindings.allow(name, f, env, pass);
+    io.out(`Allowed. The proxy will give ${name} to that command.`);
     return 0;
   }
 
   const store = ctx.store();
+  const exists = (await store.list()).includes(name);
   if (sub === "delete") {
+    if (!exists) { io.out(`There was no secret ${name} in the ${store.kind} store.`); return 1; }
+    if (!(await confirmYes(io, `Type yes to delete secret ${name} from the ${store.kind} store: `))) return 1;
     const had = await store.delete(name);
     io.out(had ? `Deleted secret ${name} from the ${store.kind} store.` : `There was no secret ${name} in the ${store.kind} store.`);
     return had ? 0 : 1;
   }
+  // Replacing a key needs a person at a terminal. A first save may come from stdin.
+  if (exists && !(await confirmYes(io, `Secret ${name} already exists. Type yes to replace it: `))) return 1;
   let value = await io.readStdin?.() ?? null;
   if (value === null) value = await io.askHidden?.(`Value for ${name} (it is not shown): `) ?? null;
   if (value === null) { io.err("taintwall-mcp: no value: run this in a terminal, or pipe the value on stdin"); return 1; }

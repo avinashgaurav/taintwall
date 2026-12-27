@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { approveCommand, denyCommand, pendingCommand, readHidden, secretCommand, showCommand, terminalIO } from "./cli.js";
 import { loadConfig, resolvePath, type ProxyConfig } from "./config.js";
 import {
-  commandFingerprint, envPassphrase, secretDir, MIN_PASSPHRASE_LENGTH, openSecretStore, parseEnvSecret, resolveEnvSecrets, SecretBindings, shellQuote,
+  commandFingerprint, envPassphrase, secretDir, serverEnv, type Binding, MIN_PASSPHRASE_LENGTH, openSecretStore, parseEnvSecret, resolveEnvSecrets, SecretBindings, shellQuote,
   type PassphraseSource,
 } from "./secrets.js";
 import { redactText } from "../redact.js";
@@ -146,24 +146,35 @@ async function main(argv: string[]): Promise<number> {
   for (const [k, v] of p.envSecrets) envMap.set(k, v);
   let secretEnv: Map<string, string> | undefined;
   let runCommand = command;
+  let serverEnvVars: NodeJS.ProcessEnv | undefined;
   if (envMap.size) {
     try {
-      const { argv: full, fp } = commandFingerprint(command, args);
+      const f = commandFingerprint(command, args);
       // Always the fixed per-user folder, never --dir: see secretDir().
       const sdir = secretDir();
       const bindings = new SecretBindings(sdir);
-      const refused = [...new Set(envMap.values())].filter((name) => !bindings.isAllowed(name, fp));
-      if (refused.length) {
-        process.stderr.write(redactText([
-          `taintwall-mcp: secret ${refused.map((n) => `"${n}"`).join(", ")} is not allowed for this server command, so the server was not started.`,
-          "If you trust this command, allow it yourself in a terminal:",
-          ...refused.map((n) => `  npx -y taintwall-mcp secret allow ${n} -- ${shellQuote(full)}`),
-        ].join("\n")).text + "\n");
+      const names = [...new Set(envMap.values())];
+      const checks = names.map((name) => ({ name, c: bindings.check(name, f) }));
+      const changed = checks.filter((x) => x.c.status === "changed");
+      const refused = checks.filter((x) => x.c.status === "no");
+      if (changed.length || refused.length) {
+        const lines = [`taintwall-mcp: the server was not started.`];
+        if (changed.length) lines.push(`Secret ${changed.map((x) => `"${x.name}"`).join(", ")} was allowed for this command, but the program or its script has changed since. Check it, then allow it again.`);
+        if (refused.length) lines.push(`Secret ${refused.map((x) => `"${x.name}"`).join(", ")} is not allowed for this server command.`);
+        lines.push(
+          "If you trust it, allow it yourself in a terminal. The program path below is what the AI app's PATH found; check this path before running it:",
+          ...[...changed, ...refused].map((x) => `  npx -y taintwall-mcp secret allow ${x.name} -- ${shellQuote(f.argv)}`),
+        );
+        process.stderr.write(`${redactText(lines.join("\n")).text}\n`);
         return 1;
       }
+      const allowed = checks.map((x) => (x.c as { binding: Binding }).binding);
       secretEnv = await resolveEnvSecrets(envMap, openSecretStore({ dir: sdir, ...(p.secretStore ? { kind: p.secretStore } : {}) }));
-      // Run the program that was allowed, not whatever PATH finds later.
-      runCommand = full[0]!;
+      // Not the proxy's environment (the client's config controls it): PATH and HOME from the allow, a few safe
+      // variables, and the names the allow passes.
+      serverEnvVars = serverEnv(process.env, allowed, secretEnv);
+      // Run the program that was allowed (its real path), not whatever PATH finds later.
+      runCommand = f.argv[0]!;
     } catch (e) {
       process.stderr.write(`${redactText((e as Error).message).text}\n`);
       return 1;
@@ -174,7 +185,7 @@ async function main(argv: string[]): Promise<number> {
   const maxEnv = Number(process.env.TAINTWALL_MCP_MAX_LINE_BYTES);
   let proxy: McpProxy;
   try {
-    proxy = new McpProxy({ config, dir, customDir: dir !== join(homedir(), ".taintwall"), command: runCommand, args, log, ...(secretEnv ? { secretEnv } : {}), ...(Number.isSafeInteger(maxEnv) && maxEnv > 0 ? { maxLineBytes: maxEnv } : {}) });
+    proxy = new McpProxy({ config, dir, customDir: dir !== join(homedir(), ".taintwall"), command: runCommand, args, log, ...(secretEnv ? { secretEnv } : {}), ...(serverEnvVars ? { env: serverEnvVars } : {}), ...(Number.isSafeInteger(maxEnv) && maxEnv > 0 ? { maxLineBytes: maxEnv } : {}) });
   } catch (e) {
     process.stderr.write(`taintwall-mcp: ${(e as Error).message}\n`);
     return 1;

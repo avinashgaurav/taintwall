@@ -18,8 +18,11 @@
 - Secrets, their names and their allowed commands always live in `~/.taintwall` under the real home folder (from the
   user database, not `$HOME`); `--dir` moves approvals only, so a changed client config can't plant its own list of
   allowed commands.
-- `TAINTWALL_SECRET_*` variables never reach a server. A server that gets a key also loses `NODE_OPTIONS`,
-  `LD_PRELOAD`, `DYLD_*` and similar variables.
+- A server that gets a key does not inherit the client's environment: it gets PATH and HOME recorded by
+  `secret allow`, a few safe variables (locale, time zone, temp folder), names allowed with `secret allow --env NAME`,
+  and its keys. `TAINTWALL_SECRET_*` variables never reach any server.
+- An allow covers the program's real path, its arguments, and the content of a local script given as the first
+  argument; a changed script needs a new allow. Replacing or deleting a key needs a terminal and a typed `yes`.
 - Exact copies of a key sent back by the server (results, errors, notifications, its stderr) become `[secret]`.
 - Limits: the server holds the key; programs running as you can still get it; scrubbing only catches exact copies.
   See docs/mcp-proxy.md.
