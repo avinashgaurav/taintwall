@@ -99,14 +99,20 @@ export class Guard {
   private readonly rate: RateLimiter;
   private readonly now: () => number;
   private readonly defs = new Map<string, ToolDef>();
-  private readonly active = new Map<string, { run: Run; ctrl: AbortController }>();
+  private readonly active = new Map<string, { run: Run; ctrl: AbortController; seen: number }>();
+  /** Marks the guard's own store and audit calls, so the egress guard never holds them. */
+  private readonly internal = new AsyncLocalStorage<true>();
   private killedLocal = false;
   private killCache: { at: number; value: boolean } | null = null;
 
-  constructor(private readonly opts: GuardOptions = {}) {
+  constructor(private opts: GuardOptions = {}) {
     this.now = opts.now ?? Date.now;
     const mem = memoryStores();
-    this.stores = { ...mem, ...(opts.stores ?? {}) };
+    const given = { ...mem, ...(opts.stores ?? {}) };
+    // Store and audit calls run in the guard's own context: a database connection opened from inside a tainted run is
+    // the guard's, not the run's, and the egress guard lets it through.
+    this.stores = { approvals: this.internalOnly(given.approvals), rate: this.internalOnly(given.rate), egress: this.internalOnly(given.egress), kill: this.internalOnly(given.kill), devices: this.internalOnly(given.devices) };
+    if (opts.audit) { const sink = opts.audit; this.opts = { ...opts, audit: { write: (e) => this.internal.run(true, () => sink.write(e)) } }; }
     const tools: Record<string, ToolPolicy> = { ...(opts.policy?.tools ?? {}) };
     const perTool: Record<string, Limit> = { ...(opts.rateLimits?.perTool ?? {}) };
     for (const d of opts.tools ?? []) {
@@ -117,7 +123,7 @@ export class Guard {
     }
     this.policy = new Policy({ ...(opts.policy ?? {}), tools });
     this.rate = new RateLimiter(this.stores.rate, { ...(opts.rateLimits ?? {}), perTool }, this.now);
-    this.approvals = new Approvals(this.stores.approvals, { ...(opts.approvals ?? {}), audit: opts.audit, now: this.now });
+    this.approvals = new Approvals(this.stores.approvals, { ...(opts.approvals ?? {}), audit: this.opts.audit, now: this.now });
     this.egress = new EgressLog(this.stores.egress, opts.egressTimeZone ?? "UTC", this.now);
     this.devices = new DeviceRegistry(this.stores.devices, { now: this.now });
     for (const g of [...(opts.paths?.allow ?? []), ...(opts.paths?.deny ?? [])]) globToRegExp(g);   // bad globs fail here
@@ -137,7 +143,7 @@ export class Guard {
       startedAt: this.now(), limits: mergeLimits(DEFAULT_LIMITS, this.opts.budget, o.limits),
       taint: o.taint ?? { tainted: false, sources: [], outside: [] }, ledger: emptyLedger(), signal: ctrl.signal,
     };
-    this.active.set(id, { run, ctrl });
+    this.active.set(id, { run, ctrl, seen: this.now() });
     return run;
   }
 
@@ -151,7 +157,7 @@ export class Guard {
       userText: parent.userText, depth: parent.depth + 1, startedAt: parent.startedAt, limits: parent.limits,
       taint: parent.taint, ledger: parent.ledger, signal: ctrl.signal,
     };
-    this.active.set(run.id, { run, ctrl });
+    this.active.set(run.id, { run, ctrl, seen: this.now() });
     return run;
   }
 
@@ -163,6 +169,7 @@ export class Guard {
 
   /** Counts one message passed between agents (an agent asking another agent). Returns false when over budget. */
   hop(run: Run): boolean {
+    this.touch(run);
     run.ledger.hops++;
     const b = checkBudget(run, this.now());
     if (!b.ok) this.opts.onBudgetExceeded?.(run, b.reason!);
@@ -171,6 +178,7 @@ export class Guard {
 
   /** Adds a model call's tokens to the run's ledger and the egress log. */
   async recordTokens(run: Run, inputTokens: number, outputTokens: number, kind = "model_call"): Promise<void> {
+    this.touch(run);
     run.ledger.inputTokens += Math.max(0, Math.round(inputTokens || 0));
     run.ledger.outputTokens += Math.max(0, Math.round(outputTokens || 0));
     await this.egress.record([{ kind, count: 1, tokens: Math.max(0, inputTokens || 0) + Math.max(0, outputTokens || 0) }]);
@@ -184,6 +192,7 @@ export class Guard {
    *  egress guard (taintwall/egress-guard) uses it to know which run sent a network request. guard.call and the
    *  adapters set it for each tool call by themselves. */
   withRun<T>(run: Run, fn: () => T): T {
+    this.touch(run);
     return this.runCtx.run({ run }, fn);
   }
 
@@ -197,11 +206,33 @@ export class Guard {
     return this.runCtx.getStore() ?? null;
   }
 
-  /** @internal A run of this guard that has read outside text and has not ended, or null. For taintwall's own
-   *  modules (the egress guard uses it for traffic that has lost its run context). */
-  activeTaintedRun(): Run | null {
-    for (const { run } of this.active.values()) if (run.taint.tainted && !run.signal.aborted) return run;
-    return null;
+  /** @internal Runs of this guard that have read outside text and have not ended, with how long since each was last
+   *  used. For taintwall's own modules (the egress guard uses it for traffic that has lost its run context). */
+  taintedRuns(): { run: Run; idleMs: number }[] {
+    const now = this.now();
+    const out: { run: Run; idleMs: number }[] = [];
+    for (const { run, seen } of this.active.values()) if (run.taint.tainted && !run.signal.aborted) out.push({ run, idleMs: now - seen });
+    return out;
+  }
+
+  /** @internal True inside the guard's own store and audit calls. */
+  inInternalCall(): boolean {
+    return this.internal.getStore() === true;
+  }
+
+  private touch(run: Run): void {
+    const a = this.active.get(run.id);
+    if (a) a.seen = this.now();
+  }
+
+  private internalOnly<T extends object>(store: T): T {
+    const internal = this.internal;
+    return new Proxy(store, {
+      get(target, key) {
+        const v = Reflect.get(target, key, target);
+        return typeof v === "function" ? (...args: unknown[]) => internal.run(true, () => v.apply(target, args)) : v;
+      },
+    });
   }
 
   private readonly extraExecutors = new Map<string, Executor>();
@@ -265,6 +296,7 @@ export class Guard {
 
   /** Decides one tool call. Call it before running the tool. */
   async check(run: Run, call: ToolCall): Promise<Decision> {
+    this.touch(run);
     if (await this.isKilled()) return this.block(run, call, "killed", "the kill switch is on; nothing runs until it is reset");
     if (run.signal.aborted) return this.block(run, call, "killed", "this run was stopped");
     const b = checkBudget(run, this.now());
@@ -321,6 +353,7 @@ export class Guard {
 
   /** Records a tool's output: taints the run if it is outside text, and returns the output redacted for the model. */
   async observe<R>(run: Run, call: ToolCall, output: R): Promise<{ output: R; tainted: boolean; redactions: RedactionCounts }> {
+    this.touch(run);
     const tainted = this.policy.observe(run, call.tool, output);
     if (tainted) await this.audit(run, { tool: call.tool, outcome: "tainted", reason: "the result is outside text" });
     const redactions: RedactionCounts = {};

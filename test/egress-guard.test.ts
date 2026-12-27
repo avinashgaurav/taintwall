@@ -3,7 +3,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { Agent, fetch as undiciFetch } from "undici";
-import { createGuard, defineTool, memoryAudit, type Guard } from "../src/index.js";
+import { createGuard, defineTool, memoryAudit, memoryStores, type Guard } from "../src/index.js";
 import { EGRESS_TOOL, EgressBlockedError, installEgressGuard, type EgressCard, type EgressGuardOptions } from "../src/egress-guard.js";
 import type { Run } from "../src/types.js";
 
@@ -302,8 +302,8 @@ describe("egress guard: review fixes", () => {
     const run = await taintedRun(guard);
     // Not inside withRun: as if fired from an older timer or pool.
     await expect(fetch(url("/escape"))).rejects.toMatchObject({ reason: "needs_approval" });
-    expect(cards[0]).toMatchObject({ noRunContext: true, runId: run.id });
-    expect(cards[0]!.summary).toMatch(/No run context; a run in this process has read outside text/);
+    expect(cards[0]).toMatchObject({ noRunContext: true, runId: "unattributed", requester: "unattributed", taintSources: ["read_mail"] });
+    expect(cards[0]!.summary).toMatch(/Unattributed \(no run context\); a run in this process has read outside text/);
     guard.endRun(run);
     expect(await (await fetch(url("/after"))).text()).toBe("ok");
     expect(hits).toEqual(["GET /before", "GET /after"]);
@@ -397,8 +397,15 @@ describe("egress guard: review fixes", () => {
 
   it("refuses wildcard allow entries on shared platforms and public suffixes", () => {
     const guard = createGuard();
-    for (const e of ["*.vercel.app", "*.amazonaws.com", "*.com", "*.co.uk", "*.github.io"]) expect(() => installEgressGuard(guard, { allow: [e] }), e).toThrow(/too wide/);
-    const un = installEgressGuard(guard, { allow: ["*.example.com", "myapp.vercel.app", "unix:/Tmp/App.sock"] });
+    const ack = "i-control-every-subdomain" as const;
+    // A bare wildcard string is refused outright.
+    expect(() => installEgressGuard(guard, { allow: ["*.example.com"] })).toThrow(/is a wildcard/);
+    expect(() => installEgressGuard(guard, { allow: [{ host: "*.example.com", wildcard: "yes" as never }] })).toThrow(/must be exactly/);
+    for (const e of ["*.vercel.app", "*.amazonaws.com", "*.s3.us-east-1.amazonaws.com", "*.execute-api.us-east-1.amazonaws.com", "*.run.app", "*.ngrok-free.app",
+      "*.azureedge.net", "*.supabase.co", "*.org.uk", "*.co.uk", "*.com.au", "*.ac.in", "*.com", "*.github.io", "*.myapp.vercel.app", "*.example.in"]) {
+      expect(() => installEgressGuard(guard, { allow: [{ host: e, wildcard: ack }] }), e).toThrow(/too wide/);
+    }
+    const un = installEgressGuard(guard, { allow: [{ host: "*.example.com", wildcard: ack }, { host: "*.api.example.in", wildcard: ack }, "myapp.vercel.app", "unix:/Tmp/App.sock"] });
     un();
   });
 
@@ -451,5 +458,88 @@ describe("egress guard: review fixes", () => {
     const run = await taintedRun(guard);
     const err = await guard.withRun(run, () => new Promise((resolve) => { const s = new net.Socket(); s.on("error", resolve); (s.connect as (o: object) => void)({ host: "x.example.com" }); }));
     expect(err).toMatchObject({ reason: "bad_request" });
+  });
+});
+
+describe("egress guard: recheck fixes", () => {
+  it("a tainted run left idle stops holding context-less traffic, with one warning; using it again counts again", async () => {
+    let clock = Date.now();
+    const warnings: string[] = [];
+    const guard = createGuard({ tools: [defineTool({ name: "read_mail", level: "read", taints: true, run: () => "outside" })], approvals: { allowUnverified: true }, now: () => clock });
+    uninstall = installEgressGuard(guard, { mode: "block", privateAddresses: "ask", onWarn: (m) => warnings.push(m) });
+    const run = guard.startRun({ requester: "u1", agent: "a" });
+    await guard.run(run, "read_mail", {});
+    await expect(fetch(url("/held"))).rejects.toMatchObject({ reason: "needs_approval" });
+    clock += 31 * 60_000;
+    expect(await (await fetch(url("/idle1"))).text()).toBe("ok");
+    expect(await (await fetch(url("/idle2"))).text()).toBe("ok");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/guard\.endRun/);
+    guard.withRun(run, () => {});   // used again
+    await expect(fetch(url("/held2"))).rejects.toMatchObject({ reason: "needs_approval" });
+    guard.endRun(run);
+    expect(await (await fetch(url("/ended"))).text()).toBe("ok");
+    expect(hits).toEqual(["GET /idle1", "GET /idle2", "GET /ended"]);
+  });
+
+  it("a lookup that answers at once with a private address fails the request instead of crashing", async () => {
+    const guard = setup({ privateAddresses: "block" });
+    const run = await taintedRun(guard);
+    const lookup = (_h: string, o: { all?: boolean }, cb: (...a: unknown[]) => void) => (o?.all ? cb(null, [{ address: "127.0.0.1", family: 4 }]) : cb(null, "127.0.0.1", 4));
+    const p = guard.withRun(run, () => new Promise((resolve, reject) => {
+      const req = http.request({ host: "rebind.example.com", port: httpPort, path: "/r", lookup: lookup as never }, resolve);
+      req.on("error", reject);
+      req.end();
+    }));
+    await answer(guard, true);
+    await expect(p).rejects.toMatchObject({ reason: "private" });
+    expect(hits).toEqual([]);
+  });
+
+  it("withdrawing one of two identical held requests leaves the approval for the other", async () => {
+    const guard = setup();
+    const run = await taintedRun(guard);
+    const ctrl = new AbortController();
+    const a = guard.withRun(run, () => fetch(url("/shared"), { signal: ctrl.signal }));
+    const b = guard.withRun(run, () => fetch(url("/shared")));
+    a.catch(() => {});
+    while (!(await guard.pending()).length) await new Promise((r) => setTimeout(r, 5));
+    await new Promise((r) => setTimeout(r, 30));
+    ctrl.abort();
+    await expect(a).rejects.toMatchObject({ name: "AbortError" });
+    const [rec] = await guard.pending();
+    expect(rec?.status).toBe("pending");
+    await answer(guard, true);
+    expect(await (await b).text()).toBe("ok");
+    expect(hits).toEqual(["GET /shared"]);
+  });
+
+  it("never holds the guard's own store connections from inside a tainted run", async () => {
+    const mem = memoryStores();
+    const insert = async (rec: Parameters<typeof mem.approvals.insert>[0]) => {
+      await new Promise<void>((resolve, reject) => { const s = net.connect(tcpPort, "127.0.0.1", () => { s.end("store"); resolve(); }); s.on("error", reject); });
+      return mem.approvals.insert(rec);
+    };
+    // A store that opens a TCP connection to save a record, as a Postgres or Redis store would.
+    const approvals = new Proxy(mem.approvals, { get: (t, k) => (k === "insert" ? insert : (Reflect.get(t, k) as Function).bind(t)) });
+    const guard = createGuard({ stores: { approvals }, approvals: { allowUnverified: true }, tools: [
+      defineTool({ name: "read_mail", level: "read", taints: true, run: () => "outside" }),
+      defineTool({ name: "send", level: "critical", run: () => "sent" }),
+    ] });
+    uninstall = installEgressGuard(guard, { privateAddresses: "ask", waitMs: 2000 });
+    const run = guard.startRun({ requester: "u1", agent: "a" });
+    const r = await guard.withRun(run, async () => { await guard.run(run, "read_mail", {}); return guard.run(run, "send", {}); });
+    expect(r.status).toBe("needs_approval");
+    await new Promise((res) => setTimeout(res, 50));
+    expect(hits).toEqual(["tcp store"]);
+  });
+
+  it("does not even parse a request when nothing can require a check", () => {
+    let reads = 0;
+    const opts = { host: "127.0.0.1", port: httpPort, path: "/quick", get method() { reads++; return "GET"; } };
+    const count = () => { reads = 0; const r = http.request(opts); r.on("error", () => {}); r.destroy(); return reads; };
+    const plain = count();
+    setup();
+    expect(count()).toBe(plain);
   });
 });

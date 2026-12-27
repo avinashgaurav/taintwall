@@ -10,8 +10,10 @@
   rate limits and audit. Mode "ask" (default) holds the request until the answer comes, then sends it or fails it with
   the approval id; mode "block" fails it at once, and the identical retry in the same run passes once after approval.
   Traffic with no run context is checked the same way while any run is tainted and not ended. Private and local
-  addresses are refused in a tainted run unless listed, also when an approved name resolves to one. Wildcards on
-  shared platforms (`*.vercel.app`) are refused. Not covered: child processes, worker threads, native addons, other
+  addresses are refused in a tainted run unless listed, also when an approved name resolves to one. Wildcard allow
+  entries must be spelled out with `wildcard: "i-control-every-subdomain"`, and are refused on shared platforms and
+  public suffixes. A tainted run left idle stops counting after `taintedRunIdleMs`. The guard's own store connections
+  are never held. Not covered: child processes, worker threads, native addons, other
   processes, DNS lookups, UDP, connections opened before the run was tainted, and references to fetch or http taken
   before install. See docs/egress-guard.md.
 - `guard.withRun(run, fn)` and `guard.currentRun()`: mark which run the code in `fn` belongs to. Guarded tool calls set

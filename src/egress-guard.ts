@@ -67,10 +67,11 @@ export interface EgressCard {
 }
 
 export interface EgressGuardOptions {
-  /** Hosts always allowed: your model API, your database, your own services. "api.openai.com", "*.example.com"
-   *  (any subdomain), "db.internal:5432" (one port only), "unix:/var/run/app.sock". Wildcards on shared platforms
-   *  (*.vercel.app, *.amazonaws.com) and public suffixes (*.com) are refused. */
-  allow?: string[];
+  /** Hosts always allowed: your model API, your database, your own services. "api.openai.com", "db.internal:5432"
+   *  (one port only), "unix:/var/run/app.sock". A wildcard must be spelled out as
+   *  { host: "*.example.com", wildcard: "i-control-every-subdomain" }, and is refused on shared platforms
+   *  (*.vercel.app, *.amazonaws.com) and public suffixes (*.co.uk). */
+  allow?: AllowEntry[];
   /** "ask" (default): a request from a tainted run to an unlisted host waits for a person's answer, then goes on or
    *  fails. "block": it fails at once with the approval id; after approval the identical request passes once. */
   mode?: "ask" | "block";
@@ -96,7 +97,17 @@ export interface EgressGuardOptions {
   onAsk?: (card: EgressCard) => unknown;
   /** How long to wait for onAsk. Default 10 seconds. */
   onAskTimeoutMs?: number;
+  /** A tainted run not used for this long stops counting for traffic with no run context (a run someone forgot to
+   *  end). Default 30 minutes. */
+  taintedRunIdleMs?: number;
+  /** Warnings (a tainted run left idle). Default console.warn. */
+  onWarn?: (message: string) => void;
 }
+
+/** The exact words a wildcard allow entry must carry. */
+export const WILDCARD_ACK = "i-control-every-subdomain";
+
+export type AllowEntry = string | { host: string; wildcard?: typeof WILDCARD_ACK };
 
 interface Target { method: string; scheme: "http" | "https" | "tcp" | "unix"; host: string; port: number; path: string }
 interface Info { bodySize: number | "unknown"; note?: string }
@@ -109,10 +120,15 @@ const flags = globalThis as unknown as Record<symbol, boolean | undefined>;
 
 /** Wildcard roots that many unrelated people can put a site under. "*.<one of these>" would allow strangers. */
 const SHARED_ROOTS = new Set([
-  "amazonaws.com", "s3.amazonaws.com", "cloudfront.net", "vercel.app", "herokuapp.com", "netlify.app", "github.io",
-  "pages.dev", "workers.dev", "r2.dev", "azurewebsites.net", "blob.core.windows.net", "appspot.com", "web.app",
-  "firebaseapp.com", "storage.googleapis.com", "fly.dev", "onrender.com", "co.uk", "co.in", "com.au", "co.jp", "com.br",
+  "amazonaws.com", "cloudfront.net", "vercel.app", "vercel.sh", "herokuapp.com", "netlify.app", "github.io", "gitlab.io",
+  "pages.dev", "workers.dev", "r2.dev", "azurewebsites.net", "azureedge.net", "azurestaticapps.net", "cloudapp.net",
+  "blob.core.windows.net", "appspot.com", "run.app", "cloudfunctions.net", "web.app", "firebaseapp.com",
+  "storage.googleapis.com", "googleusercontent.com", "fly.dev", "onrender.com", "railway.app", "supabase.co",
+  "ngrok-free.app", "ngrok.io", "ngrok.app", "trycloudflare.com", "glitch.me", "replit.dev", "repl.co", "deno.dev",
+  "surge.sh", "netlify.com", "now.sh",
 ]);
+/** Two-level public suffixes such as co.uk, org.in, com.au, ac.jp, gov.br. */
+const TWO_LEVEL_SUFFIX = /^(?:co|org|com|ac|gov|net|edu|or|ne|go|gv|mil|nic|res)\.[a-z]{2}$/;
 
 /** Turns the egress guard on for this process. Returns a function that turns it off and restores the originals.
  *  Only one can be on at a time. Install it before SDKs capture fetch or http.request. Wrap each agent turn in
@@ -128,6 +144,11 @@ export function installEgressGuard(guard: Guard, opts: EgressGuardOptions = {}):
   const pollMs = Math.max(10, opts.pollMs ?? 1000);
   const grantTtl = opts.grantTtlMs ?? 10 * 60_000;
   const onAskTimeout = opts.onAskTimeoutMs ?? 10_000;
+  const idleMs = opts.taintedRunIdleMs ?? 30 * 60_000;
+  const warn = opts.onWarn ?? ((m: string) => console.warn(m));
+  const warnedIdle = new Set<string>();
+  const never = new AbortController().signal;
+  const waiting = new Map<string, number>();        // approval id -> requests here waiting on it
   const bypass = new AsyncLocalStorage<true>();     // taintwall's own store, audit and onAsk calls
   const passed = new AsyncLocalStorage<Passed>();   // a higher layer already let this through
   const claimed = new Map<string, number>();        // approval id -> when it was used
@@ -145,8 +166,38 @@ export function installEgressGuard(guard: Guard, opts: EgressGuardOptions = {}):
   const audit = (run: Run, outcome: "blocked" | "allowed", reason: string, approvalId?: string) =>
     void bypass.run(true, () => guard.recordEvent(run, { tool: EGRESS_TOOL, outcome, reason, ...(approvalId ? { approvalId } : {}) })).catch(() => {});
 
+  /** Tainted runs that count for traffic with no run context: not ended, and used within taintedRunIdleMs. */
+  function countingTainted(): Run[] {
+    const out: Run[] = [];
+    for (const { run, idleMs: idle } of guard.taintedRuns()) {
+      if (idle <= idleMs) { out.push(run); continue; }
+      if (!warnedIdle.has(run.id)) {
+        warnedIdle.add(run.id);
+        try { warn(`taintwall egress guard: tainted run ${run.id} has not been used for ${Math.round(idle / 60_000)} minutes and no longer holds traffic with no run context. End runs with guard.endRun(run).`); } catch { /* ignore */ }
+      }
+    }
+    if (warnedIdle.size > 1000) warnedIdle.clear();
+    return out;
+  }
+
+  /** Traffic with no run context is not tied to any one run: it is held under one fixed "unattributed" requester. */
+  function unattributed(tainted: Run[]): Run {
+    const sources = [...new Set(tainted.flatMap((r) => r.taint.sources))].slice(-3);
+    return { id: "unattributed", rootId: "unattributed", parentId: null, requester: "unattributed", agent: "egress-guard", userText: "", depth: 0, startedAt: 0, limits: {},
+      taint: { tainted: true, sources, outside: [] }, ledger: { steps: 0, hops: 0, inputTokens: 0, outputTokens: 0 }, signal: never };
+  }
+
+  /** True when nothing about the request can matter, so it is not even parsed. */
+  function quickAllow(): boolean {
+    if (bypass.getStore() || guard.inInternalCall()) return true;
+    const ctx = guard.runContext();
+    if (ctx) return !!(ctx.tool && opts.trustGuardedTools) || !ctx.run.taint.tainted;
+    if (outsideRun === "allow") return true;
+    return outsideRun === "tainted-process" && countingTainted().length === 0;
+  }
+
   function judge(t: Target | null): Judged {
-    if (bypass.getStore()) return { kind: "allow" };
+    if (bypass.getStore() || guard.inInternalCall()) return { kind: "allow" };
     const p = passed.getStore();
     if (p && t && p.host === t.host && p.port === t.port) return { kind: "allow" };
     const ctx = guard.runContext();
@@ -162,9 +213,9 @@ export function installEgressGuard(guard: Guard, opts: EgressGuardOptions = {}):
         if (t && isAllowed(t)) return { kind: "allow" };
         return { kind: "deny", err: new EgressBlockedError(t ? "outside_run" : "bad_request", t ? `${describe(t)} is not on the allow list (outside a run, only listed hosts are allowed)` : "could not read where this request goes, so it was refused", undefined, t?.host, t?.port) };
       }
-      const tainted = guard.activeTaintedRun();
-      if (!tainted) return { kind: "allow" };
-      run = tainted;
+      const tainted = countingTainted();
+      if (!tainted.length) return { kind: "allow" };
+      run = unattributed(tainted);
       noCtx = true;
     }
     if (!t) { audit(run, "blocked", "egress: could not read where a request goes"); return { kind: "deny", err: new EgressBlockedError("bad_request", "could not read where this request goes (no host or port), so it was refused while a run has read outside text") }; }
@@ -191,11 +242,19 @@ export function installEgressGuard(guard: Guard, opts: EgressGuardOptions = {}):
   };
 
   const withdraw = async (id: string) => {
-    // No one else here is waiting on it: expire it, so a late approval does nothing.
-    if (!wakers.get(id)?.size) await bypass.run(true, () => guard.stores.approvals.transition(id, ["pending"], "expired")).catch(() => null);
+    // No other request here is waiting on it: expire it, so a late approval does nothing.
+    if ((waiting.get(id) ?? 0) <= 1) await bypass.run(true, () => guard.stores.approvals.transition(id, ["pending"], "expired")).catch(() => null);
   };
 
   async function waitFor(id: string, signals: AbortSignal[]): Promise<"approved" | "denied" | "expired" | "timed_out" | "stopped"> {
+    waiting.set(id, (waiting.get(id) ?? 0) + 1);
+    try { return await waitLoop(id, signals); } finally {
+      const n = (waiting.get(id) ?? 1) - 1;
+      if (n > 0) waiting.set(id, n); else waiting.delete(id);
+    }
+  }
+
+  async function waitLoop(id: string, signals: AbortSignal[]): Promise<"approved" | "denied" | "expired" | "timed_out" | "stopped"> {
     const deadline = Date.now() + waitMs;
     let delay = pollMs;
     for (;;) {
@@ -241,7 +300,7 @@ export function installEgressGuard(guard: Guard, opts: EgressGuardOptions = {}):
       }
     }
     const sources = run.taint.sources.slice(-3);
-    const who = noCtx ? "No run context; a run in this process has read outside text" : "A run that has read outside text";
+    const who = noCtx ? "Unattributed (no run context); a run in this process has read outside text" : "A run that has read outside text";
     const summary = `${who} (from ${sources.join(", ") || "a tool result"}) wants to send: ${what}. Body: ${info.bodySize === "unknown" ? "size unknown" : `${info.bodySize} bytes`}.${info.note ? ` ${info.note}` : ""}`;
     for (;;) {
       const r = await bypass.run(true, () => guard.askApproval(run, call, summary, `egress: ${what}`));
@@ -276,14 +335,18 @@ export function installEgressGuard(guard: Guard, opts: EgressGuardOptions = {}):
   const checkResolved = (s: net.Socket, t: Target) => {
     if (opts.privateAddresses === "ask" || isIP(t.host) || t.scheme === "unix") return;
     s.on("lookup", (err: Error | null, address: string | undefined) => {
-      if (!err && address && isPrivateIp(address)) s.destroy(new EgressBlockedError("private", `${t.host} resolved to a private address; refused after approval`, undefined, t.host, t.port));
+      if (err || !address || !isPrivateIp(address)) return;
+      // Stop the connect now; destroy on the next tick, so a lookup that answered at once (before the caller attached
+      // an error handler) does not crash the process.
+      (s as net.Socket & { connecting: boolean }).connecting = false;
+      process.nextTick(() => s.destroy(new EgressBlockedError("private", `${t.host} resolved to a private address; refused after approval`, undefined, t.host, t.port)));
     });
   };
 
   // ---------- fetch ----------
   const origFetch = globalThis.fetch;
   const guardedFetch = async function fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
-    if (!active) return origFetch(input, init);
+    if (!active || quickAllow()) return origFetch(input, init);
     // Snapshot what can change during the wait: a URL object, a plain init object.
     const snap: string | Request = input instanceof URL ? input.href : (input as string | Request);
     let t: Target | "local" | null = null;
@@ -306,7 +369,7 @@ export function installEgressGuard(guard: Guard, opts: EgressGuardOptions = {}):
   // ---------- http and https ----------
   const orig = { httpRequest: http.request, httpGet: http.get, httpsRequest: https.request, httpsGet: https.get };
   const wrapRequest = (scheme: "http" | "https", original: typeof http.request, mod: typeof http | typeof https) => function request(this: unknown, ...a: unknown[]): http.ClientRequest {
-    if (!active) return (original as any).apply(this, a);
+    if (!active || quickAllow()) return (original as any).apply(this, a);
     let o: Record<string, any> | null = null, cb: unknown;
     try { [o, cb] = normalizeRequestArgs(a); } catch { o = null; }
     let t: Target | null = null;
@@ -359,10 +422,10 @@ export function installEgressGuard(guard: Guard, opts: EgressGuardOptions = {}):
   const proto = net.Socket.prototype as any;
   const origConnect = proto.connect;
   const guardedConnect = function connect(this: net.Socket & { connecting: boolean }, ...a: unknown[]) {
-    if (!active) return origConnect.apply(this, a);
+    const p = passed.getStore();
+    if (!active || (!p?.checkResolved && quickAllow())) return origConnect.apply(this, a);
     let t: Target | null = null;
     try { t = socketTarget(a); } catch { t = null; }
-    const p = passed.getStore();
     const j = judge(t);
     if (j.kind === "allow") {
       if (p?.checkResolved && t && p.host === t.host && p.port === t.port) checkResolved(this, t);
@@ -425,8 +488,15 @@ function parsePort(p: unknown): number {
   return n;
 }
 
-function parseAllow(raw: string): { host: string; wildcard: boolean; port: number | null } {
-  let e = String(raw).trim();
+function parseAllow(entry: AllowEntry): { host: string; wildcard: boolean; port: number | null } {
+  let acked = false;
+  let raw: string;
+  if (entry !== null && typeof entry === "object") {
+    raw = String(entry.host);
+    if (entry.wildcard !== undefined && entry.wildcard !== WILDCARD_ACK) throw new Error(`taintwall: egress allow entry ${JSON.stringify(raw)}: wildcard must be exactly "${WILDCARD_ACK}"`);
+    acked = entry.wildcard === WILDCARD_ACK;
+  } else raw = String(entry);
+  let e = raw.trim();
   if (!e) throw new Error("taintwall: an empty egress allow entry");
   if (e.startsWith("unix:")) return { host: e, wildcard: false, port: null };   // socket paths keep their case
   e = e.toLowerCase();
@@ -439,8 +509,13 @@ function parseAllow(raw: string): { host: string; wildcard: boolean; port: numbe
   if (!bare || /[\s/*@?#]/.test(bare)) throw new Error(`taintwall: bad egress allow entry ${JSON.stringify(raw)}`);
   let host: string;
   try { host = canonHost(bare); } catch { throw new Error(`taintwall: bad egress allow entry ${JSON.stringify(raw)}`); }
-  if (wildcard && (!host.includes(".") || SHARED_ROOTS.has(host))) {
-    throw new Error(`taintwall: egress allow entry ${JSON.stringify(raw)} is too wide: anyone can put a site under ${host}. List the exact host instead.`);
+  if (wildcard) {
+    if (!acked) throw new Error(`taintwall: egress allow entry ${JSON.stringify(raw)} is a wildcard. A wildcard trusts every subdomain, including ones other people may be able to create. List exact hosts, or if you control every subdomain write { host: ${JSON.stringify(raw)}, wildcard: "${WILDCARD_ACK}" }.`);
+    const labels = host.split(".");
+    const min = /^[a-z]{2}$/.test(labels[labels.length - 1]!) ? 3 : 2;
+    if (isIP(host) || labels.length < min || TWO_LEVEL_SUFFIX.test(host) || [...SHARED_ROOTS].some((r) => host === r || host.endsWith(`.${r}`))) {
+      throw new Error(`taintwall: egress allow entry ${JSON.stringify(raw)} is too wide: anyone can put a site under ${host}. List the exact host instead.`);
+    }
   }
   return { host, wildcard, port };
 }
