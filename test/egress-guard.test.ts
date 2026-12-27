@@ -222,6 +222,7 @@ describe("egress guard: ask mode (default)", () => {
     const guard = setup();
     const run = await taintedRun(guard);
     const p = guard.withRun(run, () => fetch(url("/deny")));
+    p.catch(() => {});   // settled later; never left unhandled
     const id = await answer(guard, false);
     await expect(p).rejects.toMatchObject({ reason: "denied", approvalId: id });
     expect(hits).toEqual([]);
@@ -240,12 +241,14 @@ describe("egress guard: ask mode (default)", () => {
     const guard = setup();
     const run = await taintedRun(guard);
     const p = guard.withRun(run, () => fetch(url("/stop")));
+    p.catch(() => {});   // settled later; never left unhandled
     while (!(await guard.pending()).length) await new Promise((r) => setTimeout(r, 10));
     guard.endRun(run);
     await expect(p).rejects.toMatchObject({ reason: "stopped" });
     const ctrl = new AbortController();
     const run2 = await taintedRun(guard);
     const q = guard.withRun(run2, () => fetch(url("/stop2"), { signal: ctrl.signal }));
+    q.catch(() => {});   // settled later; never left unhandled
     setTimeout(() => ctrl.abort(), 50);
     // The caller's own abort comes back as the usual AbortError, not as an egress error.
     await expect(q).rejects.toMatchObject({ name: "AbortError" });
@@ -257,7 +260,9 @@ describe("egress guard: ask mode (default)", () => {
     const [r1, r2] = [await taintedRun(guard, "u1"), await taintedRun(guard, "u2")];
     const clean = guard.startRun({ requester: "u3", agent: "a" });
     const p1 = guard.withRun(r1, () => fetch(url("/one")));
+    p1.catch(() => {});   // settled later; never left unhandled
     const p2 = guard.withRun(r2, () => fetch(url("/two")));
+    p2.catch(() => {});   // settled later; never left unhandled
     expect(await (await guard.withRun(clean, () => fetch(url("/three")))).text()).toBe("ok");   // not held
     await answer(guard, false, (p) => p === "/two");
     await answer(guard, true, (p) => p === "/one");
@@ -430,6 +435,7 @@ describe("egress guard: review fixes", () => {
       const s = net.connect({ host: "rebind.example.com", port: tcpPort, lookup: lookup as never });
       s.on("error", reject); s.on("connect", () => { s.destroy(); resolve("connected"); });
     }));
+    p.catch(() => {});   // settled later; never left unhandled
     await answer(guard, true);
     await expect(p).rejects.toMatchObject({ reason: "private" });
     expect(hits).toEqual([]);
@@ -491,6 +497,7 @@ describe("egress guard: recheck fixes", () => {
       req.on("error", reject);
       req.end();
     }));
+    p.catch(() => {});   // settled later; never left unhandled
     await answer(guard, true);
     await expect(p).rejects.toMatchObject({ reason: "private" });
     expect(hits).toEqual([]);
@@ -541,5 +548,37 @@ describe("egress guard: recheck fixes", () => {
     const plain = count();
     setup();
     expect(count()).toBe(plain);
+  });
+});
+
+describe("egress guard: no stray rejections", () => {
+  it("refused, denied, timed out and withdrawn requests leave no unhandled rejection behind", async () => {
+    const stray: unknown[] = [];
+    const onStray = (e: unknown) => { stray.push(e); };
+    process.on("unhandledRejection", onStray);
+    try {
+      const guard = setup({ waitMs: 200 });
+      const run = await taintedRun(guard);
+      const ctrl = new AbortController();
+      const reqs: Promise<unknown>[] = [];
+      await guard.withRun(run, async () => {
+        reqs.push(fetch(url("/deny-me")).catch((e) => e));
+        reqs.push(httpGet(url("/http-deny")).catch((e) => e));
+        reqs.push(tcpSend("raw").catch((e) => e));
+        reqs.push(fetch(url("/abort-me"), { signal: ctrl.signal }).catch((e) => e));
+        const r = http.request(url("/destroy-me")); r.on("error", () => {}); r.end();
+        while ((await guard.pending()).length < 5) await new Promise((res) => setTimeout(res, 5));
+        ctrl.abort();
+        r.destroy();
+        await answer(guard, false, (path) => path === "/deny-me");
+        await answer(guard, false, (path) => path === "/http-deny");
+      });
+      await Promise.all(reqs);   // the tcp one times out
+      await new Promise((res) => setTimeout(res, 100));
+      expect(stray).toEqual([]);
+      expect(hits).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onStray);
+    }
   });
 });
