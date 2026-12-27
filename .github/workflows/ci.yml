@@ -22,9 +22,10 @@ jobs:
       - run: npm test
       - run: npm run build
   windows:
-    # Real cmd.exe round trips for the MCP proxy's Windows launch (.cmd/.bat). Not a required check yet: Windows
-    # support is experimental.
+    # Real cmd.exe round trips for the MCP proxy's Windows launch (.cmd/.bat).
+    # Not a required check yet: Windows support is experimental.
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
