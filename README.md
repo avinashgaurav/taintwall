@@ -10,7 +10,7 @@ An agent with real access can be hijacked by one line of text. Picture a fake "K
 
 taintwall sits between the agent and its tools. For every tool call it decides one of three things: **allow it**, **ask a person**, or **block it**. Once the agent has read text someone else wrote (an email, a web page, a ticket), anything that could send data out or change something lasting waits for a person's approval of that exact action. The model can still be fooled. It just can't act alone. After each call, taintwall also hides sensitive numbers (cards, Aadhaar, PAN, UPI IDs, secrets) before the result goes back to the model.
 
-taintwall guards every call that goes through it. To catch traffic that goes around it, turn on the [egress guard](https://github.com/avinashgaurav/taintwall/blob/main/docs/egress-guard.md); to find gaps, run [`taintwall check`](https://github.com/avinashgaurav/taintwall/blob/main/docs/check.md).
+taintwall guards every call that goes through it. To catch traffic from this Node process that goes around it, turn on the [egress guard](https://github.com/avinashgaurav/taintwall/blob/main/docs/egress-guard.md); to find gaps, run [`taintwall check`](https://github.com/avinashgaurav/taintwall/blob/main/docs/check.md).
 
 On [AgentDojo](https://github.com/avinashgaurav/taintwall#benchmark), an agent scripted to obey every attack carried out the attacker's action 609 of 609 times with no defense, and 0 of 609 with taintwall, whether or not a person was approving.
 

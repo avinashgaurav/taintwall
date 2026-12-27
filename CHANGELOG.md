@@ -2,6 +2,10 @@
 
 ## 0.4.0 (2026-12-27)
 
+No breaking changes: everything new is opt in, and `typescript` is an optional peer used only by `taintwall check`.
+One internal change you may notice in a debugger: `guard.call` now runs each tool inside a run context, and the
+guard's own store and audit calls are marked internal (custom stores are wrapped in a proxy). No code change is needed.
+
 - **MCP proxy: keep keys out of the AI app's config.** The proxy can hold a server's API keys and pass each one only to
   a server command you allowed, so the client's config doesn't hold them.
   - `taintwall-mcp secret set <name>` saves a key (asked for, or read from stdin; never from the command line).
