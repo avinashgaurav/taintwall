@@ -6,8 +6,35 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
+      # Only small updates are grouped. Major dev updates arrive as separate PRs
+      # so each can be tested on its own.
       dev-dependencies:
         dependency-type: development
+        update-types: [minor, patch]
+    ignore:
+      # undici 8 needs Node 22.19+; taintwall supports Node 20.
+      - dependency-name: undici
+        update-types: [version-update:semver-major]
+      # TypeScript 7 drops the compiler API that `taintwall check` uses.
+      - dependency-name: typescript
+        update-types: [version-update:semver-major]
+      # openai 7 needs Node 22+; CI still tests Node 20.
+      - dependency-name: openai
+        update-types: [version-update:semver-major]
+      # Stay on the Node 22 types line until the engines floor changes.
+      - dependency-name: "@types/node"
+        update-types: [version-update:semver-major]
+      # vitest 5 needs Node 22.12+; 4.x still supports Node 20.
+      - dependency-name: vitest
+        versions: [">=5"]
+      # 0.x exporter bumps need @opentelemetry/api 1.10, which genkit does not allow yet.
+      - dependency-name: "@opentelemetry/exporter-metrics-otlp-http"
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: "@opentelemetry/exporter-trace-otlp-http"
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      # pglite is 0.x, so its "minor" bumps can break; bring them in by hand.
+      - dependency-name: "@electric-sql/pglite"
+        update-types: [version-update:semver-major, version-update:semver-minor]
   - package-ecosystem: github-actions
     directory: /
     schedule:
