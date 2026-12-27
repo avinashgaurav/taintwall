@@ -25,6 +25,15 @@ npx -y taintwall-mcp --config /abs/path/taintwall.mcp.json -- npx -y @modelconte
 
 Everything after `--` is the server command, exactly as you would run it without the proxy.
 
+For the filesystem server you can skip the config file and use the built-in preset (see [Presets](#presets)):
+
+```bash
+npx -y taintwall-mcp --preset filesystem -- npx -y @modelcontextprotocol/server-filesystem /Users/me/notes
+```
+
+On Windows the same commands work as written: the proxy runs `npx.cmd` through `cmd.exe` for you (see
+[Windows batch files](#known-limits)).
+
 ### Claude Desktop
 
 In `claude_desktop_config.json`:
@@ -111,6 +120,46 @@ export default {
 ```
 
 Unknown settings are an error, so a typo never turns a rule off silently.
+
+## Presets
+
+A preset is a built-in tool list for a well-known server. Use it when you can't ship a config file, for example in a
+shared template: `--preset filesystem`. An unknown name is refused, and the message lists the presets.
+
+You can use `--preset` and `--config` together. A tool listed in the config replaces the preset's settings for that
+tool, whole. Everything else in the config (budget, paths, `defaultLevel`) applies as usual.
+
+**`filesystem`**, for [`@modelcontextprotocol/server-filesystem`](https://www.npmjs.com/package/@modelcontextprotocol/server-filesystem):
+
+| Tool | Level | Taints | Path arguments |
+| --- | --- | --- | --- |
+| `read_file`, `read_text_file`, `read_media_file` | read | yes | `path` |
+| `read_multiple_files` | read | yes | `paths` |
+| `list_directory`, `list_directory_with_sizes`, `directory_tree`, `search_files` | read | yes | `path` |
+| `get_file_info` | read | no | `path` |
+| `list_allowed_directories` | read | no | none |
+| `write_file`, `edit_file`, `create_directory` | write | no | `path` |
+| `move_file` | critical | no | `source`, `destination` |
+
+What this means in use:
+
+- Reads and listings run without asking.
+- Writes run without asking until the session reads a file or lists a folder. After that, each write waits for a
+  person, because what was read could have told the agent to write it.
+- Moving a file always waits for a person.
+- A tool the server adds later, and that the preset doesn't list, waits for a person (the safe default).
+
+**Why reads taint.** They are your files, but they can hold outside text: a downloaded page, a saved email, a PDF from
+someone else. File and folder names can too. So reading one counts as outside text. `get_file_info` returns only
+size, dates and permissions, and `list_allowed_directories` returns the folders you gave the server, so those two
+don't taint. If a folder holds only text you wrote yourself, you can turn taint off for its reads in a config:
+
+```json
+{ "policy": { "tools": { "read_text_file": { "level": "read", "taints": false, "pathArgs": ["path"] } } } }
+```
+
+The path arguments are shown first on approval cards. To limit which files the tools may touch, add `paths` in a
+config (see [path rules](path-rules.md)).
 
 ## Keep keys out of the AI app
 
@@ -306,7 +355,12 @@ Logs go to stderr only (stdout is the protocol). They say what happened (allowed
 - **Not checked:** tool descriptions from `tools/list`, notifications from the server, and requests from the server to the client (sampling, roots, the server's own elicitation). They pass through as they are, and they don't taint the session.
 - **MCP tasks** aren't passed on: `tasks/*` requests are refused and the server's tasks capability is hidden from the client.
 - **Lock takeover.** When a process dies holding the approvals lock, the next one takes the lock over after 10 seconds. If three processes hit that exact moment, there is a very small window where two could both write. It needs a crashed process and three processes at once.
-- **Windows:** the server command runs without a shell, so use `cmd /c npx ...` (or `npx.cmd`) as the command.
+- **Windows batch files.** On Windows, `npx`, `npm`, `pnpm`, `yarn` and `bunx` are batch files (`npx.cmd`), which
+  only run through `cmd.exe`. The proxy finds the command on PATH and, for a `.cmd` or `.bat`, runs it through
+  `cmd.exe` with every argument quoted and escaped, so the usual `npx -y ...` command works as is. A `.exe` runs
+  directly, with no shell. `cmd.exe` can't pass `"`, `%`, `!` or a line break through a batch file safely, so an
+  argument with one of those is refused and the server does not start. Run the server's `.exe`, or `node` with its
+  script, instead.
 - **Taint is per server.** If the agent reads an email through one server and sends it through another, each proxy only sees its own side. Put both sets of tools behind one server, or make the sending tools `critical`.
 - **The proxy can't see what the user typed**, so every `urlArgs` web address needs approval.
 - **JSON-RPC batches** (from older MCP versions) are split, and their answers come back one by one.

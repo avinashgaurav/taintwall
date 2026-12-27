@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.1 (unreleased)
+
+No breaking changes.
+
+- **MCP proxy: `--preset filesystem`.** Built-in tool levels for `@modelcontextprotocol/server-filesystem`, so a setup
+  that can't ship a config file (a shared template) no longer makes every read wait for a person. Reads and listings
+  run and taint the session (your files can hold outside text); `get_file_info` and `list_allowed_directories` don't
+  taint; `write_file`, `edit_file` and `create_directory` are writes (they ask once the session is tainted);
+  `move_file` always asks; any tool the preset doesn't list stays critical. A tool listed in `--config` replaces the
+  preset's settings for that tool. An unknown preset name is refused with the list of presets. See docs/mcp-proxy.md.
+- **MCP proxy: Windows batch files start.** On Windows, `npx` is `npx.cmd`, which can't run without `cmd.exe`, so
+  `taintwall-mcp -- npx -y some-server` never started the server. The proxy now finds the command on PATH (with
+  PATHEXT) and runs a `.cmd` or `.bat` through `cmd.exe /d /s /v:off /c`, with every argument quoted and every
+  `cmd.exe` special character escaped (the cross-spawn approach, no new dependency). An argument with `"`, `%`, `!` or
+  a line break is refused, because `cmd.exe` can't pass it through a batch file safely. A `.exe` still runs directly,
+  with no shell, and nothing changes on macOS or Linux.
+
 ## 0.4.0 (2026-12-27)
 
 No breaking changes: everything new is opt in, and `typescript` is an optional peer used only by `taintwall check`.
