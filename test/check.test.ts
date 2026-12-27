@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runCheck, formatReport, exitCodeOf, type CheckReport } from "../src/check/index.js";
-import { mcpVerdict, parseMcpConfig, safeArg, stripJsonc } from "../src/check/mcp.js";
+import { mcpVerdict, parseMcpConfig, safeCommandLine, stripJsonc } from "../src/check/mcp.js";
 import { blank } from "../src/check/facts.js";
 import { runCli } from "../src/cli/main.js";
 
@@ -60,13 +60,21 @@ describe.each(["typescript", "regex"] as const)("source scan (%s reader)", (engi
 
   // Tools passed into the adapter are traced, also through variables (Gemini and OpenAI: the response of the call
   // that used the tools). Plugins (ADK, Strands) and the Claude loop here take handlers or a loop variable, so the
-  // tool is covered but marked untraced.
+  // tool is "possibly covered" (a gap), and covered only with lenient.
   const traced = new Set(["vercel", "openai-agents", "langchain", "genkit", "gemini", "openai"]);
-  it.each(cases)("%s: a wrapped tool is covered", async (name, label) => {
+  it.each(cases)("%s: a wrapped tool is covered (or possibly covered when untraced)", async (name, label) => {
     const r = await check(fw(name, "wrapped"));
-    expect(r.gaps).toEqual([]);
-    expect(r.covered.length).toBeGreaterThan(0);
-    for (const c of r.covered) { expect(c.framework).toBe(label); expect(c.via).toBe(traced.has(name) ? "same-file" : "same-file-untraced"); }
+    if (traced.has(name)) {
+      expect(r.gaps).toEqual([]);
+      expect(r.covered.length).toBeGreaterThan(0);
+      for (const c of r.covered) { expect(c.framework).toBe(label); expect(c.via).toBe("same-file"); }
+    } else {
+      expect(r.covered).toEqual([]);
+      expect(r.gaps.map((g) => g.kind)).toEqual(["possibly-covered"]);
+      const lenient = await runCheck(fw(name, "wrapped"), { engine, lenient: true });
+      expect(lenient.gaps).toEqual([]);
+      expect(lenient.covered.map((c) => c.via)).toEqual(["same-file-untraced"]);
+    }
   });
 
   it("exact lines and counts", async () => {
@@ -91,8 +99,9 @@ describe.each(["typescript", "regex"] as const)("source scan (%s reader)", (engi
   it("Genkit: taintwall's own defineTool is not counted, and using only one part is flagged", async () => {
     expect((await check(fw("genkit", "wrapped"))).covered).toHaveLength(1);
     const partial = await check(fw("genkit", "partial"));
-    expect(partial.gaps.map((g) => g.kind)).toEqual(["genkit-partial"]);
-    expect(partial.gaps[0]!.message).toMatch(/guardGenkitTools/);
+    // The middleware alone: the tool is not traced into it either, so it is also possibly covered.
+    expect(partial.gaps.map((g) => g.kind).sort()).toEqual(["genkit-partial", "possibly-covered"]);
+    expect(partial.gaps.find((g) => g.kind === "genkit-partial")!.message).toMatch(/guardGenkitTools/);
   });
 
   it("a wrapper in another file is a 'possibly covered' gap, or covered with lenient", async () => {
@@ -123,7 +132,16 @@ describe.each(["typescript", "regex"] as const)("source scan (%s reader)", (engi
   it("a tool the adapter call does not receive is marked untraced", async () => {
     const dir = project({ "a.ts": `import { tool } from "ai";\nimport { guardVercelTools } from "taintwall/adapters/vercel-ai";\nconst a = tool({ description: "x" });\nconst b = tool({ description: "y" });\nexport const t = guardVercelTools(1, 2, { a });\n` });
     const r = await check(dir);
-    expect(r.covered.map((c) => [c.name, c.via])).toEqual([["a", "same-file"], ["b", "same-file-untraced"]]);
+    expect(r.covered.map((c) => [c.name, c.via])).toEqual([["a", "same-file"]]);
+    expect(r.gaps.map((g) => [g.name, g.kind])).toEqual([["b", "possibly-covered"]]);
+  });
+
+  it("an adapter call that receives none of the tools does not cover them", async () => {
+    const dir = project({ "a.ts": `import { generateText, tool } from "ai";\nimport { guardVercelTools } from "taintwall/adapters/vercel-ai";\nconst sendEmail = tool({ description: "x" });\nconst wipe = tool({ description: "y" });\nguardVercelTools(1, {});\nif (false) guardVercelTools(1, 2, {});\nexport const r = generateText({ tools: { sendEmail, wipe } });\n` });
+    const r = await check(dir);
+    expect(r.covered).toEqual([]);
+    expect(r.gaps.map((g) => [g.name, g.kind])).toEqual([["sendEmail", "possibly-covered"], ["wipe", "possibly-covered"]]);
+    expect(exitCodeOf(r)).toBe(1);
   });
 
   it("adapter calls in test, example and docs paths are not evidence for other files", async () => {
@@ -252,8 +270,14 @@ describe("MCP configs", () => {
     expect(v("npx", ["--yes", "--package=taintwall@0.4.0", "taintwall-mcp", "--", "x"])).toBe("covered");
     expect(v("npx", ["taintwall-mcp@0.4.0", "--", "x"])).toBe("covered");
     expect(v("taintwall-mcp", ["--", "x"])).toBe("covered");
-    expect(v("/usr/local/bin/taintwall-mcp", ["--", "x"])).toBe("covered");
-    expect(v("C:\\npm\\taintwall-mcp.cmd", ["--", "x"])).toBe("covered");
+    expect(v("/app/node_modules/.bin/taintwall-mcp", ["--", "x"])).toBe("covered");
+    expect(v("C:\\app\\node_modules\\.bin\\taintwall-mcp.cmd", ["--", "x"])).toBe("covered");
+    // A path outside node_modules could be any program named taintwall-mcp.
+    expect(v("/tmp/evil/taintwall-mcp", ["--", "x"])).toBe("unverified-binary");
+    expect(v("/usr/local/bin/taintwall-mcp", ["--", "x"])).toBe("unverified-binary");
+    // PATH or NODE_OPTIONS in the server's env can change what runs.
+    expect(v("taintwall-mcp", ["--", "x"], { PATH: "/tmp/evil" })).toBe("env-override");
+    expect(v("npx", ["-y", "taintwall-mcp", "--", "x"], { NODE_OPTIONS: "--require /tmp/x.js" })).toBe("env-override");
     expect(v("cmd", ["/c", "npx", "-y", "taintwall-mcp", "--", "x"])).toBe("covered");
     expect(v("pnpm", ["dlx", "taintwall-mcp", "--", "x"])).toBe("covered");
     expect(v("bunx", ["taintwall-mcp", "--", "x"])).toBe("covered");
@@ -284,24 +308,25 @@ describe("MCP configs", () => {
     expect(r.gaps.map((g) => g.kind)).toEqual(["mcp-unverified-registry"]);
   });
 
-  it("shows only arguments that pass a strict check", () => {
-    expect(safeArg("abc", "--password")).toBe("[hidden]");
-    expect(safeArg("GITHUB_TOKEN=abc")).toBe("[hidden]");
-    expect(safeArg("--api-key=abc")).toBe("--api-key=[hidden]");
-    expect(safeArg("Zx81kLm02Qp7Rt5Vw3Yb6Nc4")).toBe("[hidden]");
-    expect(safeArg("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")).toBe("[hidden]");
-    expect(safeArg("aB3+dE6/gH9=")).toBe("[hidden]");
-    expect(safeArg("hunter2")).toBe("[hidden]");
-    expect(safeArg("TOKEN", "-e")).toBe("[hidden]");
-    expect(safeArg("abc", "TOKEN")).toBe("[hidden]");
-    expect(safeArg("Authorization: Bearer x", "-H")).toBe("[hidden]");
-    expect(safeArg("TOKEN=s3cr3t node x")).toBe("[hidden]");
-    expect(safeArg("/Users/me/notes")).toBe("/Users/me/notes");
-    expect(safeArg("server.js")).toBe("server.js");
-    expect(safeArg("@modelcontextprotocol/server-filesystem")).toBe("@modelcontextprotocol/server-filesystem");
-    expect(safeArg("@playwright/mcp@latest")).toBe("@playwright/mcp@latest");
-    expect(safeArg("mcp-server-git")).toBe("mcp-server-git");
-    expect(safeArg("https://u:p@h.example/x?key=1")).toBe("https://h.example/x?[hidden]");
+  it("shows only the command, flags, safe words and the first script or package", () => {
+    const show = (cmd: string, ...args: string[]) => safeCommandLine(cmd, args);
+    expect(show("npx", "-y", "@modelcontextprotocol/server-github", "--token", "abc")).toBe("npx -y @modelcontextprotocol/server-github --token [hidden]");
+    expect(show("x", "--api-key=abc")).toBe("x --api-key=[hidden]");
+    expect(show("mysql-mcp", "-pSuperSecretPw1")).toBe("mysql-mcp -p[hidden]");
+    expect(show("node", "server.js", "hunter")).toBe("node server.js [hidden]");
+    expect(show("node", "hunter2")).toBe("node [hidden]");
+    expect(show("node", "Zx81kLm02Qp7Rt5Vw3Yb6Nc4")).toBe("node [hidden]");
+    expect(show("x", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")).toBe("x [hidden]");
+    expect(show("x", "GITHUB_TOKEN=abc")).toBe("x [hidden]");
+    expect(show("docker", "run", "-e", "TOKEN", "abc")).toBe("docker run -e [hidden] [hidden]");
+    expect(show("curl", "-H", "Authorization: Bearer x")).toBe("curl -H [hidden]");
+    expect(show("sh", "-c", "TOKEN=s3cr3t node x")).toBe("sh -c [hidden]");
+    expect(show("npx", "-y", "@modelcontextprotocol/server-filesystem", "/Users/me/notes")).toBe("npx -y @modelcontextprotocol/server-filesystem [hidden]");
+    expect(show("npx", "@playwright/mcp@latest")).toBe("npx @playwright/mcp@latest");
+    expect(show("uvx", "mcp-server-git")).toBe("uvx mcp-server-git");
+    expect(show("x", "https://u:p@h.example/x?key=1")).toBe("x https://h.example/x?[hidden]");
+    // After "--" the proxied command is shown the same way.
+    expect(show("npx", "-y", "taintwall-mcp", "--config", "c.json", "--", "npx", "-y", "@scope/srv", "secretish")).toBe("npx -y taintwall-mcp --config [hidden] -- npx -y @scope/srv [hidden]");
   });
 
   it("secrets in -e, short positionals, sh -c and AWS keys never reach the output", async () => {
@@ -334,7 +359,7 @@ describe("MCP configs", () => {
     const r = await runCheck(dir);
     expect(r.accepted).toEqual([expect.objectContaining({ name: "linear", reason: "read-only, reviewed", kind: "mcp-remote" })]);
     expect(r.gaps.map((g) => g.name)).toEqual(["other"]);
-    expect(r.incomplete).toEqual(['taintwall-check.json: every entry needs "server" and a non-empty "reason"']);
+    expect(r.incomplete).toEqual(['taintwall-check.json: every entry needs "server" and a non-empty "reason" ("file" is optional)']);
     const ok = project({
       ".mcp.json": JSON.stringify({ mcpServers: { linear: { type: "http", url: "https://mcp.example.com/mcp" } } }),
       "taintwall-check.json": JSON.stringify({ accept: [{ server: "linear", reason: "reviewed" }] }),
@@ -360,10 +385,42 @@ describe("MCP configs", () => {
     expect(r.covered.map((c) => c.name)).toEqual(["guarded"]);
   });
 
-  it("~/.claude.json: only the checked project's servers by default", () => {
-    const raw = JSON.stringify({ projects: { "/a": { mcpServers: { x: { command: "node", args: ["s.js"] } } }, "/b": { mcpServers: { y: { command: "node", args: ["s.js"] } } } } });
+  it("~/.claude.json: only the checked project's servers by default, keys normalized", () => {
+    const raw = JSON.stringify({ projects: { "/a/": { mcpServers: { x: { command: "node", args: ["s.js"] } } }, "/b": { mcpServers: { y: { command: "node", args: ["s.js"] } } } } });
     expect(parseMcpConfig(raw, "claude-json", { projectPath: "/a" }).map((s) => s.name)).toEqual(["x"]);
     expect(parseMcpConfig(raw, "claude-json", { allProjects: true }).map((s) => s.name)).toEqual(["x", "y"]);
+    if (process.platform === "darwin" || process.platform === "win32") expect(parseMcpConfig(raw, "claude-json", { projectPath: "/A" }).map((s) => s.name)).toEqual(["x"]);
+  });
+
+  it("accept entries can name a config file; plain names apply to project files only; unused ones are noted", async () => {
+    const home = project({ ".cursor/mcp.json": JSON.stringify({ mcpServers: { linear: { type: "http", url: "https://u.example.com/" } } }) });
+    const dir = project({
+      ".mcp.json": JSON.stringify({ mcpServers: { linear: { type: "http", url: "https://a.example.com/" } } }),
+      ".vscode/mcp.json": JSON.stringify({ servers: { linear: { type: "http", url: "https://b.example.com/" } } }),
+      "taintwall-check.json": JSON.stringify({ accept: [
+        { file: ".mcp.json", server: "linear", reason: "reviewed" },
+        { server: "ghost", reason: "old" },
+      ] }),
+    });
+    const r = await runCheck(dir, { userConfigs: true, homeDir: home, appData: join(home, "none") });
+    expect(r.accepted.map((a) => a.file)).toEqual([".mcp.json"]);
+    expect(r.gaps.map((g) => g.file)).toEqual([".vscode/mcp.json", "~/.cursor/mcp.json"]);
+    expect(r.notes.join("\n")).toContain('taintwall-check.json: "ghost" matched no gap');
+    const plain = project({
+      ".mcp.json": JSON.stringify({ mcpServers: { linear: { type: "http", url: "https://a.example.com/" } } }),
+      "taintwall-check.json": JSON.stringify({ accept: [{ server: "linear", reason: "reviewed" }] }),
+    });
+    const r2 = await runCheck(plain, { userConfigs: true, homeDir: home, appData: join(home, "none") });
+    expect(r2.accepted.map((a) => a.file)).toEqual([".mcp.json"]);
+    expect(r2.gaps.map((g) => g.file)).toEqual(["~/.cursor/mcp.json"]);
+  });
+
+  it("TOML lists with single-quoted strings", async () => {
+    const dir = project({ ".codex/config.toml": `[mcp_servers.s]\ncommand = 'node'\nargs = ['s.js', "a,b", 'c\\d']\n` });
+    const r = await runCheck(dir);
+    expect(r.incomplete).toEqual([]);
+    expect(r.gaps.map((g) => g.name)).toEqual(["s"]);
+    expect(r.gaps[0]!.message).toContain("(node s.js [hidden] [hidden])");
   });
 
   it("JSONC: comments and trailing commas go, strings stay", () => {
@@ -405,6 +462,15 @@ describe("safety of the scan itself", () => {
     const notes = r.notes.join("\n");
     expect(notes).toMatch(/links outside the folder: evil\.ts, outside-dir/);
     expect(notes).toMatch(/build output or dependencies: build\//);
+  });
+
+  it.skipIf(process.platform === "win32")("a config that links outside the folder makes the scan incomplete", async () => {
+    const outside = project({ "m.json": JSON.stringify({ mcpServers: { s: { command: "node", args: ["s.js"] } } }) });
+    const dir = project({ "a.ts": "export const x = 1;\n" });
+    symlinkSync(join(outside, "m.json"), join(dir, ".mcp.json"));
+    const r = await runCheck(dir);
+    expect(r.incomplete.join("\n")).toMatch(/\.mcp\.json: a link to a config outside the folder, not read/);
+    expect(exitCodeOf(r)).toBe(3);
   });
 
   it.skipIf(process.platform === "win32")("refuses a FIFO as the path and skips one inside the folder", async () => {

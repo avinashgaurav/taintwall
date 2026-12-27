@@ -10,7 +10,7 @@ import { findToolDefs, genkitToolWrapped, RULES, tracedInto, wrapperCalls, type 
 
 const DOCS = "https://github.com/avinashgaurav/taintwall/blob/main/docs";
 
-export type GapKind = "mcp-stdio" | "mcp-remote" | "mcp-unverified-registry" | "tool" | "possibly-covered" | "hosted-tool" | "genkit-partial";
+export type GapKind = "mcp-stdio" | "mcp-remote" | "mcp-unverified-registry" | "mcp-unverified-binary" | "mcp-env-override" | "tool" | "possibly-covered" | "hosted-tool" | "genkit-partial";
 
 export interface Gap {
   file: string;
@@ -30,8 +30,8 @@ export interface Covered {
   framework?: string;
   name?: string;
   /** taintwall-mcp: the server runs through the proxy. same-file: the tool is passed into an adapter call in its file.
-   *  same-file-untraced: its file calls the adapter, but the check could not see the tool passed in (plugins and own
-   *  loops look like this). other-file: only with --lenient, another file calls the adapter. */
+   *  Only with --lenient: same-file-untraced (its file calls the adapter, but the tool was not seen going in) and
+   *  other-file (only another file calls the adapter). Without --lenient both are "possibly-covered" gaps. */
   via: "taintwall-mcp" | "same-file" | "same-file-untraced" | "other-file";
   wrapperFiles?: string[];
 }
@@ -102,10 +102,10 @@ const under = (child: string, parent: string) => { const r = relative(parent, ch
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const listSome = (xs: string[], max = 5) => `${xs.slice(0, max).join(", ")}${xs.length > max ? `, and ${xs.length - max} more` : ""}`;
 
-interface Walked { sources: string[]; configs: Array<{ full: string; format: ConfigFormat }>; skippedLarge: string[]; stopped: boolean; errors: string[]; noted: string[]; outside: string[]; nonRegular: string[] }
+interface Walked { sources: string[]; configs: Array<{ full: string; format: ConfigFormat }>; skippedLarge: string[]; stopped: boolean; errors: string[]; noted: string[]; outside: string[]; nonRegular: string[]; outsideConfigs: string[] }
 
 function walk(root: string, maxFiles: number, maxBytes: number): Walked {
-  const w: Walked = { sources: [], configs: [], skippedLarge: [], stopped: false, errors: [], noted: [], outside: [], nonRegular: [] };
+  const w: Walked = { sources: [], configs: [], skippedLarge: [], stopped: false, errors: [], noted: [], outside: [], nonRegular: [], outsideConfigs: [] };
   const rootReal = realpathSync(root);
   const visited = new Set<string>([rootReal]);
   const stack = [root];
@@ -123,7 +123,12 @@ function walk(root: string, maxFiles: number, maxBytes: number): Walked {
         let real: string;
         let st: Stats;
         try { real = realpathSync(full); st = statSync(real); } catch { w.errors.push(`${rel(full)}: broken link`); continue; }
-        if (!under(real, rootReal)) { w.outside.push(rel(full)); continue; }
+        if (!under(real, rootReal)) {
+          // A config that is a link to a file outside the folder (dotfiles) is not read, so the scan is incomplete.
+          if (configFormat(rel(full))) w.outsideConfigs.push(rel(full));
+          else w.outside.push(rel(full));
+          continue;
+        }
         isDir = st.isDirectory();
         isFile = st.isFile();
         if (isDir) {
@@ -153,12 +158,14 @@ function walk(root: string, maxFiles: number, maxBytes: number): Walked {
     }
   }
   w.sources.sort();
-  for (const list of [w.skippedLarge, w.errors, w.noted, w.outside, w.nonRegular]) list.sort();
+  for (const list of [w.skippedLarge, w.errors, w.noted, w.outside, w.nonRegular, w.outsideConfigs]) list.sort();
   w.configs.sort((a, b) => (a.full < b.full ? -1 : 1));
   return w;
 }
 
-interface AcceptEntry { server: string; reason: string; line: number }
+/** `file`: the config it applies to, as the report shows it. Without it, the entry applies to configs inside the
+ *  folder only, never to user-level ones. */
+interface AcceptEntry { server: string; reason: string; line: number; file?: string; used?: boolean }
 
 function readAcceptFile(root: string, incomplete: string[]): AcceptEntry[] {
   const full = join(root, ACCEPT_FILE);
@@ -179,13 +186,13 @@ function readAcceptFile(root: string, incomplete: string[]): AcceptEntry[] {
   const lineAt = lineIndex(raw);
   const out: AcceptEntry[] = [];
   for (const item of list) {
-    const it = item as { server?: unknown; reason?: unknown };
-    if (typeof it?.server !== "string" || typeof it.reason !== "string" || !it.reason.trim()) {
-      incomplete.push(`${ACCEPT_FILE}: every entry needs "server" and a non-empty "reason"`);
+    const it = item as { server?: unknown; reason?: unknown; file?: unknown };
+    if (typeof it?.server !== "string" || typeof it.reason !== "string" || !it.reason.trim() || (it.file !== undefined && typeof it.file !== "string")) {
+      incomplete.push(`${ACCEPT_FILE}: every entry needs "server" and a non-empty "reason" ("file" is optional)`);
       continue;
     }
     const at = raw.indexOf(JSON.stringify(it.server));
-    out.push({ server: it.server, reason: it.reason.trim(), line: at < 0 ? 1 : lineAt(at) });
+    out.push({ server: it.server, reason: it.reason.trim(), line: at < 0 ? 1 : lineAt(at), ...(typeof it.file === "string" ? { file: it.file.replace(/\\/g, "/").replace(/^\.\//, "") } : {}) });
   }
   return out;
 }
@@ -200,7 +207,7 @@ export async function runCheck(path: string, o: CheckOptions = {}): Promise<Chec
   let walked: Walked;
   if (st.isDirectory()) walked = walk(root, maxFiles, maxBytes);
   else {
-    walked = { sources: [], configs: [], skippedLarge: [], stopped: false, errors: [], noted: [], outside: [], nonRegular: [] };
+    walked = { sources: [], configs: [], skippedLarge: [], stopped: false, errors: [], noted: [], outside: [], nonRegular: [], outsideConfigs: [] };
     const format = configFormat(toPosix(target)) ?? (/\.json$/i.test(target) ? "mcp-json" : /\.toml$/i.test(target) ? "codex-toml" : undefined);
     if (format) walked.configs.push({ full: target, format });
     else if (st.size > maxBytes) walked.skippedLarge.push(basename(target));
@@ -215,10 +222,11 @@ export async function runCheck(path: string, o: CheckOptions = {}): Promise<Chec
   const covered: Covered[] = [];
   const accepted: Accepted[] = [];
   const notes: string[] = [];
-  const incomplete: string[] = [...walked.errors];
+  const incomplete: string[] = [...walked.errors, ...walked.outsideConfigs.map((p) => `${safeText(p, 200)}: a link to a config outside the folder, not read (check it with taintwall check <its real path>)`)];
   let ignored = 0;
   const acceptList = readAcceptFile(root, incomplete);
-  const acceptedNames = new Map(acceptList.map((a) => [a.server, a]));
+  const isProjectFile = (shown: string) => !shown.startsWith("~/") && !isAbsolute(shown) && !/^[A-Za-z]:/.test(shown);
+  const findAccept = (file: string, server: string) => acceptList.find((a) => a.server === server && (a.file !== undefined ? a.file === file : isProjectFile(file)));
 
   // --- MCP configs ---
   const home = o.homeDir ?? homedir();
@@ -250,7 +258,6 @@ export async function runCheck(path: string, o: CheckOptions = {}): Promise<Chec
     let servers: McpServer[];
     try {
       servers = parseMcpConfig(raw, cf.format, { projectPath: rootReal, allProjects: o.allProjects ?? false });
-      if (cf.format === "claude-json" && !o.allProjects && rootReal !== root) servers.push(...parseMcpConfig(raw, cf.format, { projectPath: root }).filter((s) => s.scope));
     } catch { incomplete.push(`${cf.shown}: could not be parsed`); continue; }
     mcpConfigs++;
     for (const s of servers) {
@@ -265,6 +272,14 @@ export async function runCheck(path: string, o: CheckOptions = {}): Promise<Chec
         gap = { file: cf.shown, line: s.line, kind: "mcp-unverified-registry", name: shownName,
           message: `MCP server ${label} runs taintwall-mcp from a custom registry, which this check cannot verify (${s.display})`,
           fix: "install taintwall-mcp from the public npm registry, or check that your registry serves the real package" };
+      } else if (s.verdict === "unverified-binary") {
+        gap = { file: cf.shown, line: s.line, kind: "mcp-unverified-binary", name: shownName,
+          message: `MCP server ${label} runs a taintwall-mcp from a path outside node_modules, which this check cannot verify (${s.display})`,
+          fix: "run taintwall-mcp by its bare name (from PATH) or through npx -y taintwall-mcp" };
+      } else if (s.verdict === "env-override") {
+        gap = { file: cf.shown, line: s.line, kind: "mcp-env-override", name: shownName,
+          message: `MCP server ${label} runs through taintwall-mcp but sets PATH or NODE_OPTIONS in its env, which can make it run something else`,
+          fix: "remove PATH and NODE_OPTIONS from the server's env, or check what they point to" };
       } else if (s.verdict === "gap") {
         gap = { file: cf.shown, line: s.line, kind: "mcp-stdio", name: shownName,
           message: `MCP server ${label} runs without taintwall-mcp (${s.display})`,
@@ -273,7 +288,8 @@ export async function runCheck(path: string, o: CheckOptions = {}): Promise<Chec
         covered.push({ file: cf.shown, line: s.line, kind: "mcp-stdio", name: shownName, via: "taintwall-mcp" });
       }
       if (!gap) continue;
-      const acc = acceptedNames.get(s.name);
+      const acc = findAccept(cf.shown, s.name);
+      if (acc) acc.used = true;
       if (acc) accepted.push({ file: gap.file, line: gap.line, name: shownName, reason: safeText(acc.reason, 200), kind: gap.kind });
       else gaps.push(gap);
     }
@@ -324,10 +340,23 @@ export async function runCheck(path: string, o: CheckOptions = {}): Promise<Chec
           fix: "remove it if the agent reads outside text, or accept the risk; no adapter can check it" });
         continue;
       }
+      // Genkit needs both parts: the middleware and the wrapped tools. Said once, whatever the tool's own status.
+      if (d.rule.id === "genkit" && !genkitPartialReported && (genkitToolFiles.length || genkitMiddlewareFiles.length) && (!genkitToolFiles.length || !genkitMiddlewareFiles.length)) {
+        genkitPartialReported = true;
+        const missing = genkitToolFiles.length ? "genkitGuard(guard, run) in generate's use" : "guardGenkitTools(guard, run, tools)";
+        gaps.push({ ...base, kind: "genkit-partial", message: `Firebase Genkit uses only one of the two taintwall parts: ${missing} is missing`,
+          fix: `use both: guardGenkitTools for the tools and genkitGuard in use (${DOCS}/adapters.md#genkit)` });
+      }
       const isWrapper = (w: Set<string>) => d.rule.wrappers.some((x) => w.has(x));
       if (isWrapper(s.wrappers)) {
-        const via = tracedInto(d, s.calls, s.code, d.rule.wrappers) ? "same-file" : "same-file-untraced";
-        covered.push({ ...base, kind: "tool", via });
+        if (tracedInto(d, s.calls, s.code, d.rule.wrappers)) covered.push({ ...base, kind: "tool", via: "same-file" });
+        else if (o.lenient) covered.push({ ...base, kind: "tool", via: "same-file-untraced" });
+        else {
+          gaps.push({ ...base, kind: "possibly-covered",
+            message: `${d.rule.label} tool${named} (${d.what}) is possibly covered: this file calls the adapter, but the tool was not seen going into it`,
+            fix: `check that this tool is passed to the adapter (or the plugin is on the agent that uses it), then mark it with a taintwall-check: ignore comment, or run with --lenient` });
+          continue;
+        }
       } else {
         const others = appScans.filter((o2) => o2 !== s && isWrapper(o2.wrappers)).map((o2) => o2.rel);
         if (others.length && o.lenient) covered.push({ ...base, kind: "tool", via: "other-file", wrapperFiles: others.slice(0, 5) });
@@ -341,16 +370,10 @@ export async function runCheck(path: string, o: CheckOptions = {}): Promise<Chec
           continue;
         }
       }
-      // Genkit needs both parts: the middleware and the wrapped tools.
-      if (d.rule.id === "genkit" && !genkitPartialReported && (!genkitToolFiles.length || !genkitMiddlewareFiles.length)) {
-        genkitPartialReported = true;
-        const missing = genkitToolFiles.length ? "genkitGuard(guard, run) in generate's use" : "guardGenkitTools(guard, run, tools)";
-        gaps.push({ ...base, kind: "genkit-partial", message: `Firebase Genkit uses only one of the two taintwall parts: ${missing} is missing`,
-          fix: `use both: guardGenkitTools for the tools and genkitGuard in use (${DOCS}/adapters.md#genkit)` });
-      }
     }
   }
 
+  for (const a of acceptList) if (!a.used) notes.push(`${ACCEPT_FILE}: "${safeText(a.server)}"${a.file ? ` in ${safeText(a.file, 200)}` : ""} matched no gap`);
   if (walked.stopped) incomplete.push(`stopped after ${maxFiles} source files`);
   if (walked.skippedLarge.length) incomplete.push(`${plural(walked.skippedLarge.length, "file")} over ${Math.round(maxBytes / 1000)} KB not read: ${listSome(walked.skippedLarge.map((p) => safeText(p, 200)))}`);
   if (walked.nonRegular.length) notes.push(`skipped, not a regular file: ${listSome(walked.nonRegular.map((p) => safeText(p, 200)))}`);
@@ -389,7 +412,7 @@ export function formatReport(r: CheckReport): string {
   if (r.gaps.length) out.push("");
   const untraced = r.covered.filter((c) => c.via === "same-file-untraced").length;
   const other = r.covered.filter((c) => c.via === "other-file").length;
-  const extra = [untraced ? `${untraced} where the adapter is in the same file but the tool was not traced into it` : "", other ? `${other} only by an adapter in another file` : ""].filter(Boolean);
+  const extra = [untraced ? `${untraced} counted by --lenient where the tool was not traced into the adapter` : "", other ? `${other} counted by --lenient only by an adapter in another file` : ""].filter(Boolean);
   const coveredText = `${r.covered.length} covered${extra.length ? ` (${extra.join("; ")})` : ""}`;
   const acceptedText = r.accepted.length ? ` ${plural(r.accepted.length, "server")} accepted in ${ACCEPT_FILE}.` : "";
   if (r.incomplete.length) {

@@ -1,10 +1,11 @@
 // Reads MCP client configs (Claude Desktop, Claude Code, Cursor, VS Code, Gemini CLI, Codex) and says, for each
 // server, whether it runs through taintwall-mcp. Env values, headers and anything that could be a secret are never
 // put in the output: an argument is shown only when it passes a strict check, else it prints as [hidden].
+import { realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { redactText } from "../redact.js";
 
-export type McpVerdict = "covered" | "gap" | "unverified-registry";
+export type McpVerdict = "covered" | "gap" | "unverified-registry" | "unverified-binary" | "env-override";
 
 export interface McpServer {
   name: string;
@@ -79,14 +80,49 @@ function safePositional(a: string): boolean {
   return false;
 }
 
-/** One argument, made safe to print. `prev` is the argument before it. */
-export function safeArg(arg: string, prev?: string): string {
-  if (prev !== undefined && (VALUE_FLAG.test(prev) || SECRET_WORD.test(prev))) return "[hidden]";
-  // A flag: show its name, never a value glued to it.
-  const flag = arg.match(/^(--?[A-Za-z][\w.-]{0,40})(=.*)?$/s);
-  if (flag) return flag[2] !== undefined ? `${flag[1]}=[hidden]` : flag[1]!;
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(arg)) return safeUrl(arg);
-  return safePositional(arg) ? arg : "[hidden]";
+/** Words that are subcommands, not data, so they are safe to show wherever they appear. */
+const SAFE_WORDS = new Set(["run", "exec", "dlx", "x", "start", "serve", "stdio", "mcp", "server", "dev"]);
+
+/** A flag made safe: a long flag keeps its name (`--api-key=[hidden]` when a value is glued on). A short flag longer
+ *  than two characters may carry a glued value (`-pPassword`), so only its first two characters are kept. */
+function safeFlag(a: string): string {
+  if (a.startsWith("--")) {
+    const m = a.match(/^(--[A-Za-z][\w.-]{0,40})(=.*)?$/s);
+    if (!m) return "[hidden]";
+    return m[2] !== undefined ? `${m[1]}=[hidden]` : m[1]!;
+  }
+  if (a.length <= 2) return /^-[A-Za-z0-9]$/.test(a) ? a : "[hidden]";
+  return /^-[A-Za-z]/.test(a) ? `${a.slice(0, 2)}[hidden]` : "[hidden]";
+}
+
+function safeCommand(c: string): string {
+  return /^[\w./\\:~ -]{1,200}$/.test(c) && !looksLikeToken(basename(c)) && redactText(c).text === c ? c : "[hidden]";
+}
+
+/** A command line made safe to print. Shown: the command, flags (as above), subcommand words, and the first
+ *  script or package argument when it passes a strict check. Every other positional is hidden, and so is anything
+ *  after `-e`, `--env`, `-H`, `--header` or an argument with a secret-like name. After `--` (a proxied command) the
+ *  same rules start again. */
+export function safeCommandLine(command: string, args: readonly string[]): string {
+  const out = [safeCommand(command)];
+  let shown = false;
+  let expectCommand = false;
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k]!;
+    const prev = k > 0 ? args[k - 1]! : undefined;
+    if (a === "--") { out.push("--"); expectCommand = true; shown = false; continue; }
+    if (expectCommand) { out.push(safeCommand(a)); expectCommand = false; continue; }
+    if (prev !== undefined && (VALUE_FLAG.test(prev) || SECRET_WORD.test(prev))) { out.push("[hidden]"); continue; }
+    if (a.startsWith("-") && a.length > 1) { out.push(safeFlag(a)); continue; }
+    if (SAFE_WORDS.has(a)) { out.push(a); continue; }
+    if (!shown) {
+      shown = true;
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(a)) { out.push(safeUrl(a)); continue; }
+      if (safePositional(a)) { out.push(a); continue; }
+    }
+    out.push("[hidden]");
+  }
+  return out.join(" ");
 }
 
 export function safeUrl(raw: string): string {
@@ -139,11 +175,18 @@ export function mcpVerdict(command: string, args: readonly string[], env: Record
   let i = 0;
   if (shellName(toks[0]!) === "cmd" && /^\/c$/i.test(toks[1] ?? "")) i = 2;
   const first = shellName(toks[i] ?? "");
-  if (first === "taintwall-mcp") return proxyTail(toks.slice(i + 1)) ? "covered" : "gap";
+  if (first === "taintwall-mcp") {
+    if (!proxyTail(toks.slice(i + 1))) return "gap";
+    // A bare name is found through PATH. A path is trusted only inside node_modules: /tmp/evil/taintwall-mcp is not.
+    const raw = toks[i]!.replace(/\\/g, "/");
+    if (raw.includes("/") && !/(^|\/)node_modules\/\.bin\/taintwall-mcp(\.cmd|\.exe|\.ps1)?$/i.test(raw)) return "unverified-binary";
+    return envOverride(env) ? "env-override" : "covered";
+  }
   if (first === "node") {
     const script = (toks[i + 1] ?? "").replace(/\\/g, "/");
     if (!/(^|\/)node_modules\/taintwall\/dist\/mcp\/bin\.js$/.test(script) && !/(^|\/)node_modules\/taintwall-mcp\/bin\.js$/.test(script)) return "gap";
-    return proxyTail(toks.slice(i + 2)) ? "covered" : "gap";
+    if (!proxyTail(toks.slice(i + 2))) return "gap";
+    return envOverride(env) ? "env-override" : "covered";
   }
   let j: number;
   if (first === "npx" || first === "bunx" || first === "pnpx") j = i + 1;
@@ -166,8 +209,11 @@ export function mcpVerdict(command: string, args: readonly string[], env: Record
   const bin = toks[j] ?? "";
   const ok = pkg !== undefined ? isPkg(pkg, "taintwall") && bin === "taintwall-mcp" : isPkg(bin, "taintwall-mcp");
   if (!ok || !proxyTail(toks.slice(j + 1))) return "gap";
-  return registry ? "unverified-registry" : "covered";
+  return registry ? "unverified-registry" : envOverride(env) ? "env-override" : "covered";
 }
+
+/** PATH or NODE_OPTIONS set for the server can make `taintwall-mcp` (or node) run something else. */
+const envOverride = (env: Record<string, unknown>) => Object.keys(env).some((k) => /^(path|node_options)$/i.test(k));
 
 /** Line numbers by offset, computed once per file. */
 export function lineIndex(text: string): (index: number) => number {
@@ -202,8 +248,7 @@ function entryToServer(name: string, s: Record<string, unknown>, line: number, s
   if (typeof s.command !== "string" || !s.command) return undefined;
   const args = Array.isArray(s.args) ? s.args.filter((a): a is string => typeof a === "string") : [];
   const env = s.env && typeof s.env === "object" ? s.env as Record<string, unknown> : {};
-  const cmd = /^[\w./\\:~ -]{1,200}$/.test(s.command) && !looksLikeToken(basename(s.command)) ? redactText(s.command).text : "[hidden]";
-  let display = [cmd, ...args.map((a, k) => safeArg(a, k > 0 ? args[k - 1] : undefined))].join(" ");
+  let display = safeCommandLine(s.command, args);
   if (display.length > 160) display = `${display.slice(0, 157)}...`;
   return { ...base, kind: "stdio", verdict: mcpVerdict(s.command, args, env), display };
 }
@@ -233,7 +278,7 @@ export function configFormat(relPosix: string): ConfigFormat | undefined {
 }
 
 export interface ParseOptions {
-  /** For ~/.claude.json: only servers of this project path, unless allProjects. */
+  /** For ~/.claude.json: only servers of this project path (compared after normalizing), unless allProjects. */
   projectPath?: string;
   allProjects?: boolean;
 }
@@ -257,12 +302,44 @@ export function parseMcpConfig(rawIn: string, format: ConfigFormat, o: ParseOpti
   if (format === "claude-json" && json.projects && typeof json.projects === "object") {
     for (const [proj, v] of Object.entries(json.projects as Record<string, unknown>)) {
       if (!v || typeof v !== "object") continue;
-      if (!o.allProjects && proj !== o.projectPath) continue;
+      if (!o.allProjects && (o.projectPath === undefined || normProjectPath(proj) !== normProjectPath(o.projectPath))) continue;
       const projAt = raw.indexOf(JSON.stringify(proj));
       readServers((v as Record<string, unknown>).mcpServers, ctx, projAt < 0 ? 0 : projAt, `projects[${JSON.stringify(safeText(proj, 120))}]`, out);
     }
   }
   return out;
+}
+
+/** A project path made comparable: real path when it exists, no trailing slash, lower case where the file system
+ *  usually ignores case (macOS, Windows). */
+export function normProjectPath(p: string): string {
+  let out = p;
+  try { out = realpathSync(p); } catch { /* not on this machine: compare as written */ }
+  out = out.replace(/\\/g, "/");
+  if (out.length > 1) out = out.replace(/\/+$/, "");
+  return process.platform === "darwin" || process.platform === "win32" ? out.toLowerCase() : out;
+}
+
+/** Splits a one-line TOML list of strings on commas outside quotes (double or single). */
+function splitTomlList(inner: string): string[] {
+  const parts: string[] = [];
+  let cur = "";
+  let q: string | undefined;
+  for (let k = 0; k < inner.length; k++) {
+    const c = inner[k]!;
+    if (q) {
+      cur += c;
+      if (q === '"' && c === "\\" && k + 1 < inner.length) { cur += inner[++k]; continue; }
+      if (c === q) q = undefined;
+      continue;
+    }
+    if (c === '"' || c === "'") { q = c; cur += c; continue; }
+    if (c === ",") { parts.push(cur.trim()); cur = ""; continue; }
+    cur += c;
+  }
+  if (q) throw new Error("unclosed string");
+  if (cur.trim()) parts.push(cur.trim());
+  return parts.filter(Boolean);
 }
 
 /** A small reader for Codex's config.toml: `[mcp_servers.<name>]` tables with `command`, `args`, `url` and `env`.
@@ -273,7 +350,9 @@ function parseCodexToml(ctx: Ctx): McpServer[] {
   let cur: { name: string; line: number; entry: Record<string, unknown> } | undefined;
   const flush = () => { if (cur) { const s = entryToServer(cur.name, cur.entry, cur.line, undefined); if (s) out.push(s); } cur = undefined; };
   const str = (v: string): string => {
-    const m = v.match(/^"((?:[^"\\]|\\.)*)"$/) ?? v.match(/^'([^']*)'$/);
+    const lit = v.match(/^'([^']*)'$/);
+    if (lit) return lit[1]!;
+    const m = v.match(/^"((?:[^"\\]|\\.)*)"$/);
     if (!m) throw new Error("not a simple string");
     return m[1]!.replace(/\\(.)/g, "$1");
   };
@@ -295,7 +374,7 @@ function parseCodexToml(ctx: Ctx): McpServer[] {
     else if (key === "args") {
       const arr = value!.match(/^\[(.*)\]$/);
       if (!arr) throw new Error("args must be a one-line list");
-      cur.entry.args = arr[1]!.trim() ? arr[1]!.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/).map((x) => x.trim()).filter(Boolean).map(str) : [];
+      cur.entry.args = splitTomlList(arr[1]!).map(str);
     } else if (key === "enabled") cur.entry.enabled = value !== "false";
     else if (key === "env") cur.entry.env = Object.fromEntries([...value!.matchAll(/([\w-]+)\s*=/g)].map((m) => [m[1]!, ""]));
   }

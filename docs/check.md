@@ -47,8 +47,11 @@ user `mcp.json` and `settings.json`. From `~/.claude.json` it reports only the s
 
 - A server that runs a local command is a gap unless it runs `taintwall-mcp` exactly: `npx -y taintwall-mcp ...`,
   `npx -y -p taintwall taintwall-mcp ...` (an `@version` is fine), the same through `pnpm dlx`, `yarn dlx`, `bunx` or
-  `cmd /c`, a global `taintwall-mcp`, or `node .../node_modules/taintwall/dist/mcp/bin.js`. It must be followed by
-  `--` and the server command. A look-alike name (`evil-taintwall-mcp`) or a shell line that mentions it is a gap.
+  `cmd /c`, a bare `taintwall-mcp` found on PATH, `.../node_modules/.bin/taintwall-mcp`, or
+  `node .../node_modules/taintwall/dist/mcp/bin.js`. It must be followed by `--` and the server command. A look-alike
+  name (`evil-taintwall-mcp`) or a shell line that mentions it is a gap. A path outside `node_modules`
+  (`/tmp/x/taintwall-mcp`) is listed as "unverified binary", and `PATH` or `NODE_OPTIONS` in the server's env as an
+  "env override", since either could make something else run.
 - With a custom `--registry` (or `npm_config_registry` in its env), the server is listed as "unverified registry":
   the check cannot tell what package that registry serves.
 - A remote server (a `url`, or type `http` or `sse`) is always a gap: the proxy only works with servers that run over
@@ -73,18 +76,23 @@ A tool only counts when the file imports that framework. An adapter only counts 
 or `taintwall/...` (a function of your own with the same name does not).
 
 - **Covered:** the tool is passed into the adapter call in its file, directly or through a variable that holds it.
-- **Covered, not traced:** its file calls the adapter, but the check could not see the tool go in. Plugins (ADK,
-  Strands) and your own loops (Claude, Gemini, OpenAI) often look like this.
-- **Possibly covered (a gap):** only another file calls the adapter. Check that the tool goes through it, then add an
-  ignore comment, or run with `--lenient` to count these as covered. Adapter calls in test, spec, example, docs and
-  fixture paths never count for other files.
+  Only this counts as covered by default.
+- **Possibly covered (a gap):** the check saw an adapter, but not this tool going into it. Either its file calls the
+  adapter with other things (plugins on ADK and Strands, or your own loop for Claude, Gemini and OpenAI often look
+  like this), or only another file calls the adapter. A call like `guardVercelTools(guard, {})` next to an unguarded
+  `generateText` is exactly what this catches. Look at each one: if the tool really goes through the adapter, add an
+  ignore comment.
+- **`--lenient`** counts both kinds of "possibly covered" as covered instead. Use it when you trust that every
+  adapter call in the project wraps all the tools near it. Adapter calls in test, spec, example, docs and fixture
+  paths never count for other files, even with `--lenient`.
 
 OpenAI hosted tools (`webSearchTool()` and the like) run on OpenAI's side, so no adapter can guard them: they are
 always listed.
 
 It skips `node_modules`, `.git` and `dist`. It also skips `build`, `out`, `vendor`, `coverage` and similar folders, and
 says so in a note. It follows links inside the folder (each folder once) but never outside it, and notes the ones it
-skipped. It does not read pipes or devices. Files over 1 MB are not read, and it stops after 5,000 files: both make the
+skipped. A config file that is a link to outside the folder (to your dotfiles, say) is not read and makes the scan
+incomplete; check it by its real path. It does not read pipes or devices. Files over 1 MB are not read, and it stops after 5,000 files: both make the
 scan incomplete (exit code 3).
 
 It uses the TypeScript compiler when taintwall can load the `typescript` package from its own install. It never loads
@@ -94,8 +102,9 @@ is used. Both ignore code in comments and strings.
 ## Secrets
 
 Config files often hold API keys. The report never prints `env` values or headers. Of a command line it shows the
-command, flag names, and only those other arguments that pass a strict check: a path, a scoped package, a script file
-name, or a plain lowercase word. Everything else prints as `[hidden]`, as does the value after `-e`, `--env`, `-H`,
+command, long flag names (`--api-key=[hidden]`), the first two characters of a short flag (`-p[hidden]`, since
+`-pPassword` glues a value on), subcommand words like `run`, and the first script or package argument when it
+passes a strict check. Every other argument prints as `[hidden]`, as does the value after `-e`, `--env`, `-H`,
 `--header` or any argument with a secret-like name (key, token, secret, password, auth, credential). URLs keep only
 the host and plain path parts. Server names and file paths go through taintwall's redaction too.
 
@@ -118,10 +127,15 @@ A remote server can never be covered by the proxy. To accept one so CI can pass,
 root of the folder you check. Each entry needs a reason:
 
 ```json
-{ "accept": [{ "server": "linear", "reason": "read-only API, reviewed 2026-12" }] }
+{ "accept": [
+  { "server": "linear", "reason": "read-only API, reviewed 2026-12" },
+  { "file": "~/.cursor/mcp.json", "server": "search", "reason": "public search only" }
+] }
 ```
 
-Accepted servers are listed as accepted, not as gaps. An entry with no reason makes the scan incomplete.
+Without `file`, an entry applies to configs inside the folder only, never to user-level ones. With `file`, it applies
+to that config, written as the report shows it. Accepted servers are listed as accepted, not as gaps. An entry with no
+reason makes the scan incomplete, and an entry that matched nothing is noted.
 
 ## Output and exit codes
 
