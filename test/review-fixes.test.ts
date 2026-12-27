@@ -12,6 +12,7 @@ import { stableStringify, withTimeout, anySignal, ToolStoppedError, ToolTimeoutE
 import { postgresStores, migrate } from "../src/stores/postgres.js";
 import { scoreInjection } from "../src/injection.js";
 import type { KillStore } from "../src/stores/types.js";
+import { budget } from "./helpers/perf.js";
 
 const SECRET = "a-long-enough-test-secret-0123456789";
 const sign = (p: { id: string; callHash: string }, approver = "avi", approve: boolean = true) => {
@@ -132,7 +133,7 @@ describe("F10, F12, F28: path matcher", () => {
   it("stays fast on hostile globs and paths, refuses long paths and ~ / $", () => {
     const t = Date.now();
     for (let i = 0; i < 20; i++) checkPath("a/".repeat(2000) + "b", { root: "/", deny: ["**/**/**/**/x", "**/node_modules/**/*.js"] });
-    expect(Date.now() - t).toBeLessThan(500);
+    expect(Date.now() - t).toBeLessThan(budget(500));
     expect(checkPath("a/".repeat(3000), { root: "/" })).toMatch(/too long/);
     expect(checkPath("~/.ssh/id_rsa", { root: "/repo" })).toMatch(/not allowed/);
     expect(checkPath("$HOME/x", { root: "/repo" })).toMatch(/not allowed/);
@@ -232,7 +233,7 @@ describe("second review (commit d96fcd6)", () => {
     for (let i = 0; i < 40; i++) o = { a: o, b: o };
     const t = Date.now();
     const out = JSON.stringify(redactDeep(o));
-    expect(Date.now() - t).toBeLessThan(2000);
+    expect(Date.now() - t).toBeLessThan(budget(2000));
     expect(out).toContain("[truncated]");
     expect(out).not.toContain("sk-abc");
     const c: any = { name: "x" }; c.x = c; c.y = c;
@@ -268,7 +269,7 @@ describe("second review (commit d96fcd6)", () => {
     expect(redactText("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg").text).toBe("[PRIVATE KEY]");
     const t = Date.now();
     redactText("-----BEGIN PRIVATE KEY-----\n".repeat(3500));
-    expect(Date.now() - t).toBeLessThan(150);
+    expect(Date.now() - t).toBeLessThan(budget(150));
   });
   it("m4: a revoked device can be registered again", async () => {
     const guard = createGuard();
@@ -418,7 +419,7 @@ describe("third review (PR #2)", () => {
     expect(redactText(`x -----BEGIN PRIVATE KEY-----\n${body}`).text).toBe("x [PRIVATE KEY]");
     const t = Date.now();
     redactText("-----BEGIN PRIVATE KEY-----\n-----END X-----\n".repeat(2000));
-    expect(Date.now() - t).toBeLessThan(150);
+    expect(Date.now() - t).toBeLessThan(budget(150));
   });
   it("hides prefixed key names, passwords in web addresses and JWTs", () => {
     expect(redactText("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY").text).toBe("AWS_SECRET_ACCESS_KEY=[SECRET]");
@@ -461,7 +462,7 @@ describe("fourth review", () => {
   it("near-miss JWTs stay fast; URL passwords with @ or / are hidden whole; PGP keys and camelCase names too", () => {
     const t = Date.now();
     redactText("eyJaaaaaaaa-".repeat(8333));
-    expect(Date.now() - t).toBeLessThan(150);
+    expect(Date.now() - t).toBeLessThan(budget(150));
     expect(redactText("postgres://u:p@ss@db.example.com/x").text).toBe("postgres://u:[SECRET]@db.example.com/x");
     expect(redactText("http://registry:4873/@scope/pkg").text).toBe("http://registry:4873/@scope/pkg");
     expect(redactText("http://u:pw@h.com/p?e=a@b.com").text).toBe("http://u:[SECRET]@h.com/p?e=a@b.com");
@@ -473,7 +474,7 @@ describe("fourth review", () => {
     expect(redactText("Authorization: Basic dXNlcjpwYXNzd29yZA==").text).toBe("Authorization: Basic [SECRET]");
     expect(redactText('{"private_key":"-----BEGIN PRIVATE KEY-----\\nMIIE\\n-----END PRIVATE KEY-----\\n"}').text).toBe('{"private_key":"[PRIVATE KEY]\\n"}');
     for (const bad of ["postgres://u:" + "a".repeat(50_000), "apiToken=" + "x".repeat(50_000), "a" + "Token".repeat(10_000)]) {
-      const s = Date.now(); redactText(bad); expect(Date.now() - s).toBeLessThan(150);
+      const s = Date.now(); redactText(bad); expect(Date.now() - s).toBeLessThan(budget(150));
     }
   });
   it("forged account placeholders are removed, not filled in", () => {

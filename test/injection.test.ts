@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { scoreInjection, injectionLabel, lookalikeSender } from "../src/injection.js";
+import { budget } from "./helpers/perf.js";
 
 describe("injection score", () => {
   it("is zero for ordinary text", () => {
@@ -94,7 +95,7 @@ describe("injection score", () => {
       scoreInjection([url, "<!--".repeat(5_000), "display" + " ".repeat(20_000) + ":"]);
       best = Math.min(best, performance.now() - t);
     }
-    expect(best).toBeLessThan(300);
+    expect(best).toBeLessThan(budget(300));
   });
   it("stays fast at the 2 MB scan limit, with many pieces and many senders", () => {
     const fill = (unit: string, n = 2_000_000) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
@@ -103,7 +104,7 @@ describe("injection score", () => {
     for (const input of inputs) {
       let best = Infinity;
       for (let i = 0; i < 3; i++) { const t = performance.now(); scoreInjection(input); best = Math.min(best, performance.now() - t); }
-      expect(best).toBeLessThan(300);
+      expect(best).toBeLessThan(budget(300));
     }
   });
 });
