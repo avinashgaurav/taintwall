@@ -54,7 +54,7 @@ const res = await guard.verifyAudit(); // { ok: true, count, checkpoint } or { o
 - **What is verified in Postgres.** The `entry` column is the exact JSON that was hashed. The `at` and `hash` columns are copies for queries and are not verified; appends read `prev` from `entry`.
 - Entries hold the same redacted events as before. Arguments are only there with `auditArgs`, and redacted. Odd values (BigInt, NaN, cycles, Map, Set, keys like `__proto__`) are turned into plain JSON before sealing, so an event is never dropped for them.
 
-**Postgres migration.** The next release after 0.4.0 adds a `taintwall_audit` table. Run `migrate(sql)` again (or `schema.sql`); it only adds the table and leaves the rest alone.
+**Postgres migration.** Version 0.5.0 adds a `taintwall_audit` table. Run `migrate(sql)` again (or `schema.sql`); it only adds the table and leaves the rest alone.
 
 ## Alerts on unusual tool use
 

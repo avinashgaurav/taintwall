@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-27)
 
 - **Alerts on unusual tool use, opt in.** `createGuard({ alerts: { onAlert, rules? } })` calls `onAlert` when a
   requester has many blocked calls (5 in 60 seconds), many new approval requests (10 in 10 minutes), a tool result with
