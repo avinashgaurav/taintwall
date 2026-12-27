@@ -11,6 +11,7 @@ import type { RateLimitConfig } from "../ratelimit.js";
 import { validateRateLimits } from "../ratelimit.js";
 import type { PathRules } from "../paths.js";
 import type { InjectionOptions } from "../injection.js";
+import type { AlertRules } from "../alerts.js";
 import { checkEnvName, checkSecretName } from "./secrets.js";
 
 export interface ProxyConfig {
@@ -33,6 +34,9 @@ export interface ProxyConfig {
    *  `{ "GITHUB_TOKEN": { "secret": "github" } }`. They are set only in the server's environment. If one is missing,
    *  the server is not started. */
   env?: Record<string, { secret: string }>;
+  /** Print alerts on unusual tool use to stderr, one line each (shown even with --quiet). Default true. `false` turns
+   *  them off; `{ "rules": { ... } }` changes thresholds (a rule set to false is off). */
+  alerts?: boolean | { rules?: AlertRules };
   approvals?: {
     /** Folder for waiting approvals and the signing key. Default ~/.taintwall (or $TAINTWALL_DIR). */
     dir?: string;
@@ -49,10 +53,15 @@ export const PROXY_DEFAULT_BUDGET: BudgetLimits = { maxSteps: 1000, maxDurationM
 
 const LEVELS = new Set(["read", "write", "critical"]);
 const TOOL_KEYS = new Set(["level", "taints", "safeWhenTainted", "alwaysApprove", "urlArgs", "pathArgs", "summarize", "timeoutMs"]);
-const TOP_KEYS = new Set(["$schema", "name", "policy", "budget", "rateLimits", "paths", "redactOutputs", "toolTimeoutMs", "injection", "approvals", "env"]);
+const TOP_KEYS = new Set(["$schema", "name", "policy", "budget", "rateLimits", "paths", "redactOutputs", "toolTimeoutMs", "injection", "approvals", "env", "alerts"]);
 const POLICY_KEYS = new Set(["tools", "defaultLevel", "isTaintSource", "sensitiveWhenTainted", "maxOutsidePieces", "readsTaintByDefault"]);
 const BUDGET_KEYS = new Set(["maxSteps", "maxDepth", "maxHops", "maxDurationMs", "maxTokens"]);
 const PATH_KEYS = new Set(["root", "allow", "deny", "tools", "caseInsensitive"]);
+const ALERT_RULE_FIELDS = {
+  blockedCalls: ["threshold", "windowMs"], approvalRequests: ["threshold", "windowMs"], injection: ["minScore", "windowMs"],
+  budget: ["nearRatio", "windowMs"], unlistedTool: ["windowMs"], deniedRetry: ["threshold", "windowMs"],
+} as const;
+const ALERT_RULE_KEYS = new Set(Object.keys(ALERT_RULE_FIELDS));
 const APPROVAL_KEYS = new Set(["dir", "ttlMs", "maxPending", "maxPendingTotal", "elicitation"]);
 
 const fail = (where: string, msg: string): never => { throw new Error(`taintwall-mcp config: ${where}: ${msg}`); };
@@ -121,6 +130,21 @@ export function validateConfig(c: unknown): ProxyConfig {
       if (!isObj(v)) return fail(`env.${k}`, "must be { \"secret\": \"name\" }; put the value in the secret store with: taintwall-mcp secret set <name>");
       checkKeys(`env.${k}`, v, new Set(["secret"]));
       try { checkSecretName(v.secret as string); } catch { fail(`env.${k}.secret`, "must be a secret name: 1 to 64 letters, digits or _ . -"); }
+    }
+  }
+  if (c.alerts !== undefined && typeof c.alerts !== "boolean") {
+    if (!isObj(c.alerts)) return fail("alerts", "must be true, false or { \"rules\": { ... } }");
+    checkKeys("alerts", c.alerts, new Set(["rules"]));
+    const rules = c.alerts.rules;
+    if (rules !== undefined) {
+      if (!isObj(rules)) return fail("alerts.rules", "must be an object");
+      checkKeys("alerts.rules", rules, ALERT_RULE_KEYS);
+      for (const [k, v] of Object.entries(rules)) {
+        if (v === false) continue;
+        if (!isObj(v)) return fail(`alerts.rules.${k}`, "must be false or an object");
+        checkKeys(`alerts.rules.${k}`, v, new Set<string>(ALERT_RULE_FIELDS[k as keyof typeof ALERT_RULE_FIELDS]));
+        for (const [f, n] of Object.entries(v)) checkNumber(`alerts.rules.${k}.${f}`, n);
+      }
     }
   }
   if (c.approvals !== undefined) {

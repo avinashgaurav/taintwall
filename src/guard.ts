@@ -5,6 +5,7 @@
 //   approval request for critical calls -> audit
 import { AsyncLocalStorage } from "node:async_hooks";
 import { setMaxListeners } from "node:events";
+import { AlertTracker, type Alert, type AlertKind, type AlertOptions } from "./alerts.js";
 import { Approvals, type ApprovalAnswer, type ApprovalsOptions, type DecideResult } from "./approvals.js";
 import { checkBudget, DEFAULT_LIMITS, emptyLedger, mergeLimits } from "./budget.js";
 import { DeviceRegistry } from "./devices.js";
@@ -17,7 +18,7 @@ import { redactDeep, redactText, type RedactionCounts } from "./redact.js";
 import { memoryStores } from "./stores/memory.js";
 import type { ApprovalRecord, Stores } from "./stores/types.js";
 import type { AuditEvent, AuditSink, BudgetLimits, Decision, InjectionScore, Run, TaintState, ToolCall } from "./types.js";
-import { MAX_TIMER_MS, randomId, ToolStoppedError, ToolTimeoutError, withTimeout } from "./util.js";
+import { headTail, MAX_TIMER_MS, randomId, toText, ToolStoppedError, ToolTimeoutError, withTimeout } from "./util.js";
 
 export interface ToolContext {
   run: Run | null;
@@ -67,6 +68,9 @@ export interface GuardOptions {
   toolTimeoutMs?: number;
   /** Called when a run hits its budget (raise an alarm here). */
   onBudgetExceeded?: (run: Run, reason: string) => void;
+  /** Alerts on unusual tool use (many blocks or approval requests, a high injection score, a run near its budget, an
+   *  unlisted tool, a denied call asked for again). Off unless given. onAlert never changes or delays a decision. */
+  alerts?: AlertOptions;
   /** Revoke every device when the kill switch is pulled. Default true. */
   killRevokesDevices?: boolean;
   now?: () => number;
@@ -102,6 +106,7 @@ export class Guard {
   private readonly active = new Map<string, { run: Run; ctrl: AbortController; seen: number }>();
   /** Marks the guard's own store and audit calls, so the egress guard never holds them. */
   private readonly internal = new AsyncLocalStorage<true>();
+  private readonly alertTracker: AlertTracker | null;
   private killedLocal = false;
   private killCache: { at: number; value: boolean } | null = null;
 
@@ -127,6 +132,69 @@ export class Guard {
     this.egress = new EgressLog(this.stores.egress, opts.egressTimeZone ?? "UTC", this.now);
     this.devices = new DeviceRegistry(this.stores.devices, { now: this.now });
     for (const g of [...(opts.paths?.allow ?? []), ...(opts.paths?.deny ?? [])]) globToRegExp(g);   // bad globs fail here
+    this.alertTracker = opts.alerts ? new AlertTracker(opts.alerts, this.now) : null;
+  }
+
+  // ---------- alerts ----------
+
+  /** Sends an alert (debounced) and writes an audit event of outcome "alert". Never throws, never waits. */
+  private alert(run: Run, debounceKey: string, a: { kind: AlertKind; count: number; windowMs: number; detail: string; tool?: string; perRun?: boolean }): Alert | null {
+    const t = this.alertTracker;
+    if (!t) return null;
+    try {
+      const sent = t.fire(debounceKey, { kind: a.kind, requester: run.requester, count: a.count, windowMs: a.windowMs, detail: a.detail, ...(a.perRun ? { runId: run.id } : {}), ...(a.tool ? { tool: a.tool } : {}) });
+      if (sent) void this.audit(run, { tool: sent.tool ?? "*", outcome: "alert", reason: `${sent.kind}: ${sent.detail}` });
+      return sent;
+    } catch { return null; }
+  }
+
+  /** Counts an event for a count rule and alerts when its threshold is reached in the window. */
+  private countAlert(run: Run, kind: "blocked_calls" | "approval_requests", tool: string, detail: (n: number, windowMs: number) => string): void {
+    const t = this.alertTracker;
+    const r = t?.rule(kind === "blocked_calls" ? "blockedCalls" : "approvalRequests");
+    if (!t || !r) return;
+    const n = t.count(`${kind}\0${run.requester}`, r.windowMs, r.threshold);
+    if (n >= r.threshold) this.alert(run, `${kind}\0${run.requester}`, { kind, count: n, windowMs: r.windowMs, tool, detail: detail(n, r.windowMs) });
+  }
+
+  /** Alerts when the run is near its hop, depth or time budget, or over any budget (`over` is the reason). */
+  private budgetAlert(run: Run, over: string | null): void {
+    const r = this.alertTracker?.rule("budget");
+    if (!r) return;
+    if (over) { this.alert(run, `budget\0over\0${run.requester}\0${run.rootId}`, { kind: "budget", count: 1, windowMs: r.windowMs, perRun: true, detail: `over budget: ${over}` }); return; }
+    const l = run.limits, g = run.ledger;
+    const parts: [string, number, number][] = [];
+    if (l.maxHops !== undefined && l.maxHops > 0) parts.push(["hops", g.hops, l.maxHops]);
+    if (l.maxDepth !== undefined && l.maxDepth > 0) parts.push(["helper depth", run.depth, l.maxDepth]);
+    if (l.maxDurationMs !== undefined && l.maxDurationMs > 0) parts.push(["minutes", Math.round((this.now() - run.startedAt) / 60_000), Math.round(l.maxDurationMs / 60_000)]);
+    const near = parts.filter(([name, used, max]) => (name === "minutes" ? (this.now() - run.startedAt) / l.maxDurationMs! : used / max) >= r.nearRatio);
+    if (!near.length) return;
+    this.alert(run, `budget\0near\0${run.requester}\0${run.rootId}`, { kind: "budget", count: 1, windowMs: r.windowMs, perRun: true, detail: `near budget: ${near.map(([name, used, max]) => `${name} ${used} of ${max}`).join(", ")}` });
+  }
+
+  private unlistedAlert(run: Run, tool: string): void {
+    const r = this.alertTracker?.rule("unlistedTool");
+    if (!r || this.policy.tool(tool)) return;
+    this.alert(run, `unlisted_tool\0${run.requester}\0${run.rootId}\0${tool}`, { kind: "unlisted_tool", count: 1, windowMs: r.windowMs, perRun: true, tool, detail: "a tool that is not in the policy was called" });
+  }
+
+  /** A critical call whose exact action a person denied before: count the retry. */
+  private deniedRetryAlert(run: Run, tool: string, hash: string): void {
+    const t = this.alertTracker;
+    const r = t?.rule("deniedRetry");
+    if (!t || !r) return;
+    const key = `denied\0${run.requester}\0${hash}`;
+    if (!t.wasDenied(key, r.windowMs)) return;
+    const n = t.count(key, r.windowMs, r.threshold);
+    if (n >= r.threshold) this.alert(run, `denied_retry\0${run.requester}\0${hash}`, { kind: "denied_retry", count: n, windowMs: r.windowMs, tool, detail: `a call a person denied was asked for again ${n} times` });
+  }
+
+  private injectionAlert(run: Run, tool: string, output: unknown): void {
+    const r = this.alertTracker?.rule("injection");
+    if (!r) return;
+    const s = scoreInjection([headTail(toText(output))], this.opts.injection);
+    if (s.score < r.minScore) return;
+    this.alert(run, `injection\0${run.requester}\0${run.rootId}`, { kind: "injection", count: 1, windowMs: r.windowMs, perRun: true, tool, detail: `tool result scored ${s.score} for prompt injection${s.reasons.length ? `: ${s.reasons.join("; ")}` : ""}` });
   }
 
   // ---------- runs ----------
@@ -173,6 +241,7 @@ export class Guard {
     run.ledger.hops++;
     const b = checkBudget(run, this.now());
     if (!b.ok) this.opts.onBudgetExceeded?.(run, b.reason!);
+    this.budgetAlert(run, b.ok ? null : b.reason!);
     return b.ok;
   }
 
@@ -250,6 +319,7 @@ export class Guard {
    *  a step of the run. */
   async askApproval(run: Run, call: ToolCall, summary: string, reason: string): Promise<{ ok: true; approvalId: string; reused: boolean } | { ok: false; code: "rate_limit" | "approvals_full" | "policy"; reason: string }> {
     if (await this.isKilled()) return { ok: false, code: "policy", reason: "the kill switch is on" };
+    this.countAlert(run, "approval_requests", call.tool, (n, w) => `${n} approval requests in ${fmtWindow(w)}`);
     const injection = run.taint.tainted && run.taint.outside.length ? scoreInjection(run.taint.outside, this.opts.injection) : null;
     const same = await this.approvals.findReusable(run, call);
     if (same) {
@@ -291,6 +361,7 @@ export class Guard {
 
   private async block(run: Run, call: ToolCall, code: Exclude<Decision, { action: "allow" | "approve" }>["code"], reason: string): Promise<Decision> {
     await this.audit(run, { tool: call.tool, outcome: "blocked", reason: `${code}: ${reason}` }, call.args);
+    if (code !== "killed") this.countAlert(run, "blocked_calls", call.tool, (n, w) => `${n} blocked calls in ${fmtWindow(w)} (last: ${code})`);
     return { action: "block", code, reason };
   }
 
@@ -300,8 +371,9 @@ export class Guard {
     if (await this.isKilled()) return this.block(run, call, "killed", "the kill switch is on; nothing runs until it is reset");
     if (run.signal.aborted) return this.block(run, call, "killed", "this run was stopped");
     const b = checkBudget(run, this.now());
-    if (!b.ok) { this.opts.onBudgetExceeded?.(run, b.reason!); return this.block(run, call, "budget", b.reason!); }
+    if (!b.ok) { this.opts.onBudgetExceeded?.(run, b.reason!); this.budgetAlert(run, b.reason!); return this.block(run, call, "budget", b.reason!); }
     run.ledger.steps++;
+    if (this.alertTracker) { this.budgetAlert(run, null); this.unlistedAlert(run, call.tool); }
 
     const rules = this.opts.paths;
     const pathArgs = this.policy.tool(call.tool)?.pathArgs ?? [];
@@ -317,7 +389,8 @@ export class Guard {
     }
 
     // Arguments must be plain JSON, so the approval hash covers exactly what will run.
-    try { this.approvals.hashOf(call.tool, call.args); } catch (e) { return this.block(run, call, "policy", (e as Error).message.replace(/^taintwall: /, "")); }
+    let hash: string;
+    try { hash = this.approvals.hashOf(call.tool, call.args); } catch (e) { return this.block(run, call, "policy", (e as Error).message.replace(/^taintwall: /, "")); }
 
     const { level, reason } = this.policy.effectiveLevel(call.tool, call.args, run);
     if (level !== "critical") {
@@ -327,6 +400,10 @@ export class Guard {
       return { action: "allow", level };
     }
 
+    if (this.alertTracker) {
+      this.countAlert(run, "approval_requests", call.tool, (n, w) => `${n} approval requests in ${fmtWindow(w)}`);
+      this.deniedRetryAlert(run, call.tool, hash);
+    }
     const injection = run.taint.tainted && run.taint.outside.length ? scoreInjection(run.taint.outside, this.opts.injection) : null;
     // An identical request from the same requester that is still waiting is reused, and is not counted again.
     const same = await this.approvals.findReusable(run, call);
@@ -356,6 +433,7 @@ export class Guard {
     this.touch(run);
     const tainted = this.policy.observe(run, call.tool, output);
     if (tainted) await this.audit(run, { tool: call.tool, outcome: "tainted", reason: "the result is outside text" });
+    if (tainted && this.alertTracker) { try { this.injectionAlert(run, call.tool, output); } catch { /* an alert must not break a call */ } }
     const redactions: RedactionCounts = {};
     const out = this.opts.redactOutputs === false ? output : redactDeep(output, redactions);
     if (Object.keys(redactions).length) await this.egress.recordRedactions(redactions);
@@ -485,6 +563,10 @@ export class Guard {
       // Approved calls have no run: the guard's own signal lets the kill switch stop them too.
       return withTimeout(this.timeoutFor(rec.tool), this.approvedCtrl.signal, async (signal) => drain(await ex(rec.args, { run: null, requester: rec.requester, agent: rec.agent, approvalId: rec.id, signal }), signal));
     });
+    if (r.ok && r.status === "denied" && this.alertTracker) {
+      const rec = await this.stores.approvals.get(answer.approvalId).catch(() => null);
+      if (rec) this.alertTracker.markDenied(`denied\0${rec.requester}\0${rec.callHash}`);
+    }
     if (!(r.ok && r.status === "executed")) return r;
     const tainted = this.policy.taints(tool, r.result);
     if (tainted && o.taint) this.policy.observe({ taint: o.taint } as Run, tool, r.result);
@@ -542,6 +624,11 @@ export class Guard {
     this.approvedCtrl = newShared();
     this.killCache = null;
   }
+}
+
+/** "60s", "10 min", "1 h". */
+function fmtWindow(ms: number): string {
+  return ms < 60_000 ? `${Math.round(ms / 1000)}s` : ms < 3_600_000 ? `${Math.round(ms / 60_000)} min` : `${Math.round(ms / 3_600_000)} h`;
 }
 
 /** One controller shared by all approved calls (many may listen at once). */

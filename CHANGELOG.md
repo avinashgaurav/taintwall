@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Alerts on unusual tool use, opt in.** `createGuard({ alerts: { onAlert, rules? } })` calls `onAlert` when a
+  requester has many blocked calls (5 in 60 seconds), many approval requests (10 in 10 minutes), a tool result with a
+  high injection score, a run near or over its hop, depth or time budget, a tool not in the policy (once per tool per
+  run), or a denied call asked for again (3 times). Each rule has its own threshold and window, or `false` to turn it
+  off. The alert text is redacted and capped and never holds arguments. The same kind for the same requester alerts at
+  most once per window. `onAlert` never changes or delays a decision: it runs later, its errors are caught, and it is
+  time-boxed. Counters are bounded in memory. With an audit sink, each alert is also an audit event with the new
+  outcome `"alert"`. See docs/production.md.
+- **MCP proxy:** alerts print to stderr on one line, even with `--quiet`. `"alerts": false` in the config turns them
+  off; `"alerts": { "rules": { ... } }` changes them.
+
 ## 0.4.0 (2026-12-27)
 
 No breaking changes: everything new is opt in, and `typescript` is an optional peer used only by `taintwall check`.

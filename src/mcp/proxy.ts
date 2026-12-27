@@ -12,6 +12,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { basename, isAbsolute } from "node:path";
 import type { Readable, Writable } from "node:stream";
+import type { Alert } from "../alerts.js";
 import { hmacApprover, signAnswerHmac, type ApprovalAnswer } from "../approvals.js";
 import { createGuard, type Guard } from "../guard.js";
 import { Policy } from "../policy.js";
@@ -41,6 +42,8 @@ export interface ProxyOptions {
   stdin?: Readable;
   stdout?: Writable;
   log?: (msg: string) => void;
+  /** Where alert lines go. Default: log. The bin passes one that prints even with --quiet. */
+  alertLog?: (msg: string) => void;
   env?: NodeJS.ProcessEnv;
   /** Secrets for the server, already read from the secret store: environment variable name to value. They are set
    *  only in the server's environment, and exact copies of a value are scrubbed from what is sent to the client and
@@ -111,6 +114,14 @@ function redactReadResult(method: string, result: unknown): unknown {
 const textResult = (text: string, isError = true) => ({ content: [{ type: "text", text }], isError });
 
 /** A short name for the server, for approval cards: the command and its first argument, with any secret hidden. */
+/** One line for stderr: "alert kind=... count=... window=...s tool=... detail=...". The alert is already redacted. */
+export function formatAlert(a: Alert): string {
+  const bits = [`alert kind=${a.kind}`, `count=${a.count}`, `window=${Math.round(a.windowMs / 1000)}s`];
+  if (a.tool) bits.push(`tool=${cleanForDisplay(a.tool, 128)}`);
+  bits.push(`detail=${JSON.stringify(cleanForDisplay(a.detail, 300))}`);
+  return bits.join(" ");
+}
+
 export function serverName(command: string, args: string[]): string {
   const first = args.find((a) => !a.startsWith("-"));
   return redactText([basename(command), first && isAbsolute(first) ? basename(first) : first].filter(Boolean).join(" ")).text.slice(0, 80);
@@ -153,6 +164,8 @@ export class McpProxy {
     this.scrub = new SecretScrubber(opts.secretEnv?.values() ?? []);
     const log = opts.log ?? ((m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`));
     this.log = (m) => log(this.scrub.text(m));
+    const rawAlertLog = opts.alertLog ?? log;
+    const alertLog = (m: string) => rawAlertLog(this.scrub.text(m));
     this.out = opts.stdout ?? process.stdout;
     this.key = loadOrCreateKey(opts.dir);
     this.store = new FileApprovalStore(opts.dir);
@@ -180,6 +193,7 @@ export class McpProxy {
       redactOutputs: false,
       audit: { write: (e: AuditEvent) => this.audit(e) },
       onBudgetExceeded: (_r, reason) => this.log(`budget: ${reason}`),
+      ...(c.alerts === false ? {} : { alerts: { onAlert: (a: Alert) => alertLog(formatAlert(a)), ...(typeof c.alerts === "object" && c.alerts.rules ? { rules: c.alerts.rules } : {}) } }),
     });
     this.run = this.guard.startRun({ requester: `session-${randomId(6)}`, agent: c.name ? redactText(cleanForDisplay(c.name, 80)).text : serverName(opts.command, opts.args) });
     this.done = new Promise((r) => { this.finish = r; });
@@ -243,6 +257,7 @@ export class McpProxy {
   }
 
   private audit(e: AuditEvent) {
+    if (e.outcome === "alert") return;   // printed once by onAlert
     // Never the arguments or the result: only what happened.
     const bits = [`${e.outcome}`, `tool=${cleanForDisplay(e.tool, 128)}`];
     if (e.level) bits.push(`level=${e.level}`);
