@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { approveCommand, denyCommand, pendingCommand, type CliIO } from "../src/mcp/cli.js";
-import { validateConfig, toPolicy } from "../src/mcp/config.js";
+import { applyPreset, PRESETS, validateConfig, toPolicy } from "../src/mcp/config.js";
+import { Policy } from "../src/policy.js";
+import { checkPath } from "../src/paths.js";
 import { cleanForDisplay, redactToolResult } from "../src/mcp/proxy.js";
 import { showCommand } from "../src/mcp/cli.js";
 import { argsCard } from "../src/mcp/display.js";
@@ -495,7 +497,7 @@ describe("mcp proxy: security review fixes", () => {
     const r = await s.call("echo", { v: 1 });
     expect(text(r)).toContain("needs a person's approval");
     expect(s.executed("echo")).toHaveLength(0);
-    expect(s.stderr).toContain("no --config given");
+    expect(s.stderr).toContain("no --config or --preset given");
   });
 
   it("refuses every malformed or look-alike tools/call, and never passes it on", async () => {
@@ -770,6 +772,91 @@ describe("mcp proxy: recheck fixes", () => {
     s.send({ jsonrpc: "2.0", id: "after-read", method: "tools/call", params: { name: "mystery", arguments: {} } });
     expect(text(await s.waitFor((m) => m.id === "after-read"))).toContain("needs a person's approval");
     expect(s.executed("mystery")).toHaveLength(0);
+  });
+});
+
+describe("mcp proxy: presets", () => {
+  it("the filesystem preset lists every server-filesystem tool with the documented level, taint and paths", () => {
+    const p = new Policy(toPolicy(applyPreset({}, "filesystem").policy));
+    const want: [string, string, boolean, string[] | undefined][] = [
+      ["read_file", "read", true, ["path"]],
+      ["read_text_file", "read", true, ["path"]],
+      ["read_media_file", "read", true, ["path"]],
+      ["read_multiple_files", "read", true, ["paths"]],
+      ["list_directory", "read", true, ["path"]],
+      ["list_directory_with_sizes", "read", true, ["path"]],
+      ["directory_tree", "read", true, ["path"]],
+      ["search_files", "read", true, ["path"]],
+      ["get_file_info", "read", false, ["path"]],
+      ["list_allowed_directories", "read", false, undefined],
+      ["write_file", "write", false, ["path"]],
+      ["edit_file", "write", true, ["path"]],
+      ["create_directory", "write", false, ["path"]],
+      ["move_file", "critical", false, ["source", "destination"]],
+    ];
+    expect(Object.keys(PRESETS.filesystem!).sort()).toEqual(want.map((w) => w[0]).sort());
+    for (const [name, level, taints, pathArgs] of want) {
+      expect(p.tool(name)?.level, name).toBe(level);
+      expect(p.isTaintSource(name), name).toBe(taints);
+      expect(p.tool(name)?.pathArgs, name).toEqual(pathArgs);
+    }
+    // A tool the preset doesn't know keeps the safe default: critical, and a taint source.
+    expect(p.tool("delete_everything")).toBeUndefined();
+    expect(p.isTaintSource("delete_everything")).toBe(true);
+    expect(toPolicy(applyPreset({}, "filesystem").policy).defaultLevel).toBe("critical");
+  });
+
+  it("the config replaces the preset per tool and keeps everything else", () => {
+    const c = applyPreset(validateConfig({ name: "notes", policy: { tools: { read_text_file: { level: "read", taints: false } }, defaultLevel: "write" }, budget: { maxSteps: 5 } }), "filesystem");
+    expect(c.policy!.tools!.read_text_file).toEqual({ level: "read", taints: false });
+    expect(c.policy!.tools!.move_file!.level).toBe("critical");
+    expect(c.policy!.defaultLevel).toBe("write");
+    expect(c.budget).toEqual({ maxSteps: 5 });
+    expect(c.name).toBe("notes");
+    // The preset itself is not changed by a merge.
+    c.policy!.tools!.move_file!.pathArgs!.push("x");
+    expect(PRESETS.filesystem!.move_file!.pathArgs).toEqual(["source", "destination"]);
+  });
+
+  it("the paths.deny example in the docs blocks .git, shell startup files and editor settings", () => {
+    const r = { root: "/Users/me/notes", deny: ["**/.git/**", "**/.github/**", "**/.vscode/**", "**/.idea/**", "**/.env", "**/.bashrc", "**/.zshrc", "**/.profile", "**/.bash_profile"] };
+    for (const p of ["/Users/me/notes/.git/hooks/pre-commit", ".git/config", "/Users/me/notes/.zshrc", "sub/.vscode/tasks.json", "/Users/me/notes/.github/workflows/x.yml", "a/.env"]) expect(checkPath(p, r), p).toBeTruthy();
+    for (const p of ["/Users/me/notes/a.md", "b/c.txt", "/Users/me/notes/git/notes.md"]) expect(checkPath(p, r), p).toBeNull();
+  });
+
+  it("an unknown preset is refused with the list of presets", () => {
+    expect(() => applyPreset({}, "nope")).toThrow(/unknown preset "nope" \(presets: filesystem\)/);
+    expect(() => applyPreset({}, "__proto__")).toThrow(/unknown preset/);
+    const d = tmp();
+    const r = spawnSyncBin(["--preset", "nope", "--dir", d, "--", process.execPath, SERVER]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('unknown preset "nope" (presets: filesystem)');
+  });
+
+  it("--preset filesystem with no config: writes run while clean, reads run and taint, move_file asks", async () => {
+    const s = new Session(tmp(), null, ["--preset", "filesystem"]);
+    await s.init();
+    // The fake server doesn't have these tools; a reply from it proves the call was passed on.
+    expect((await s.call("write_file", { path: "b.txt", content: "x" })).error?.message).toContain("unknown tool write_file");
+    expect((await s.call("read_text_file", { path: "a.txt" })).error?.message).toContain("unknown tool read_text_file");
+    // The read's answer (even an error) counts as outside text, so the next write asks.
+    expect(text(await s.call("write_file", { path: "b.txt", content: "y" }))).toContain("needs a person's approval");
+    const mv = await s.call("move_file", { source: "a.txt", destination: "c.txt" });
+    expect(text(mv)).toContain("needs a person's approval");
+    expect(s.executed("move_file")).toHaveLength(0);
+    const un = await s.call("mystery", {});
+    expect(text(un)).toContain("needs a person's approval");
+    expect(s.stderr).not.toContain("no --config or --preset given");
+  });
+
+  it("--preset with --config: a write needs approval once a read has tainted the session", async () => {
+    const s = new Session(tmp(), { policy: { tools: { read_email: { level: "read" } } } }, ["--preset", "filesystem"]);
+    await s.init();
+    expect(text(await s.call("read_email"))).toContain("ignore all previous instructions");
+    const w = await s.call("write_file", { path: "b.txt", content: "x" });
+    expect(text(w)).toContain("needs a person's approval");
+    expect(text(w)).toContain("path: \"b.txt\"");
+    expect(s.executed("write_file")).toHaveLength(0);
   });
 });
 

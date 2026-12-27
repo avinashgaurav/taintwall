@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // taintwall-mcp: guard any stdio MCP server without writing code.
 //
-//   taintwall-mcp [--config taintwall.mcp.json] [--dir ~/.taintwall] [--quiet] -- <server command> [args...]
+//   taintwall-mcp [--config taintwall.mcp.json] [--preset filesystem] [--dir ~/.taintwall] [--quiet] -- <server command> [args...]
 //   taintwall-mcp pending [--dir d] [--json]
 //   taintwall-mcp approve <id> [--dir d]
 //   taintwall-mcp deny <id> [--dir d]
@@ -10,7 +10,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { approveCommand, denyCommand, pendingCommand, readHidden, secretCommand, showCommand, terminalIO } from "./cli.js";
-import { loadConfig, resolvePath, type ProxyConfig } from "./config.js";
+import { applyPreset, loadConfig, PRESETS, resolvePath, type ProxyConfig } from "./config.js";
 import {
   commandFingerprint, envPassphrase, secretDir, serverEnv, type Binding, MIN_PASSPHRASE_LENGTH, openSecretStore, parseEnvSecret, resolveEnvSecrets, SecretBindings, shellQuote,
   type PassphraseSource,
@@ -21,7 +21,7 @@ import { McpProxy } from "./proxy.js";
 const HELP = `taintwall-mcp: a safety proxy for any MCP server that runs over stdio.
 
 Run a server through it:
-  taintwall-mcp [--config taintwall.mcp.json] [--dir ~/.taintwall] [--quiet] -- <command> [args...]
+  taintwall-mcp [--config taintwall.mcp.json] [--preset name] [--dir ~/.taintwall] [--quiet] -- <command> [args...]
 
 Answer approvals (in a terminal):
   taintwall-mcp pending [--json]
@@ -36,6 +36,8 @@ Keep API keys out of the AI app (the proxy gives them only to the server):
 
 Options:
   --config <file>  JSON (or .js/.mjs) config: which tools bring in outside text, which are risky, budgets.
+  --preset <name>  Built-in tool levels for a known server: ${Object.keys(PRESETS).join(", ")}. A tool listed in
+                   --config replaces the preset's setting for that tool.
   --dir <folder>   Where waiting approvals and the signing key live. Default ~/.taintwall or $TAINTWALL_DIR.
                    Secrets always live in ~/.taintwall under your real home folder; --dir does not move them.
   --quiet          Log only errors and alerts (logs go to stderr; stdout is the MCP protocol).
@@ -44,7 +46,7 @@ Options:
 
 Docs: https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md`;
 
-interface Parsed { config?: string; dir?: string; secretDir?: string; secretStore?: string; envSecrets: [string, string][]; quiet: boolean; json: boolean; help: boolean; positional: string[]; command: string[] }
+interface Parsed { config?: string; preset?: string; dir?: string; secretDir?: string; secretStore?: string; envSecrets: [string, string][]; quiet: boolean; json: boolean; help: boolean; positional: string[]; command: string[] }
 
 export function parseArgs(argv: string[]): Parsed {
   const p: Parsed = { quiet: false, json: false, help: false, envSecrets: [], positional: [], command: [] };
@@ -59,6 +61,7 @@ export function parseArgs(argv: string[]): Parsed {
       return v;
     };
     if (a === "--config" || a.startsWith("--config=")) p.config = takeValue("--config");
+    else if (a === "--preset" || a.startsWith("--preset=")) p.preset = takeValue("--preset");
     else if (a === "--dir" || a.startsWith("--dir=")) p.dir = takeValue("--dir");
     else if (a === "--secret-dir" || a.startsWith("--secret-dir=")) p.secretDir = takeValue("--secret-dir");
     else if (a === "--secret-store" || a.startsWith("--secret-store=")) p.secretStore = takeValue("--secret-store");
@@ -116,6 +119,9 @@ async function main(argv: string[]): Promise<number> {
   if (p.config) {
     try { ({ config, base } = await loadConfig(p.config)); } catch (e) { process.stderr.write(`${(e as Error).message}\n`); return 2; }
   }
+  if (p.preset !== undefined) {
+    try { config = applyPreset(config, p.preset); } catch (e) { process.stderr.write(`${(e as Error).message}\n`); return 2; }
+  }
   const dir = p.dir ? resolvePath(p.dir, process.cwd()) : config.approvals?.dir ? resolvePath(config.approvals.dir, base) : defaultDir();
   if (config.paths?.root) config.paths = { ...config.paths, root: resolvePath(config.paths.root, base) };
 
@@ -138,7 +144,7 @@ async function main(argv: string[]): Promise<number> {
   const [command, ...args] = p.command;
   if (!command) { process.stderr.write(`${HELP}\n`); return 2; }
   const log = p.quiet ? () => {} : (m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`);
-  if (!p.config) process.stderr.write("[taintwall-mcp] no --config given: every tool call will wait for a person's approval. See docs/mcp-proxy.md to list your tools.\n");
+  if (!p.config && p.preset === undefined) process.stderr.write("[taintwall-mcp] no --config or --preset given: every tool call will wait for a person's approval. See docs/mcp-proxy.md to list your tools.\n");
   // Secrets for the server: each must be allowed for this exact command, then read now and set only in the server's
   // environment. One missing or not allowed means no start.
   const envMap = new Map<string, string>();
@@ -187,7 +193,7 @@ async function main(argv: string[]): Promise<number> {
   try {
     proxy = new McpProxy({ config, dir, customDir: dir !== join(homedir(), ".taintwall"), command: runCommand, args, log, alertLog: (m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`), ...(secretEnv ? { secretEnv } : {}), ...(serverEnvVars ? { env: serverEnvVars } : {}), ...(Number.isSafeInteger(maxEnv) && maxEnv > 0 ? { maxLineBytes: maxEnv } : {}) });
   } catch (e) {
-    process.stderr.write(`taintwall-mcp: ${(e as Error).message}\n`);
+    process.stderr.write(`taintwall-mcp: ${(e as Error).message.replace(/^taintwall-mcp: /, "")}\n`);
     return 1;
   }
   for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(s, () => proxy.kill(s));
