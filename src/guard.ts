@@ -153,13 +153,19 @@ export class Guard {
         t.mark(a.kind, "\0dropped", a.windowMs);
         await this.audit(run, { tool: a.tool ?? "*", outcome: "alert", reason: `alert_dropped: ${a.kind}: onAlert is busy (${t.dropped} dropped in all)` });
       }
-      if (t.takeSaturated()) {
-        const w = 10 * 60_000;
-        const s2 = t.fire("\0saturated", { kind: "tracker_saturated", requester: "*", count: 1, windowMs: w, detail: "too many alert counters: some were dropped, so alerts may be missed. Raise alerts.maxKeys or look for a requester flooding calls" });
-        if (s2.status === "sent") await this.audit(run, { tool: "*", outcome: "alert", reason: `tracker_saturated: ${s2.alert.detail}` });
-      }
+      await this.checkSaturated(run);
     } catch { /* an alert must never break a call */ }
     return sent;
+  }
+
+  /** Fires one (debounced) tracker_saturated alert after live keys had to be evicted. Polled after every count. */
+  private async checkSaturated(run: Run): Promise<void> {
+    const t = this.alertTracker;
+    if (!t?.takeSaturated()) return;
+    try {
+      const s2 = t.fire("\0saturated", { kind: "tracker_saturated", requester: "*", count: 1, windowMs: 10 * 60_000, detail: "too many alert counters: some were dropped, so alerts may be missed. Raise alerts.maxKeys or look for a requester flooding calls" });
+      if (s2.status === "sent") await this.audit(run, { tool: "*", outcome: "alert", reason: `tracker_saturated: ${s2.alert.detail}` });
+    } catch { /* an alert must never break a call */ }
   }
 
   /** The backstop across all requesters: alerts when one kind is seen GLOBAL_FACTOR times its threshold. */
@@ -176,6 +182,7 @@ export class Guard {
     const r = t?.rule(kind === "blocked_calls" ? "blockedCalls" : "approvalRequests");
     if (!t || !r) return;
     const n = t.count(kind, run.requester, run.requester, r.windowMs, r.threshold);
+    await this.checkSaturated(run);
     if (n >= r.threshold) await this.alert(run, run.requester, { kind, count: n, windowMs: r.windowMs, tool, detail: detail(n, r.windowMs) });
     await this.globalAlert(run, kind, r.threshold, r.windowMs, tool);
   }
@@ -202,11 +209,13 @@ export class Guard {
     const r = t?.rule("unlistedTool");
     if (!t || !r || this.policy.tool(tool)) return;
     const mark = t.runMark("unlisted_tool", run.requester, `${run.requester}\0${run.rootId}`);
+    await this.checkSaturated(run);
+    const name = tool.slice(0, 128);
     mark.seen ??= [];
-    if (mark.seen.includes(tool)) return;
-    if (mark.seen.length < 200) mark.seen.push(tool);
+    if (mark.seen.includes(name)) return;
+    if (mark.seen.length < 200) mark.seen.push(name);
     mark.pending ??= [];
-    if (mark.pending.length < 5) mark.pending.push(tool);
+    if (mark.pending.length < 5) mark.pending.push(name);
     mark.newCount = (mark.newCount ?? 0) + 1;
     const n = mark.newCount;
     const names = mark.pending.join(", ");
@@ -223,6 +232,7 @@ export class Guard {
     const key = `${run.requester}\0${hash}`;
     if (!t.wasDenied(key)) return;
     const n = t.count("denied_retry", run.requester, key, r.windowMs, r.threshold);
+    await this.checkSaturated(run);
     if (n >= r.threshold) await this.alert(run, key, { kind: "denied_retry", count: n, windowMs: r.windowMs, tool, detail: `a call a person denied was asked for again ${n} times` });
     await this.globalAlert(run, "denied_retry", r.threshold, r.windowMs, tool);
   }
@@ -236,6 +246,7 @@ export class Guard {
     if (s.score < r.minScore) return;
     const key = `${run.requester}\0${run.rootId}`;
     const mark = t.runMark("injection", run.requester, key);
+    await this.checkSaturated(run);
     const higher = mark.score !== undefined && s.score > mark.score;
     const sent = await this.alert(run, key, { kind: "injection", count: 1, windowMs: r.windowMs, perRun: true, tool, detail: `tool result scored ${s.score} for prompt injection${s.reasons.length ? `: ${s.reasons.join("; ")}` : ""}` }, { force: higher });
     if (sent) mark.score = Math.max(mark.score ?? 0, s.score);

@@ -55,6 +55,8 @@ An alert is `{ kind, requester, runId?, tool?, count, windowMs, at, detail, drop
 - At most 100 `onAlert` calls run at once (plus one per kind). Past that an alert is dropped, written to the audit log as `alert_dropped`, and counted in the next alert's `droppedSince`. A dropped alert does not mute its kind.
 - Counters live in memory, per server, each dropped once its own window has passed. At most `maxKeys` (default 10,000) are kept. If live keys pass the cap, about 10% are dropped, from the requesters with the most keys first, and one `tracker_saturated` alert fires.
 - With an audit sink, each alert is also written as an audit event with the new outcome `"alert"`, in order with the other audit events (`guard.hop` is synchronous, so its budget alert is not awaited).
+- Windows use the guard's clock (`now`). If it steps back, time since an event counts as zero, so existing counters and debounce marks last longer by the size of the step.
+- Thresholds above 10,000 are refused when the guard is created.
 - Before a process exits, `await guard.flushAlerts()`: an alert raised just before exit may otherwise not reach `onAlert`.
 - The MCP proxy prints each alert to stderr on one line, even with `--quiet`, and prints any still pending when it shuts down. Set `"alerts": false` in its config to turn them off, or `"alerts": { "rules": { ... } }` to change them.
 

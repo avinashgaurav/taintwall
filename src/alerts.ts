@@ -66,6 +66,8 @@ export const ALERT_DEFAULTS = {
 
 /** onAlert calls running at once before new alerts are dropped (each kind also has one extra slot). */
 export const MAX_INFLIGHT = 100;
+/** Largest threshold a rule accepts (each counter keeps up to this many timestamps). */
+export const MAX_THRESHOLD = 10_000;
 /** A backstop across all requesters alerts at this many times a rule's threshold. */
 export const GLOBAL_FACTOR = 10;
 const SATURATED_WINDOW = 10 * MIN;
@@ -102,6 +104,8 @@ export class AlertTracker {
   private readonly maps = new Map<string, Map<string, Entry>>();
   private size = 0;
   private readonly perRequester = new Map<string, number>();
+  /** Each requester's last activity, so eviction can pick the least recently active first. */
+  private readonly requesterSeen = new Map<string, number>();
   /** Backstop counters across all requesters: one per kind, never evicted. */
   private readonly global = new Map<string, number[]>();
   private readonly maxKeys: number;
@@ -120,6 +124,10 @@ export class AlertTracker {
     this.maxKeys = Math.max(10, Math.floor(num(opts.maxKeys, 10_000)));
     this.timeoutMs = num(opts.timeoutMs, 5_000);
     this.lastPrune = now();
+    for (const [name, r] of Object.entries(opts.rules ?? {})) {
+      const th = r && typeof r === "object" ? (r as CountRule).threshold : undefined;
+      if (typeof th === "number" && th > MAX_THRESHOLD) throw new Error(`taintwall: alerts.rules.${name}.threshold must be at most ${MAX_THRESHOLD}`);
+    }
   }
 
   /** The rule's settings with defaults, or null when it is turned off. */
@@ -160,6 +168,7 @@ export class AlertTracker {
     m.set(key, e);
     this.size++;
     this.perRequester.set(e.requester, (this.perRequester.get(e.requester) ?? 0) + 1);
+    this.requesterSeen.set(e.requester, Math.max(this.requesterSeen.get(e.requester) ?? 0, this.now()));
     this.maybePrune();
   }
 
@@ -174,7 +183,7 @@ export class AlertTracker {
   private dec(requester: string): void {
     this.size--;
     const n = (this.perRequester.get(requester) ?? 1) - 1;
-    if (n <= 0) this.perRequester.delete(requester); else this.perRequester.set(requester, n);
+    if (n <= 0) { this.perRequester.delete(requester); this.requesterSeen.delete(requester); } else this.perRequester.set(requester, n);
   }
 
   private slide(times: number[], windowMs: number, keep: number): number[] {
@@ -278,7 +287,7 @@ export class AlertTracker {
   async flush(ms = this.timeoutMs): Promise<void> {
     if (!this.pendingDeliveries.size) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([Promise.allSettled([...this.pendingDeliveries]), new Promise<void>((r) => { timer = setTimeout(r, ms); timer.unref?.(); })]);
+    await Promise.race([Promise.allSettled([...this.pendingDeliveries]), new Promise<void>((r) => { timer = setTimeout(r, ms); })]);   // not unref'd: a top-level await must not exit early
     if (timer) clearTimeout(timer);
   }
 
@@ -303,14 +312,18 @@ export class AlertTracker {
     const toEvict = this.size - Math.floor(this.maxKeys * 0.9);
     // Level the heaviest requesters down: find the highest key count L where trimming everyone above L to L frees
     // enough keys, then trim. Light requesters keep their keys.
-    const counts = [...this.perRequester.values()];
+    // Marks for requester "*" (global debounce marks, a few per kind) are never evicted, or a flood could repeat them.
+    const people = [...this.perRequester].filter(([r]) => r !== "*");
+    const counts = people.map(([, n]) => n);
     const freed = (level: number) => counts.reduce((sum, n) => sum + Math.max(0, n - level), 0);
     let lo = 0, hi = Math.max(0, ...counts);
     while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (freed(mid) >= toEvict) lo = mid; else hi = mid - 1; }
     // Trim everyone above lo + 1 down to lo + 1, then take one more key from as many of those above lo as needed.
     const quota = new Map<string, number>();
     let extra = toEvict - freed(lo + 1);
-    for (const [req, n] of this.perRequester) {
+    // The extra keys come from the least recently active requesters first, not the oldest ones.
+    const byActivity = people.sort((a, b) => (this.requesterSeen.get(a[0]) ?? 0) - (this.requesterSeen.get(b[0]) ?? 0));
+    for (const [req, n] of byActivity) {
       let q = Math.max(0, n - lo - 1);
       if (n > lo && extra > 0) { q++; extra--; }
       if (q) quota.set(req, q);
@@ -323,6 +336,11 @@ export class AlertTracker {
         if (q <= 1) quota.delete(e.requester); else quota.set(e.requester, q - 1);
       }
     }
+  }
+
+  /** For tests: how many keys one requester holds. */
+  keysFor(requester: string): number {
+    return this.perRequester.get(requester) ?? 0;
   }
 
   /** For tests: how many keys are held. */

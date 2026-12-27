@@ -269,6 +269,54 @@ describe("alerts: delivery", () => {
     expect(tracker.count("blocked_calls", "light", "l0", 60_000, 5)).toBe(2);
   });
 
+  it("eviction past the even share takes from the least recently active requester, not the oldest", () => {
+    let t = 0;
+    const tracker = new AlertTracker({ onAlert: () => {}, maxKeys: 100 }, () => t);
+    for (let i = 0; i < 40; i++) tracker.count("blocked_calls", "a", `a${i}`, 3_600_000, 5);
+    t = 1;
+    for (let i = 0; i < 40; i++) tracker.count("blocked_calls", "b", `b${i}`, 3_600_000, 5);
+    t = 2;
+    tracker.count("blocked_calls", "a", "a0", 3_600_000, 5);   // a is active again
+    t = 3;
+    for (let i = 0; i < 21; i++) tracker.count("blocked_calls", "c", `c${i}`, 3_600_000, 5);
+    expect([tracker.keysFor("a"), tracker.keysFor("b"), tracker.keysFor("c")]).toEqual([35, 34, 21]);
+  });
+
+  it("saturation is noticed after a plain count, even when no other alert fires", async () => {
+    const { guard, got } = setup({ maxKeys: 10 }, { paths: { root: "/srv", deny: ["**/.env"] }, policy: { tools: { readf: { level: "read", pathArgs: ["path"] } } } });
+    for (let i = 0; i < 30; i++) await guard.check(guard.startRun({ requester: `u${i}`, agent: "a" }), { tool: "readf", args: { path: "/srv/.env" } });
+    await settle();
+    expect(got.map((a) => a.kind)).toEqual(["tracker_saturated"]);
+  });
+
+  it("unlisted tool names are capped at 128 characters before they are stored", async () => {
+    const { guard, got, clock } = setup({ rules: { approvalRequests: false } }, { approvals: { approver: hmacApprover({ avi: SECRET }), maxPending: 100, ttlMs: 24 * 3_600_000 }, rateLimits: { approvals: null }, budget: { maxDurationMs: 24 * 3_600_000 } });
+    const run = guard.startRun({ requester: "u1", agent: "a" });
+    const base = "x".repeat(128);
+    await guard.check(run, { tool: `${base}AAAA`, args: {} });
+    await guard.check(run, { tool: `${base}BBBB`, args: {} });   // same first 128 characters: already seen
+    await guard.check(run, { tool: "other", args: {} });
+    clock.add(61 * 60_000);
+    await guard.check(run, { tool: "late", args: {} });
+    await settle();
+    const un = got.filter((a) => a.kind === "unlisted_tool");
+    expect(un.map((a) => a.count)).toEqual([1, 2]);
+    expect(un[0]!.tool!.length).toBeLessThanOrEqual(128);
+  });
+
+  it("thresholds above 10,000 are refused", () => {
+    expect(() => createGuard({ alerts: { onAlert: () => {}, rules: { blockedCalls: { threshold: 10_001 } } } })).toThrow(/at most 10000/);
+    expect(() => createGuard({ alerts: { onAlert: () => {}, rules: { blockedCalls: { threshold: 10_000 } } } })).not.toThrow();
+  });
+
+  it("flush gives up after its time limit when onAlert hangs", async () => {
+    const { guard } = setup({ onAlert: () => new Promise(() => {}), rules: { blockedCalls: { threshold: 1 } } }, { paths: { root: "/srv", deny: ["**/.env"] }, policy: { tools: { readf: { level: "read", pathArgs: ["path"] } } } });
+    await guard.check(guard.startRun({ requester: "u1", agent: "a" }), { tool: "readf", args: { path: "/srv/.env" } });
+    const t0 = Date.now();
+    await guard.flushAlerts(50);
+    expect(Date.now() - t0).toBeLessThan(1000);
+  });
+
   it("a flood across many requesters still alerts through the global backstop", async () => {
     const { guard, got } = setup({}, { paths: { root: "/srv", deny: ["**/.env"] }, policy: { tools: { readf: { level: "read", pathArgs: ["path"] } } } });
     for (let i = 0; i < 50; i++) {
