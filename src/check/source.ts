@@ -97,7 +97,8 @@ export const RULES: Rule[] = [
 
 const GENKIT_TOOL_WRAPPERS = ["guardGenkitTools", "guardGenkitTool"];
 
-export interface ToolDef { rule: Rule; index: number; what: string; name?: string; hosted: boolean }
+/** `name`: how to show the tool. `binding`: the variable, key or class that holds it, used to trace it. */
+export interface ToolDef { rule: Rule; index: number; what: string; name?: string; binding?: string; hosted: boolean }
 
 interface Scope { locals: Map<string, string>; namespaces: Set<string> }
 
@@ -124,23 +125,79 @@ function resolved(c: { name: string; object?: string }, sc: Scope): string | und
 
 const isTaintwall = (s: string) => s === "taintwall" || s.startsWith("taintwall/");
 
-/** Wrapper names this file calls: imported from taintwall (under any local name), or called by their own name. */
-export function wrappersCalled(facts: Facts): Set<string> {
-  const tw = scopeFor(facts.imports, isTaintwall) ?? { locals: new Map(), namespaces: new Set() };
-  const out = new Set<string>();
+const ALL_WRAPPERS = new Set(RULES.flatMap((r) => r.wrappers));
+
+export interface WrapperCall { name: string; argsStart: number; argsEnd: number }
+
+/** Adapter calls in this file. Only names that come from an import of `taintwall` or `taintwall/...` count (named,
+ *  renamed, or through a namespace like `tw.guardVercelTools`). A local function that happens to have the same name,
+ *  or one from another package, does not. */
+export function wrapperCalls(facts: Facts): WrapperCall[] {
+  const tw = scopeFor(facts.imports, isTaintwall);
+  if (!tw) return [];
+  const out: WrapperCall[] = [];
   for (const c of facts.calls) {
     const r = resolved(c, tw);
-    if (r) out.add(r);
-    if (!c.object) out.add(c.name);
+    if (r && ALL_WRAPPERS.has(r)) out.push({ name: r, argsStart: c.argsStart, argsEnd: c.argsEnd });
   }
   return out;
 }
 
-function nameNear(text: string, index: number, forward: boolean): string | undefined {
+const IDENT = /[A-Za-z_$][\w$]*/g;
+
+/** The span of `const <id> = <here>` in blanked code, up to a `;`, `,` or line break outside brackets. */
+function initializerOf(code: string, id: string): { start: number; end: number } | undefined {
+  const re = new RegExp(`\\b(?:const|let|var)\\s+${id.replace(/\$/g, "\\$")}\\b\\s*(?::[^=;]+)?=(?!=)`);
+  const m = re.exec(code);
+  if (!m) return undefined;
+  const start = m.index + m[0].length;
+  let depth = 0;
+  let k = start;
+  for (; k < code.length && k < start + 200_000; k++) {
+    const c = code[k];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") { if (depth === 0) break; depth--; }
+    else if (depth === 0 && (c === ";" || c === "," || c === "\n") && code.slice(start, k).trim()) break;
+  }
+  return { start, end: k };
+}
+
+/** True when the tool is passed into one of the adapter calls: written inside its arguments, or named there directly
+ *  or through a variable that holds it (`const tools = [sendEmail]`, up to three steps). */
+export function tracedInto(def: ToolDef, calls: WrapperCall[], code: string, wrappers: string[]): boolean {
+  for (const w of calls) {
+    if (!wrappers.includes(w.name)) continue;
+    const spans = [{ start: w.argsStart, end: w.argsEnd }];
+    const seen = new Set<string>();
+    for (let step = 0; step < 4 && spans.length; step++) {
+      const next: typeof spans = [];
+      for (const sp of spans) {
+        if (def.index >= sp.start && def.index < sp.end) return true;
+        for (const m of code.slice(sp.start, sp.end).matchAll(IDENT)) {
+          const id = m[0];
+          if (def.binding && id === def.binding) return true;
+          if (seen.has(id)) continue;
+          seen.add(id);
+          const init = initializerOf(code, id);
+          if (init) next.push(init);
+        }
+      }
+      spans.splice(0, spans.length, ...next);
+    }
+  }
+  return false;
+}
+
+function bindingAt(text: string, index: number): string | undefined {
   const lineStart = text.lastIndexOf("\n", index - 1) + 1;
   const before = text.slice(lineStart, index);
   const v = before.match(/(?:\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:await\s+)?|(?:^|[{,\s])["']?([A-Za-z_$][\w$-]*)["']?\s*:\s*)$/);
-  if (v) return v[1] ?? v[2];
+  return v ? v[1] ?? v[2] : undefined;
+}
+
+function nameNear(text: string, index: number, forward: boolean): string | undefined {
+  const b = bindingAt(text, index);
+  if (b) return b;
   const window = forward ? text.slice(index, index + 400) : text.slice(Math.max(0, index - 300), index);
   const all = [...window.matchAll(/\bname\s*:\s*["'`]([^"'`\n]{1,80})["'`]/g)];
   const pick = forward ? all[0] : all[all.length - 1];
@@ -168,7 +225,8 @@ export function findToolDefs(facts: Facts): ToolDef[] {
       if (!hit && c.object && rule.methods?.includes(c.name) && !sc.namespaces.has(c.object)) hit = c.name;
       if (!hit) continue;
       const name = nameNear(text, c.index, true);
-      out.push({ rule, index: c.index, what: callLabel(c, hit), ...(name ? { name } : {}), hosted: false });
+      const binding = bindingAt(text, c.index);
+      out.push({ rule, index: c.index, what: callLabel(c, hit), ...(name ? { name } : {}), ...(binding ? { binding } : {}), hosted: false });
     }
     for (const p of rule.props ?? []) {
       for (const f of facts.props) {
@@ -191,7 +249,7 @@ export function findToolDefs(facts: Facts): ToolDef[] {
       const imported = resolved(e, sc);
       if (!imported || !rule.bases?.includes(imported)) continue;
       const m = text.slice(e.index, e.index + 200).match(/class\s+([A-Za-z_$][\w$]*)/);
-      out.push({ rule, index: e.index, what: `class extends ${imported}`, ...(m ? { name: m[1]! } : {}), hosted: false });
+      out.push({ rule, index: e.index, what: `class extends ${imported}`, ...(m ? { name: m[1]!, binding: m[1]! } : {}), hosted: false });
     }
   }
   out.sort((a, b) => a.index - b.index);

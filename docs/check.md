@@ -13,6 +13,7 @@ npx -y -p taintwall taintwall check            # the current folder
 npx -y -p taintwall taintwall check ./my-app   # another folder
 npx -y -p taintwall taintwall check --json     # for scripts and CI
 npx -y -p taintwall taintwall check --user-configs
+npx -y -p taintwall taintwall check --lenient    # trust adapter calls in other files
 ```
 
 If taintwall is installed in the project, `npx taintwall check` works too.
@@ -25,20 +26,33 @@ It reads names and imports. It does not run your code or follow values from one 
   far from its imports will not show up. "No gaps found" does not prove every tool is guarded.
 - **It can flag tools that are guarded.** If you guard calls yourself with `guard.check` and `guard.observe`, or through
   a helper of your own, it cannot see that. Mark those with an ignore comment (below).
+- **Results can differ a little by reader.** It reads files with the TypeScript compiler when taintwall can load
+  `typescript`, and with a simpler reader otherwise. `--json` says which one ran in `engine`.
 
-Treat the report as a list to look at, not a verdict.
+Treat the report as a list to look at, not a verdict. The report ends with the frameworks it recognises and what it
+does not scan, so a quiet report is not read as a safe one.
+
+**Not scanned:** Claude Agent SDK tools, MCP SDK clients in your own code, Mastra, plain tool objects in a file that
+does not import their framework, and frameworks with no taintwall adapter.
 
 ## What it looks for
 
 **MCP servers in client configs.** It reads `.mcp.json` (Claude Code), `.cursor/mcp.json`, `.vscode/mcp.json`,
-`claude_desktop_config.json` and `.claude/settings.json` anywhere in the folder. With `--user-configs` it also reads
-your own configs in their usual places: Claude Desktop (macOS, Windows, Linux), `~/.claude.json` (Claude Code),
-`~/.claude/settings.json`, `~/.cursor/mcp.json` and the VS Code user `mcp.json`.
+`.vscode/settings.json` (`mcp.servers`), `claude_desktop_config.json`, `.claude/settings.json`,
+`.gemini/settings.json` and `.codex/config.toml` anywhere in the folder. With `--user-configs` it also reads your own
+configs in their usual places: Claude Desktop (macOS, Windows, Linux), `~/.claude.json` (Claude Code),
+`~/.claude/settings.json`, `~/.cursor/mcp.json`, `~/.gemini/settings.json`, `~/.codex/config.toml` and the VS Code
+user `mcp.json` and `settings.json`. From `~/.claude.json` it reports only the servers of the folder you check; add
+`--all-projects` for every project.
 
-- A server that runs a local command is a gap unless the command runs `taintwall-mcp` (`npx -y taintwall-mcp ...`,
-  `npx -y -p taintwall taintwall-mcp ...`, or a global `taintwall-mcp`).
+- A server that runs a local command is a gap unless it runs `taintwall-mcp` exactly: `npx -y taintwall-mcp ...`,
+  `npx -y -p taintwall taintwall-mcp ...` (an `@version` is fine), the same through `pnpm dlx`, `yarn dlx`, `bunx` or
+  `cmd /c`, a global `taintwall-mcp`, or `node .../node_modules/taintwall/dist/mcp/bin.js`. It must be followed by
+  `--` and the server command. A look-alike name (`evil-taintwall-mcp`) or a shell line that mentions it is a gap.
+- With a custom `--registry` (or `npm_config_registry` in its env), the server is listed as "unverified registry":
+  the check cannot tell what package that registry serves.
 - A remote server (a `url`, or type `http` or `sse`) is always a gap: the proxy only works with servers that run over
-  stdio, so it cannot cover it.
+  stdio, so it cannot cover it. You can accept one (below).
 - Servers marked `"disabled": true` are skipped.
 
 **Tool definitions in JS and TS files**, for each framework taintwall has an adapter for:
@@ -55,22 +69,35 @@ your own configs in their usual places: Claude Desktop (macOS, Windows, Linux), 
 | Google ADK | `new FunctionTool(...)`, `McpToolset` | `adkGuard` |
 | Strands Agents | `tool(...)`, `FunctionTool`, `ZodTool`, `McpClient` | `strandsGuard` |
 
-A tool only counts when the file imports that framework. It is covered when the same file calls the matching
-adapter. If only another file in the project calls it, the tool is counted as covered but marked "only by an adapter
-in another file": check that the tool really goes through it. OpenAI hosted tools (`webSearchTool()` and the like) run
-on OpenAI's side, so no adapter can guard them: they are always listed.
+A tool only counts when the file imports that framework. An adapter only counts when it is imported from `taintwall`
+or `taintwall/...` (a function of your own with the same name does not).
 
-It skips `node_modules`, `dist`, `build`, `.git` and similar folders, files over 1 MB, and stops after 5,000 files. The
-report says when it skipped or stopped.
+- **Covered:** the tool is passed into the adapter call in its file, directly or through a variable that holds it.
+- **Covered, not traced:** its file calls the adapter, but the check could not see the tool go in. Plugins (ADK,
+  Strands) and your own loops (Claude, Gemini, OpenAI) often look like this.
+- **Possibly covered (a gap):** only another file calls the adapter. Check that the tool goes through it, then add an
+  ignore comment, or run with `--lenient` to count these as covered. Adapter calls in test, spec, example, docs and
+  fixture paths never count for other files.
 
-It uses the TypeScript compiler to read files when the `typescript` package can be loaded (from your project or next
-to taintwall), and a simpler reader otherwise. Both ignore code in comments and strings.
+OpenAI hosted tools (`webSearchTool()` and the like) run on OpenAI's side, so no adapter can guard them: they are
+always listed.
+
+It skips `node_modules`, `.git` and `dist`. It also skips `build`, `out`, `vendor`, `coverage` and similar folders, and
+says so in a note. It follows links inside the folder (each folder once) but never outside it, and notes the ones it
+skipped. It does not read pipes or devices. Files over 1 MB are not read, and it stops after 5,000 files: both make the
+scan incomplete (exit code 3).
+
+It uses the TypeScript compiler when taintwall can load the `typescript` package from its own install. It never loads
+it from the folder you check, since that would run code from a project you may not trust. Without it, a simpler reader
+is used. Both ignore code in comments and strings.
 
 ## Secrets
 
-Config files often hold API keys. The report never prints `env` values or headers. In commands and URLs it hides
-anything that looks like a token, the value after a flag like `--token` or `--api-key`, `NAME=value` pairs with a
-secret-sounding name, and URL query strings and passwords.
+Config files often hold API keys. The report never prints `env` values or headers. Of a command line it shows the
+command, flag names, and only those other arguments that pass a strict check: a path, a scoped package, a script file
+name, or a plain lowercase word. Everything else prints as `[hidden]`, as does the value after `-e`, `--env`, `-H`,
+`--header` or any argument with a secret-like name (key, token, secret, password, auth, credential). URLs keep only
+the host and plain path parts. Server names and file paths go through taintwall's redaction too.
 
 ## Ignoring a tool
 
@@ -82,16 +109,32 @@ Put `taintwall-check: ignore` in a comment on the line of the tool, or the line 
 const lookup = tool({ ... });
 ```
 
+These comments are plain text in your code, so anyone who can change the code (a contributor, or a coding agent that
+read a prompt injection) can add one. Review them like any other change.
+
+## Accepting an MCP server
+
+A remote server can never be covered by the proxy. To accept one so CI can pass, add `taintwall-check.json` at the
+root of the folder you check. Each entry needs a reason:
+
+```json
+{ "accept": [{ "server": "linear", "reason": "read-only API, reviewed 2026-12" }] }
+```
+
+Accepted servers are listed as accepted, not as gaps. An entry with no reason makes the scan incomplete.
+
 ## Output and exit codes
 
 The normal report is grouped by file, one line per gap with its line number and a one-line fix, then a summary.
-`--json` prints the same as JSON: `gaps` (file, line, kind, framework, name, message, fix), `covered`, `ignored`,
-`notes`, `scanned` and `summary`.
+`--json` prints the same as JSON: `gaps` (file, line, kind, framework, name, message, fix), `covered`, `accepted`,
+`ignored`, `notes`, `incomplete` (the reasons the scan did not see everything), `scanned`, `summary`, `engine` and
+`root`. `root` is the absolute path of the folder checked, so do not publish the JSON if that path is private.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | No gaps found |
+| 0 | No gaps found, and everything was read |
 | 1 | Gaps found |
-| 2 | Usage error (unknown option, no such path) |
+| 2 | Usage error (unknown option, no such path, not a regular file or folder) |
+| 3 | Scan incomplete: a config could not be read or parsed, a file was too large, the file limit was hit, or a folder could not be read. Wins over 1, so a partial scan is never read as clean. |
 
 So `taintwall check` can fail a CI step when a new unguarded tool shows up.

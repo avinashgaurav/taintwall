@@ -2,13 +2,14 @@
 // classes it extends. Two readers give the same facts: the TypeScript compiler (when `typescript` can be loaded) and a
 // small lexer plus regexes (always available). Both are heuristics: neither follows values across files or variables.
 import { createRequire } from "node:module";
-import { join } from "node:path";
 
 export interface ImportFact { source: string; named: Array<{ imported: string; local: string }>; namespace?: string; default?: string }
-export interface CallFact { name: string; object?: string; isNew: boolean; index: number }
+/** `argsStart`/`argsEnd`: the text between the call's parentheses (empty span when there are none). */
+export interface CallFact { name: string; object?: string; isNew: boolean; index: number; argsStart: number; argsEnd: number }
 export interface PropFact { key: string; index: number; stringValue?: string }
 export interface ExtendsFact { name: string; object?: string; index: number }
-export interface Facts { imports: ImportFact[]; calls: CallFact[]; props: PropFact[]; extends: ExtendsFact[]; text: string }
+/** `code`: the text with comments and string contents blanked (same length), for cheap scans. */
+export interface Facts { imports: ImportFact[]; calls: CallFact[]; props: PropFact[]; extends: ExtendsFact[]; text: string; code: string }
 
 export type Engine = "typescript" | "regex";
 
@@ -151,7 +152,8 @@ function regexFacts(text: string): Facts {
     const before = code.slice(Math.max(0, m.index - 12), m.index);
     if (/\bfunction\s*\*?\s*$/.test(before)) continue;
     const chain = m[2]!.replace(/\s+/g, "").replace(/\??\.$/, "");
-    calls.push({ name, ...(chain ? { object: chain } : {}), isNew: !!m[1], index: m.index });
+    const open = m.index + m[0].length - 1;
+    calls.push({ name, ...(chain ? { object: chain } : {}), isNew: !!m[1], index: m.index, argsStart: open + 1, argsEnd: closeOf(code, open) });
   }
 
   const props: PropFact[] = [];
@@ -169,7 +171,19 @@ function regexFacts(text: string): Facts {
     const chain = m[1]!.replace(/\s+/g, "").replace(/\.$/, "");
     ext.push({ name: m[2]!, ...(chain ? { object: chain } : {}), index: m.index });
   }
-  return { imports, calls, props, extends: ext, text };
+  return { imports, calls, props, extends: ext, text, code };
+}
+
+/** The index of the bracket that closes the one at `open`, in blanked code. The end of the text if none. */
+export function closeOf(code: string, open: number): number {
+  let depth = 0;
+  const end = Math.min(code.length, open + 200_000);
+  for (let k = open; k < end; k++) {
+    const c = code[k];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") { depth--; if (depth === 0) return k; }
+  }
+  return end;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -178,23 +192,22 @@ function regexFacts(text: string): Facts {
 
 type TS = typeof import("typescript");
 
-let cachedTs: { from: string; ts: TS | null } | undefined;
+let cachedTs: { ts: TS | null } | undefined;
 
-/** Loads `typescript` from the scanned project first, then from next to taintwall. Null when neither has it. */
-export function loadTypeScript(projectRoot: string): TS | null {
-  if (cachedTs && cachedTs.from === projectRoot) return cachedTs.ts;
+/** Loads `typescript` from next to taintwall only. Never from the scanned project: loading a package from a folder
+ *  you are checking would run its code, and the folder may not be trusted. Null when it is not installed. */
+export function loadTypeScript(): TS | null {
+  if (cachedTs) return cachedTs.ts;
   let ts: TS | null = null;
-  for (const base of [join(projectRoot, "noop.js"), import.meta.url]) {
-    try {
-      const mod = createRequire(base)("typescript") as TS;
-      if (mod && typeof mod.createSourceFile === "function") { ts = mod; break; }
-    } catch { /* not installed there */ }
-  }
-  cachedTs = { from: projectRoot, ts };
+  try {
+    const mod = createRequire(import.meta.url)("typescript") as TS;
+    if (mod && typeof mod.createSourceFile === "function") ts = mod;
+  } catch { /* not installed */ }
+  cachedTs = { ts };
   return ts;
 }
 
-function tsFacts(ts: TS, file: string, text: string): Facts {
+function tsFacts(ts: TS, file: string, text: string, code: string): Facts {
   const lower = file.toLowerCase();
   const kind = lower.endsWith(".tsx") ? ts.ScriptKind.TSX : lower.endsWith(".jsx") ? ts.ScriptKind.JSX
     : /\.(m|c)?js$/.test(lower) ? ts.ScriptKind.JS : ts.ScriptKind.TS;
@@ -244,7 +257,8 @@ function tsFacts(ts: TS, file: string, text: string): Facts {
       }
     } else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const c = callee(node.expression);
-      if (c) calls.push({ ...c, isNew: ts.isNewExpression(node), index: node.getStart(sf) });
+      const a = node.arguments;
+      if (c) calls.push({ ...c, isNew: ts.isNewExpression(node), index: node.getStart(sf), argsStart: a ? a.pos : node.end, argsEnd: a ? a.end : node.end });
     } else if (ts.isPropertyAssignment(node)) {
       const n = node.name;
       const key = ts.isIdentifier(n) || ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) ? n.text : undefined;
@@ -265,12 +279,12 @@ function tsFacts(ts: TS, file: string, text: string): Facts {
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  return { imports, calls, props, extends: ext, text };
+  return { imports, calls, props, extends: ext, text, code };
 }
 
 export function readFacts(file: string, text: string, ts: TS | null): Facts {
   if (ts) {
-    try { return tsFacts(ts, file, text); } catch { /* fall back to the regex reader */ }
+    try { return tsFacts(ts, file, text, blank(text).code); } catch { /* fall back to the regex reader */ }
   }
   return regexFacts(text);
 }
