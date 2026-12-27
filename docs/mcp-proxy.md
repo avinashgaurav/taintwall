@@ -2,6 +2,8 @@
 
 [Back to the README](../README.md)
 
+On npm as [`taintwall-mcp`](https://www.npmjs.com/package/taintwall-mcp) and on the [official MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.avinashgaurav/taintwall-mcp) as `io.github.avinashgaurav/taintwall-mcp`.
+
 `taintwall-mcp` sits between an MCP client (Claude Desktop, Claude Code, Cursor) and any MCP server that runs over stdio. Messages pass through unchanged, except:
 
 - **Tool calls.** Each one goes through the guard first: it runs, waits for a person, or is blocked. Each result is checked for outside text (taint) and redacted on the way back.
