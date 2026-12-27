@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1 (2026-12-27)
+
+- README: the taintwall logo at the top (with a dark-mode version). Brand files live in `docs/assets`.
+- Repository: Dependabot updates and CodeQL code scanning. No library code changes.
+
 ## 0.5.0 (2026-12-27)
 
 No breaking API changes; the new library features are opt in. Three things can show up without opting in: `BlockCode`
