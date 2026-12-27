@@ -134,6 +134,41 @@ export function validateConfig(c: unknown): ProxyConfig {
   return c as ProxyConfig;
 }
 
+/** Built-in tool lists for well-known servers, for setups that can't ship a config file (`--preset filesystem`).
+ *  Tools a preset doesn't list keep the proxy's default: critical, and their output is outside text. */
+export const PRESETS: Record<string, Record<string, ToolPolicy>> = {
+  // @modelcontextprotocol/server-filesystem. Reads run freely and taint the session: the files are yours, but they can
+  // hold outside text (a downloaded page, an email saved to disk), and file names can too. Writes run until the session
+  // is tainted, then need approval. Moving a file always needs approval. get_file_info and list_allowed_directories
+  // return only metadata and the server's own folder list, so they don't taint.
+  filesystem: {
+    read_file: { level: "read", taints: true, pathArgs: ["path"] },
+    read_text_file: { level: "read", taints: true, pathArgs: ["path"] },
+    read_media_file: { level: "read", taints: true, pathArgs: ["path"] },
+    read_multiple_files: { level: "read", taints: true, pathArgs: ["paths"] },
+    list_directory: { level: "read", taints: true, pathArgs: ["path"] },
+    list_directory_with_sizes: { level: "read", taints: true, pathArgs: ["path"] },
+    directory_tree: { level: "read", taints: true, pathArgs: ["path"] },
+    search_files: { level: "read", taints: true, pathArgs: ["path"] },
+    get_file_info: { level: "read", taints: false, pathArgs: ["path"] },
+    list_allowed_directories: { level: "read", taints: false },
+    write_file: { level: "write", pathArgs: ["path"] },
+    edit_file: { level: "write", pathArgs: ["path"] },
+    create_directory: { level: "write", pathArgs: ["path"] },
+    move_file: { level: "critical", pathArgs: ["source", "destination"] },
+  },
+};
+
+/** Puts a preset's tools under the config. A tool the config lists replaces the preset's settings for that tool
+ *  whole; everything else in the config is kept. An unknown name is an error that lists the presets. */
+export function applyPreset(config: ProxyConfig, name: string): ProxyConfig {
+  const tools = Object.prototype.hasOwnProperty.call(PRESETS, name) ? PRESETS[name] : undefined;
+  if (!tools) throw new Error(`taintwall-mcp: unknown preset ${JSON.stringify(name.slice(0, 40))} (presets: ${Object.keys(PRESETS).join(", ")})`);
+  const copy: Record<string, ToolPolicy> = {};
+  for (const [k, v] of Object.entries(tools)) copy[k] = { ...v, ...(v.pathArgs ? { pathArgs: [...v.pathArgs] } : {}) };
+  return { ...config, policy: { ...(config.policy ?? {}), tools: { ...copy, ...(config.policy?.tools ?? {}) } } };
+}
+
 /** Expands a leading ~ and makes a path absolute against `base`. */
 export function resolvePath(p: string, base: string): string {
   const expanded = p === "~" ? homedir() : p.startsWith("~/") ? resolve(homedir(), p.slice(2)) : p;
