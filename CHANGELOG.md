@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Egress guard (`taintwall/egress-guard`), opt in.** taintwall only saw tool calls that went through it; if app code
+  sent data out another way, it was never checked. `installEgressGuard(guard, { allow })` checks fetch, `node:http` and
+  `node:https` requests, and TCP connections (`net.connect`, `tls.connect`, SMTP and database clients, the undici
+  package) made in this Node process. In a tainted run, a request to a host not on the allow list needs a person's
+  approval of that exact request (method, host, port, path, and the query by its hash), through the usual approvals,
+  rate limits and audit. Mode "ask" (default) holds the request until the answer comes, then sends it or fails it with
+  the approval id; mode "block" fails it at once, and the identical retry in the same run passes once after approval.
+  Traffic with no run context is checked the same way while any run is tainted and not ended. Private and local
+  addresses are refused in a tainted run unless listed, also when an approved name resolves to one. Wildcard allow
+  entries must be spelled out with `wildcard: "i-control-every-subdomain"`, and are refused on shared platforms and
+  public suffixes. A tainted run left idle stops counting after `taintedRunIdleMs`. The guard's own store connections
+  are never held. Not covered: child processes, worker threads, native addons, other
+  processes, DNS lookups, UDP, connections opened before the run was tainted, and references to fetch or http taken
+  before install. See docs/egress-guard.md.
+- `guard.withRun(run, fn)` and `guard.currentRun()`: mark which run the code in `fn` belongs to. Guarded tool calls set
+  it by themselves.
 - **`taintwall check`** (a new `taintwall` bin): lists the AI tools in a project that do not go through taintwall, so
   you can see what it does not protect. It only reports. It reads MCP client configs (Claude Desktop, Claude Code,
   Cursor, VS Code, Gemini CLI, Codex; your user-level ones with `--user-configs`) and flags every local server not run
