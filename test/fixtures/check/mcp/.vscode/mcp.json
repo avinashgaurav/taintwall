@@ -1,0 +1,6 @@
+{
+  "servers": {
+    "playwright": { "type": "stdio", "command": "npx", "args": ["@playwright/mcp@latest"] },
+    "remote": { "type": "sse", "url": "https://user:pw@sse.example.com/sse" }
+  }
+}

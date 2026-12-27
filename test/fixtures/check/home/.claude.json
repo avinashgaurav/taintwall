@@ -1,0 +1,7 @@
+{
+  "numStartups": 3,
+  "mcpServers": { "user-wide": { "command": "npx", "args": ["-y", "taintwall-mcp", "--", "node", "s.js"] } },
+  "projects": {
+    "/work/app": { "mcpServers": { "per-project": { "command": "uvx", "args": ["some-server"] } } }
+  }
+}
