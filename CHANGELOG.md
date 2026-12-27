@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **Egress guard (`taintwall/egress-guard`), opt in.** taintwall only saw tool calls that went through it; if app code
+  sent data out another way, it was never checked. `installEgressGuard(guard, { allow })` now checks the outgoing
+  traffic of the whole Node process: global `fetch`, `node:http` and `node:https` requests, and every TCP connection
+  (`net.connect`, `tls.connect`, SMTP and database clients, the undici package). In a tainted run, a request to a host
+  not on the allow list needs a person's approval of that exact request (method, host, port, path, and the query by
+  its hash), through the usual approvals, rate limits and audit. Mode "ask" (default) holds the request until the
+  answer comes, then sends it or fails it with the approval id; mode "block" fails it at once, and the identical retry
+  passes once after approval. Untainted runs and listed hosts go through. Private and local addresses are refused in a
+  tainted run unless listed. Not covered: child processes, worker threads, native addons, other processes, DNS lookups,
+  UDP, and connections opened before the run was tainted. See docs/egress-guard.md.
+- `guard.withRun(run, fn)` and `guard.currentRun()`: mark which run the code in `fn` belongs to. Guarded tool calls set
+  it by themselves.
+
 ## 0.3.1 (2026-12-23)
 
 - **Redaction: numbers written in non-ASCII digits are caught (#32).** Before, Aadhaar, card, account, PAN and

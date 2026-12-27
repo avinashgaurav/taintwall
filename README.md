@@ -10,6 +10,8 @@ An agent with real access can be hijacked by one line of text. Picture a fake "K
 
 taintwall sits between the agent and its tools. For every tool call it decides one of three things: **allow it**, **ask a person**, or **block it**. Once the agent has read text someone else wrote (an email, a web page, a ticket), anything that could send data out or change something lasting waits for a person's approval of that exact action. The model can still be fooled. It just can't act alone. After each call, taintwall also hides sensitive numbers (cards, Aadhaar, PAN, UPI IDs, secrets) before the result goes back to the model.
 
+taintwall protects only the calls and traffic that pass through it: a tool call your code makes some other way is never seen, unless you turn on the [egress guard](https://github.com/avinashgaurav/taintwall/blob/main/docs/egress-guard.md).
+
 On [AgentDojo](https://github.com/avinashgaurav/taintwall#benchmark), an agent scripted to obey every attack carried out the attacker's action 609 of 609 times with no defense, and 0 of 609 with taintwall, whether or not a person was approving.
 
 Plain TypeScript, MIT, one runtime dependency (`undici`, for safe fetch). Works with Vercel AI SDK, Claude, Gemini, OpenAI, LangChain.js and LangGraph, AWS Strands, Firebase Genkit and Google ADK.
@@ -101,6 +103,7 @@ A tool that isn't in your policy is treated as **critical**. You can change that
 | [Redaction and safe fetch](https://github.com/avinashgaurav/taintwall/blob/main/docs/redaction-and-fetch.md) | What gets hidden, and fetching without reaching private networks |
 | [Adapters](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md) | Vercel AI SDK, Claude, Gemini, Strands Agents, LangChain.js, Firebase Genkit, Google ADK, OpenAI |
 | [MCP proxy](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md) | `taintwall-mcp`: guard any stdio MCP server from Claude Desktop, Claude Code or Cursor, with approvals in a terminal or in the client |
+| [Egress guard](https://github.com/avinashgaurav/taintwall/blob/main/docs/egress-guard.md) | Opt in: check every outgoing request of the Node process, so a tainted run cannot send data out around the tools |
 | [Running in production](https://github.com/avinashgaurav/taintwall/blob/main/docs/production.md) | Postgres store, kill switch, field encryption, device keys |
 
 ## Adapters
@@ -116,6 +119,8 @@ await generateText({ model, tools: guardVercelTools(guard, run, tools), prompt }
 
 Each adapter, the Strands and ADK plugins, the Genkit middleware and guarded tools (use both), what each one does not cover, and the approval flow: [docs/adapters.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md). For any
 other framework, use `guard.check(run, call)` before the tool and `guard.observe(run, call, output)` after.
+
+**Traffic outside the tools:** adapters only see tool calls. If part of your app sends data out by itself (its own `fetch`, an SMTP client), turn on the egress guard: `installEgressGuard(guard, { allow: ["api.openai.com"] })` from `taintwall/egress-guard`. In a tainted run, a request to a host not on the list waits for a person's approval of that exact request. Limits and setup: [docs/egress-guard.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/egress-guard.md).
 
 ## What taintwall does not do
 

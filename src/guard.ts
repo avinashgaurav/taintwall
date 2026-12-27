@@ -176,6 +176,63 @@ export class Guard {
     await this.egress.record([{ kind, count: 1, tokens: Math.max(0, inputTokens || 0) + Math.max(0, outputTokens || 0) }]);
   }
 
+  // ---------- which run is current ----------
+
+  private readonly runCtx = new AsyncLocalStorage<{ run: Run; tool?: string }>();
+
+  /** Runs fn with `run` as the current run, for code that does not go through a tool (the agent loop itself). The
+   *  egress guard (taintwall/egress-guard) uses it to know which run sent a network request. guard.call and the
+   *  adapters set it for each tool call by themselves. */
+  withRun<T>(run: Run, fn: () => T): T {
+    return this.runCtx.run({ run }, fn);
+  }
+
+  /** The current run (set by withRun or a guarded tool call), or null. */
+  currentRun(): Run | null {
+    return this.runCtx.getStore()?.run ?? null;
+  }
+
+  /** @internal The current run and, inside a guarded tool call, the tool's name. For taintwall's own modules. */
+  runContext(): { run: Run; tool?: string } | null {
+    return this.runCtx.getStore() ?? null;
+  }
+
+  private readonly extraExecutors = new Map<string, Executor>();
+
+  /** @internal Adds an executor that decide() uses for a tool with no other executor. For taintwall's own modules.
+   *  Returns a function that removes it. */
+  registerExecutor(tool: string, ex: Executor): () => void {
+    if (this.extraExecutors.has(tool)) throw new Error(`taintwall: an executor for ${tool} is already registered`);
+    this.extraExecutors.set(tool, ex);
+    return () => { if (this.extraExecutors.get(tool) === ex) this.extraExecutors.delete(tool); };
+  }
+
+  /** @internal Creates (or reuses) an approval request for a call that is not a tool call (a network request seen by
+   *  the egress guard), with the same rate limits, risk score and audit as a critical tool call. It does not count as
+   *  a step of the run. */
+  async askApproval(run: Run, call: ToolCall, summary: string, reason: string): Promise<{ ok: true; approvalId: string; reused: boolean } | { ok: false; code: "rate_limit" | "approvals_full" | "policy"; reason: string }> {
+    if (await this.isKilled()) return { ok: false, code: "policy", reason: "the kill switch is on" };
+    const injection = run.taint.tainted && run.taint.outside.length ? scoreInjection(run.taint.outside, this.opts.injection) : null;
+    const same = await this.approvals.findReusable(run, call);
+    if (same) {
+      await this.stores.approvals.mergeRisk(same.id, run.taint.tainted, injection);
+      await this.audit(run, { tool: call.tool, level: "critical", outcome: "needs_approval", reason, approvalId: same.id }, call.args);
+      return { ok: true, approvalId: same.id, reused: true };
+    }
+    const limited = await this.rate.take(call.tool, "critical", run.requester);
+    if (limited) { await this.audit(run, { tool: call.tool, outcome: "blocked", reason: `rate_limit: ${limited}` }, call.args); return { ok: false, code: "rate_limit", reason: limited }; }
+    let req: Awaited<ReturnType<Approvals["request"]>>;
+    try { req = await this.approvals.request(run, call, "critical", summary, injection); } catch { return { ok: false, code: "policy", reason: "the approval request could not be saved; try again later" }; }
+    if (!req.ok) { await this.audit(run, { tool: call.tool, outcome: "blocked", reason: `approvals_full: ${req.reason}` }, call.args); return { ok: false, code: "approvals_full", reason: req.reason }; }
+    await this.audit(run, { tool: call.tool, level: "critical", outcome: "needs_approval", reason, approvalId: req.id }, call.args);
+    return { ok: true, approvalId: req.id, reused: req.reused };
+  }
+
+  /** @internal Writes an audit event for a call that is not a tool call. For taintwall's own modules. */
+  async recordEvent(run: Run, e: Omit<AuditEvent, "at" | "runId" | "requester" | "agent">): Promise<void> {
+    await this.audit(run, e);
+  }
+
   // ---------- the check ----------
 
   private async audit(run: Run, e: Omit<AuditEvent, "at" | "runId" | "requester" | "agent">, args?: unknown) {
@@ -292,7 +349,7 @@ export class Guard {
       return { status: "blocked", code: "killed", reason: "this run was stopped" };
     }
     try {
-      return await this.inCall.run(new Set([...(held ?? []), run.id]), () => this.callNow(run, call, exec));
+      return await this.inCall.run(new Set([...(held ?? []), run.id]), () => this.runCtx.run({ run, tool: call.tool }, () => this.callNow(run, call, exec)));
     } finally {
       release();
       if (this.locks.get(run.id) === tail) this.locks.delete(run.id);
@@ -380,7 +437,7 @@ export class Guard {
     let tool = "";
     const r = await this.approvals.decide(answer, async (rec) => {
       tool = rec.tool;
-      const ex = (typeof executors === "function" ? executors(rec.tool) : Object.prototype.hasOwnProperty.call(executors, rec.tool) ? executors[rec.tool] : undefined) ?? this.defs.get(rec.tool)?.run;
+      const ex = (typeof executors === "function" ? executors(rec.tool) : Object.prototype.hasOwnProperty.call(executors, rec.tool) ? executors[rec.tool] : undefined) ?? this.defs.get(rec.tool)?.run ?? this.extraExecutors.get(rec.tool);
       if (!ex) throw new Error(`no executor for ${rec.tool}`);
       // The kill switch may have been pulled while the answer was being checked: never start after it.
       // Read the store directly (not the 1-second cache), so a kill pulled on another server is seen too.
