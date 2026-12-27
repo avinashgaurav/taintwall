@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "desktop-fs": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/me"], "env": { "API_KEY": "FAKE_HOME_SECRET_42" } }
+  }
+}

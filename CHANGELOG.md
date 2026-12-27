@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **`taintwall check`** (a new `taintwall` bin): lists the AI tools in a project that do not go through taintwall, so
+  you can see what it does not protect. It reads MCP client configs (Claude Desktop, Claude Code, Cursor, VS Code;
+  your user-level ones with `--user-configs`) and flags every local server not run through `taintwall-mcp`, and every
+  remote server, which the stdio proxy cannot cover. It reads JS and TS files and flags tool definitions for each
+  framework taintwall has an adapter for (Vercel AI SDK, Claude, Gemini, OpenAI and the Agents SDK, LangChain.js,
+  Genkit, Google ADK, Strands) when the matching adapter is not used. It only reports, with a line number and a
+  one-line fix each, or JSON with `--json`. Exit code 0 means no gaps, 1 gaps, 2 a usage error. It never prints env
+  values, headers or token-like arguments. It is a heuristic: it can miss tools and can flag guarded ones. Uses the
+  TypeScript compiler when `typescript` can be loaded (now an optional peer dependency), else a simpler reader. See
+  docs/check.md.
+
 ## 0.3.1 (2026-12-23)
 
 - **Redaction: numbers written in non-ASCII digits are caught (#32).** Before, Aadhaar, card, account, PAN and
