@@ -154,6 +154,8 @@ export interface ApprovalsOptions {
   /** Do not run an approved call if its "approved" audit entry could not be written (set by the guard's
    *  auditFailClosed). Default false. */
   auditFailClosed?: boolean;
+  /** Told about bookkeeping failures that are otherwise not fatal (set by the guard to its onAuditError). */
+  onError?: (err: unknown) => void;
   now?: () => number;
 }
 
@@ -278,7 +280,7 @@ export class Approvals {
     if (!logged && this.opts.auditFailClosed) {
       // This call's own audit entry failed: it never starts, so "failed" (not "unknown") is true.
       const error = "the audit log could not be written; nothing was run";
-      await this.store.transition(moved.id, ["running"], "failed", { error }).catch(() => null);
+      await this.store.transition(moved.id, ["running"], "failed", { error }).catch((err) => { try { this.opts.onError?.(err); } catch { /* never breaks a decision */ } return null; });
       await this.log({ ...base, at: this.now(), outcome: "failed", reason: error });
       return { ok: false, status: "failed", error };
     }

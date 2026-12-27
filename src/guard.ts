@@ -49,7 +49,7 @@ export interface GuardOptions {
   tools?: ToolDef[];
   /** Where state lives. Default: in memory. */
   stores?: Partial<Stores>;
-  approvals?: Omit<ApprovalsOptions, "audit" | "now" | "auditFailClosed">;
+  approvals?: Omit<ApprovalsOptions, "audit" | "now" | "auditFailClosed" | "onError">;
   rateLimits?: RateLimitConfig;
   /** Limits for every run, on top of the defaults (50 steps, depth 3, 20 hops, 30 minutes, 2M tokens). */
   budget?: BudgetLimits;
@@ -158,7 +158,7 @@ export class Guard {
     }
     this.policy = new Policy({ ...(opts.policy ?? {}), tools });
     this.rate = new RateLimiter(this.stores.rate, { ...(opts.rateLimits ?? {}), perTool }, this.now);
-    this.approvals = new Approvals(this.stores.approvals, { ...(opts.approvals ?? {}), audit: this.opts.audit, auditFailClosed: opts.auditFailClosed === true, now: this.now });
+    this.approvals = new Approvals(this.stores.approvals, { ...(opts.approvals ?? {}), audit: this.opts.audit, auditFailClosed: opts.auditFailClosed === true, onError: (e) => this.reportAuditError(e), now: this.now });
     if (opts.auditChain) {
       const o = typeof opts.auditChain === "object" ? opts.auditChain : {};
       const key = o.key ?? this.approvals.derivedKey("audit-chain");

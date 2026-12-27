@@ -5,7 +5,7 @@ import { join, relative, resolve } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { createGuard, defineTool, memoryAudit } from "../src/guard.js";
 import { auditGenesis, sealAuditEvent, verifyAuditChain, parseAuditLine } from "../src/audit-chain.js";
-import { MemoryAuditStore } from "../src/stores/memory.js";
+import { MemoryApprovalStore, MemoryAuditStore } from "../src/stores/memory.js";
 import { FileAuditStore, fsOps } from "../src/stores/file.js";
 
 const absolute = (p: string) => resolve(p);
@@ -290,6 +290,30 @@ describe("guard auditChain option", () => {
     expect(await g.decide({ ...a, proof: signAnswerHmac(a, KEY) })).toMatchObject({ ok: true, status: "executed" });
     expect(ran).toEqual(["send"]);
     expect((await g.run(run, "lookup", {})).status).toBe("ok");
+  });
+
+  it("auditFailClosed: a failed bookkeeping update on a blocked approval is reported", async () => {
+    let fail = false;
+    const inner = new MemoryAuditStore();
+    const flaky: AuditStore = { chainId: "memory", append: (s) => (fail ? Promise.reject(new Error("db down")) : inner.append(s)), list: () => inner.list() };
+    const approvalsStore = new MemoryApprovalStore();
+    const seen: string[] = [];
+    const g = createGuard({
+      tools: [defineTool({ name: "send", level: "critical", run: async () => "sent" })],
+      stores: { audit: flaky, approvals: approvalsStore }, auditChain: { key: KEY }, auditFailClosed: true,
+      onAuditError: (e) => { seen.push((e as Error).message); },
+      approvals: { approver: hmacApprover(KEY) },
+    });
+    const run = g.startRun({ requester: "u1", agent: "main" });
+    expect((await g.run(run, "send", { to: "a" })).status).toBe("needs_approval");
+    const [p] = await g.pending();
+    const orig = approvalsStore.transition.bind(approvalsStore);
+    approvalsStore.transition = async (id, from, to, patch, since) => { if (to === "failed") throw new Error("transition broke"); return orig(id, from, to, patch, since); };
+    fail = true;
+    const a = { approvalId: p!.id, callHash: p!.callHash, approve: true, approver: "avi", at: Date.now() };
+    expect(await g.decide({ ...a, proof: signAnswerHmac(a, KEY) })).toMatchObject({ status: "failed" });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(seen).toContain("transition broke");
   });
 
   it("auditFailClosed blocks calls and approved runs when the write fails", async () => {
