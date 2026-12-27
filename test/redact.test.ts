@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { redactText, redactDeep, keyKind, stripCodes, redactSecrets, luhn, verhoeff, asciiDigits, MAX_REDACT_LEN } from "../src/redact.js";
+import { budget } from "./helpers/perf.js";
 
 // The fastest of a few runs: a slow regex is slow every time, but a busy machine only slows one run now and then.
 const timed = (fn: () => unknown, tries = 3) => {
@@ -180,20 +181,20 @@ describe("redaction stays linear on hostile input", () => {
     for (const f of FILLERS) {
       for (const pre of ["account", "a/c no", "card", "aadhaar", "vid", "otp", "share", "upi", "password", "bearer ", "-----BEGIN PRIVATE KEY-----"]) {
         const text = `${pre}${f}x`;
-        expect(timed(() => redactText(text)), `redact ${pre}`).toBeLessThan(400);
+        expect(timed(() => redactText(text)), `redact ${pre}`).toBeLessThan(budget(400));
       }
     }
   });
   it("text full of NULs stays fast", () => {
     for (const f of ["\u0000".repeat(50_000), "password\u0000".repeat(5_000), "a\u0000".repeat(25_000), "x\u0000pass\u0000word=".repeat(4_000), "1\u0000a".repeat(16_000),
       "a_".repeat(25_000) + "\u0000", "a@ybl-".repeat(8_000), "a@ybl.".repeat(8_000), "token=[".repeat(8_000), "token=[SECRET]".repeat(5_000), "Bearer [SECRET]".repeat(5_000)]) {
-      expect(timed(() => redactText(f)), JSON.stringify(f.slice(0, 10))).toBeLessThan(400);
+      expect(timed(() => redactText(f)), JSON.stringify(f.slice(0, 10))).toBeLessThan(budget(400));
     }
   });
   it("kept account numbers with NULs stay fast", () => {
     for (const unit of ["A/c 123456789012\u0000 ", "a/c 123456789\u0000", "a/c 123456789\u0000\u0000\u0000"]) {
       const text = unit.repeat(Math.ceil(MAX_REDACT_LEN / unit.length)).slice(0, MAX_REDACT_LEN);
-      expect(timed(() => redactText(text, { keep: ["account"] })), JSON.stringify(unit)).toBeLessThan(400);
+      expect(timed(() => redactText(text, { keep: ["account"] })), JSON.stringify(unit)).toBeLessThan(budget(400));
     }
   });
   it("caps very long strings before matching", () => {
@@ -273,8 +274,8 @@ describe("numbers written in Indic digits (#32)", () => {
   });
   it("Indic digit filler stays fast", () => {
     for (const f of ["२".repeat(50_000), "२ ".repeat(25_000), "२\u0000".repeat(25_000), "ओटीपी २".repeat(8_000), "आधार ".repeat(10_000), "खाता संख्या २".repeat(5_000)]) {
-      expect(timed(() => redactText(f)), JSON.stringify(f.slice(0, 10))).toBeLessThan(400);
-      expect(timed(() => redactText(f, { keep: ["account"] })), JSON.stringify(f.slice(0, 10))).toBeLessThan(400);
+      expect(timed(() => redactText(f)), JSON.stringify(f.slice(0, 10))).toBeLessThan(budget(400));
+      expect(timed(() => redactText(f, { keep: ["account"] })), JSON.stringify(f.slice(0, 10))).toBeLessThan(budget(400));
     }
   });
   it("English keywords glued to Hindi still count, as before", () => {
@@ -303,7 +304,7 @@ describe("numbers written in Indic digits (#32)", () => {
   });
   it("astral digit filler stays fast", () => {
     for (const f of ["𝟐".repeat(25_000), "𝟐 ".repeat(25_000), "पिन 𝟐".repeat(8_000)]) {
-      expect(timed(() => redactText(f)), JSON.stringify(f.slice(0, 10))).toBeLessThan(400);
+      expect(timed(() => redactText(f)), JSON.stringify(f.slice(0, 10))).toBeLessThan(budget(400));
     }
   });
 });
