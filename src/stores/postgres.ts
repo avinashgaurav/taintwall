@@ -6,7 +6,9 @@
 //   const sql = new Pool({ connectionString: process.env.DATABASE_URL });
 //   await migrate(sql);
 //   const guard = createGuard({ stores: postgresStores(sql), ... });
-import type { ApprovalRecord, ApprovalStatus, ApprovalStore, DeviceRecord, DeviceStore, EgressStore, KillStore, RateStore, Stores } from "./types.js";
+import { parseAuditLine } from "../audit-chain.js";
+import type { AuditEvent } from "../types.js";
+import type { ApprovalRecord, ApprovalStatus, ApprovalStore, AuditStore, DeviceRecord, DeviceStore, EgressStore, KillStore, RateStore, Stores } from "./types.js";
 
 export interface SqlClient {
   query(text: string, params?: unknown[]): Promise<{ rows: any[] }>;
@@ -75,6 +77,16 @@ create table if not exists taintwall_seen_requests (
   at bigint not null
 );
 create index if not exists taintwall_seen_requests_at on taintwall_seen_requests (at);
+
+-- The audit chain (new after 0.4.0; only written with the guard's auditChain option). entry is the exact JSON that was
+-- hashed. seq is the primary key, so two servers can never both add the same place in the chain. at and hash are
+-- copies for queries; they are not verified.
+create table if not exists taintwall_audit (
+  seq bigint primary key,
+  at bigint not null,
+  hash text not null,
+  entry text not null
+);
 `;
 
 export async function migrate(sql: SqlClient): Promise<void> {
@@ -242,6 +254,47 @@ export class PgDeviceStore implements DeviceStore {
   }
 }
 
+export class PgAuditStore implements AuditStore {
+  readonly chainId = "postgres:taintwall_audit";
+  /** Appends from this process run one at a time, so it never races itself. */
+  private queue: Promise<unknown> = Promise.resolve();
+  constructor(private readonly sql: SqlClient) {}
+
+  // Read the end, then insert at seq + 1 with "on conflict do nothing". If another server took that seq first, nothing
+  // is written and we read the new end and try again. Rows are never updated, so an entry's prev is always the hash
+  // of the row before it. One statement at a time, so this works through a pool (no transaction needed).
+  // prev comes from the stored entry JSON (what is verified), never from the `hash` and `at` columns, which are
+  // convenience copies for queries and are not checked.
+  append(seal: (prev: string | null, seq: number) => AuditEvent): Promise<AuditEvent> {
+    const run = this.queue.then(() => this.appendNow(seal));
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  private async appendNow(seal: (prev: string | null, seq: number) => AuditEvent): Promise<AuditEvent> {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const r = await this.sql.query(`select seq, entry from taintwall_audit order by seq desc limit 1`);
+      let prev: string | null = null, seq = 0;
+      if (r.rows[0]) {
+        const last = parseAuditLine(String(r.rows[0].entry));
+        if (!last || typeof last.hash !== "string" || last.seq !== Number(r.rows[0].seq)) throw new Error("taintwall: the last audit entry in taintwall_audit is damaged; fix it before adding more");
+        prev = last.hash; seq = last.seq + 1;
+      }
+      const e = seal(prev, seq);
+      const ins = await this.sql.query(`insert into taintwall_audit (seq, at, hash, entry) values ($1, $2, $3, $4) on conflict (seq) do nothing returning seq`,
+        [e.seq, e.at, e.hash, JSON.stringify(e)]);
+      if (ins.rows.length > 0) return e;
+      await new Promise((res) => setTimeout(res, Math.random() * Math.min(50, 2 ** attempt)));
+    }
+    throw new Error("taintwall: could not add to the audit chain (too many parallel writers)");
+  }
+
+  async list() {
+    const r = await this.sql.query(`select entry from taintwall_audit order by seq`);
+    return r.rows.map((x) => parseAuditLine(String(x.entry)));
+  }
+}
+
 export function postgresStores(sql: SqlClient): Stores {
-  return { approvals: new PgApprovalStore(sql), rate: new PgRateStore(sql), egress: new PgEgressStore(sql), kill: new PgKillStore(sql), devices: new PgDeviceStore(sql) };
+  return { approvals: new PgApprovalStore(sql), rate: new PgRateStore(sql), egress: new PgEgressStore(sql), kill: new PgKillStore(sql), devices: new PgDeviceStore(sql), audit: new PgAuditStore(sql) };
 }
