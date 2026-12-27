@@ -7,6 +7,9 @@ export type { PolicyConfig, ToolPolicy, LevelSpec } from "./policy.js";
 export { Approvals, MAX_SUMMARY, allOf, anyOf, hmacApprover, signAnswerHmac, signatureApprover, signAnswer, verifySignature, canonicalAnswer } from "./approvals.js";
 export type { Approver, ApprovalAnswer, ApprovalsOptions, DecideResult, RequestResult } from "./approvals.js";
 
+export { ALERT_DEFAULTS } from "./alerts.js";
+export type { Alert, AlertKind, AlertOptions, AlertRules, CountRule } from "./alerts.js";
+
 export { scoreInjection, injectionLabel, lookalikeSender, DEFAULT_BRANDS } from "./injection.js";
 export type { InjectionOptions } from "./injection.js";
 
