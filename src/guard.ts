@@ -6,7 +6,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { setMaxListeners } from "node:events";
 import { Approvals, type ApprovalAnswer, type ApprovalsOptions, type DecideResult } from "./approvals.js";
-import { sealAuditEvent, verifyAuditChain, type AuditChainResult } from "./audit-chain.js";
+import { sealAuditEvent, verifyAuditChain, type AuditChainResult, type AuditCheckpoint } from "./audit-chain.js";
 import { checkBudget, DEFAULT_LIMITS, emptyLedger, mergeLimits } from "./budget.js";
 import { DeviceRegistry } from "./devices.js";
 import { EgressLog } from "./egress.js";
@@ -62,9 +62,16 @@ export interface GuardOptions {
   auditArgs?: boolean;
   /** Tamper-evident audit log. Every audit event is added to one hash chain in `stores.audit` (seq, prev, hash) and
    *  then passed to `audit` (if set) with those fields. `true` keys the chain with a key derived from
-   *  `approvals.hashKey` (which must then be set, 16 bytes or more); or pass `{ key }`. Check it with
-   *  guard.verifyAudit() or verifyAuditChain(). Default off. */
-  auditChain?: boolean | { key: string | Buffer };
+   *  `approvals.hashKey` (which must then be set, 16 bytes or more); or pass `{ key }` (16 bytes or more). `chainId`
+   *  (default: the store's own id) is hashed into the first entry. Check it with guard.verifyAudit() or
+   *  verifyAuditChain(). Default off. */
+  auditChain?: boolean | { key?: string | Buffer; chainId?: string };
+  /** Called (later, never changing the decision) when an audit write fails. Default: console.error once per distinct
+   *  failure. */
+  onAuditError?: (err: unknown) => unknown;
+  /** Block calls when the audit write for them fails (code "audit_failed"), and refuse to run an approved call after
+   *  a failed write. Default false: auditing fails open, and calls go on. */
+  auditFailClosed?: boolean;
   /** Time zone for the egress log's days. Default "UTC". */
   egressTimeZone?: string;
   /** Stop waiting for a tool after this long, so a hung tool cannot hold its run forever. Default 2 minutes. A tool's
@@ -110,6 +117,9 @@ export class Guard {
   private readonly internal = new AsyncLocalStorage<true>();
   private killedLocal = false;
   private chainKey: string | Buffer | null = null;
+  private chainId = "taintwall";
+  private lastAuditFailed = false;
+  private readonly auditErrorsSeen = new Set<string>();
   private killCache: { at: number; value: boolean } | null = null;
 
   constructor(private opts: GuardOptions = {}) {
@@ -120,17 +130,25 @@ export class Guard {
     // the guard's, not the run's, and the egress guard lets it through.
     this.stores = { approvals: this.internalOnly(given.approvals), rate: this.internalOnly(given.rate), egress: this.internalOnly(given.egress), kill: this.internalOnly(given.kill), devices: this.internalOnly(given.devices) };
     if (given.audit) this.stores.audit = this.internalOnly(given.audit);
+    let write: ((e: AuditEvent) => Promise<void>) | null = null;
     if (opts.auditChain) {
       if (!this.stores.audit) throw new Error("taintwall: auditChain needs stores.audit");
       const chain = this.stores.audit, sink = opts.audit;
       // Seal into the chain first, then hand the sealed entry to the user's sink. The key is set below, once
       // approvals exist; no event can be written before the constructor ends.
-      this.opts = { ...opts, audit: { write: async (e) => {
-        const key = this.chainKey!;
-        const sealed = await chain.append((prev, seq) => sealAuditEvent(e, prev, seq, key));
+      write = async (e) => {
+        const key = this.chainKey!, chainId = this.chainId;
+        const sealed = await chain.append((prev, seq) => sealAuditEvent(e, prev, seq, key, chainId));
         if (sink) await this.internal.run(true, () => sink.write(sealed));
+      };
+    } else if (opts.audit) { const sink = opts.audit; write = async (e) => { await this.internal.run(true, () => sink.write(e)); }; }
+    if (write) {
+      const w = write;
+      // Every audit write (the guard's and the approvals') reports its failure, then throws on so the caller knows.
+      this.opts = { ...opts, audit: { write: async (e) => {
+        try { await w(e); this.lastAuditFailed = false; } catch (err) { this.lastAuditFailed = true; this.reportAuditError(err); throw err; }
       } } };
-    } else if (opts.audit) { const sink = opts.audit; this.opts = { ...opts, audit: { write: (e) => this.internal.run(true, () => sink.write(e)) } }; }
+    }
     const tools: Record<string, ToolPolicy> = { ...(opts.policy?.tools ?? {}) };
     const perTool: Record<string, Limit> = { ...(opts.rateLimits?.perTool ?? {}) };
     for (const d of opts.tools ?? []) {
@@ -143,9 +161,12 @@ export class Guard {
     this.rate = new RateLimiter(this.stores.rate, { ...(opts.rateLimits ?? {}), perTool }, this.now);
     this.approvals = new Approvals(this.stores.approvals, { ...(opts.approvals ?? {}), audit: this.opts.audit, now: this.now });
     if (opts.auditChain) {
-      const given = typeof opts.auditChain === "object" ? opts.auditChain.key : this.approvals.derivedKey("audit-chain");
-      if (!given || given.length === 0) throw new Error("taintwall: auditChain needs a key. Set approvals.hashKey (16 bytes or more) or pass auditChain: { key }.");
-      this.chainKey = given;
+      const o = typeof opts.auditChain === "object" ? opts.auditChain : {};
+      const key = o.key ?? this.approvals.derivedKey("audit-chain");
+      if (!key || key.length === 0) throw new Error("taintwall: auditChain needs a key. Set approvals.hashKey (16 bytes or more) or pass auditChain: { key }.");
+      if ((typeof key === "string" ? Buffer.byteLength(key) : key.length) < 16) throw new Error("taintwall: auditChain key must be at least 16 bytes");
+      this.chainKey = key;
+      this.chainId = o.chainId ?? given.audit?.chainId ?? "taintwall";
     }
     this.egress = new EgressLog(this.stores.egress, opts.egressTimeZone ?? "UTC", this.now);
     this.devices = new DeviceRegistry(this.stores.devices, { now: this.now });
@@ -238,11 +259,23 @@ export class Guard {
     return out;
   }
 
-  /** Checks the audit chain in stores.audit (needs auditChain on). Pass the `head` you saved earlier to also catch
-   *  entries cut from the end. */
-  async verifyAudit(opts: { head?: string } = {}): Promise<AuditChainResult> {
+  /** Checks the audit chain in stores.audit (needs auditChain on). On success it returns a `checkpoint`: save it
+   *  somewhere the store's writers can't change, and pass it back later to also catch entries cut from the end. */
+  async verifyAudit(opts: { checkpoint?: AuditCheckpoint } = {}): Promise<AuditChainResult> {
     if (!this.chainKey || !this.stores.audit) throw new Error("taintwall: verifyAudit needs the auditChain option");
-    return verifyAuditChain(await this.stores.audit.list(), this.chainKey, opts);
+    return verifyAuditChain(await this.stores.audit.list(), this.chainKey, { ...opts, chainId: this.chainId });
+  }
+
+  private reportAuditError(err: unknown): void {
+    const fn = this.opts.onAuditError;
+    if (fn) {
+      queueMicrotask(() => { try { Promise.resolve(fn(err)).catch(() => {}); } catch { /* a handler must not break a call */ } });
+      return;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    if (this.auditErrorsSeen.has(msg) || this.auditErrorsSeen.size >= 100) return;
+    this.auditErrorsSeen.add(msg);
+    console.error(`taintwall: an audit write failed (shown once per distinct error): ${msg}`);
   }
 
   /** @internal True inside the guard's own store and audit calls. */
@@ -278,13 +311,14 @@ export class Guard {
   /** @internal Creates (or reuses) an approval request for a call that is not a tool call (a network request seen by
    *  the egress guard), with the same rate limits, risk score and audit as a critical tool call. It does not count as
    *  a step of the run. */
-  async askApproval(run: Run, call: ToolCall, summary: string, reason: string): Promise<{ ok: true; approvalId: string; reused: boolean } | { ok: false; code: "rate_limit" | "approvals_full" | "policy"; reason: string }> {
+  async askApproval(run: Run, call: ToolCall, summary: string, reason: string): Promise<{ ok: true; approvalId: string; reused: boolean } | { ok: false; code: "rate_limit" | "approvals_full" | "policy" | "audit_failed"; reason: string }> {
     if (await this.isKilled()) return { ok: false, code: "policy", reason: "the kill switch is on" };
     const injection = run.taint.tainted && run.taint.outside.length ? scoreInjection(run.taint.outside, this.opts.injection) : null;
     const same = await this.approvals.findReusable(run, call);
     if (same) {
       await this.stores.approvals.mergeRisk(same.id, run.taint.tainted, injection);
-      await this.audit(run, { tool: call.tool, level: "critical", outcome: "needs_approval", reason, approvalId: same.id }, call.args);
+      const ok = await this.audit(run, { tool: call.tool, level: "critical", outcome: "needs_approval", reason, approvalId: same.id }, call.args);
+      if (this.auditBlocked(ok)) return { ok: false, code: "audit_failed", reason: "the audit log could not be written" };
       return { ok: true, approvalId: same.id, reused: true };
     }
     const limited = await this.rate.take(call.tool, "critical", run.requester);
@@ -292,7 +326,8 @@ export class Guard {
     let req: Awaited<ReturnType<Approvals["request"]>>;
     try { req = await this.approvals.request(run, call, "critical", summary, injection); } catch { return { ok: false, code: "policy", reason: "the approval request could not be saved; try again later" }; }
     if (!req.ok) { await this.audit(run, { tool: call.tool, outcome: "blocked", reason: `approvals_full: ${req.reason}` }, call.args); return { ok: false, code: "approvals_full", reason: req.reason }; }
-    await this.audit(run, { tool: call.tool, level: "critical", outcome: "needs_approval", reason, approvalId: req.id }, call.args);
+    const ok = await this.audit(run, { tool: call.tool, level: "critical", outcome: "needs_approval", reason, approvalId: req.id }, call.args);
+    if (this.auditBlocked(ok)) return { ok: false, code: "audit_failed", reason: "the audit log could not be written" };
     return { ok: true, approvalId: req.id, reused: req.reused };
   }
 
@@ -303,12 +338,19 @@ export class Guard {
 
   // ---------- the check ----------
 
-  private async audit(run: Run, e: Omit<AuditEvent, "at" | "runId" | "requester" | "agent">, args?: unknown) {
-    if (!this.opts.audit) return;
-    const ev: AuditEvent = { at: this.now(), runId: run.id, requester: run.requester, agent: run.agent, ...e };
-    if (this.opts.auditArgs && args !== undefined) ev.args = redactDeep(args);
-    try { await this.opts.audit.write(ev); } catch { /* auditing must not break a call */ }
+  /** Writes an audit event. Returns false if the write failed (already reported); it never throws. */
+  private async audit(run: Run, e: Omit<AuditEvent, "at" | "runId" | "requester" | "agent">, args?: unknown): Promise<boolean> {
+    if (!this.opts.audit) return true;
+    try {
+      const ev: AuditEvent = { at: this.now(), runId: run.id, requester: run.requester, agent: run.agent, ...e };
+      if (this.opts.auditArgs && args !== undefined) ev.args = redactDeep(args);
+      await this.opts.audit.write(ev);
+      return true;
+    } catch { return false; /* reported by the wrapper; fail open unless auditFailClosed */ }
   }
+
+  /** With auditFailClosed, a call whose audit write failed is blocked. */
+  private auditBlocked(ok: boolean): boolean { return !ok && this.opts.auditFailClosed === true; }
 
   async isKilled(): Promise<boolean> {
     if (this.killedLocal) return true;
@@ -353,7 +395,8 @@ export class Guard {
     if (level !== "critical") {
       const limited = await this.rate.take(call.tool, level, run.requester);
       if (limited) return this.block(run, call, "rate_limit", limited);
-      await this.audit(run, { tool: call.tool, level, outcome: "allowed" }, call.args);
+      const ok = await this.audit(run, { tool: call.tool, level, outcome: "allowed" }, call.args);
+      if (this.auditBlocked(ok)) return { action: "block", code: "audit_failed", reason: "the audit log could not be written" };
       return { action: "allow", level };
     }
 
@@ -362,7 +405,8 @@ export class Guard {
     const same = await this.approvals.findReusable(run, call);
     if (same) {
       await this.stores.approvals.mergeRisk(same.id, run.taint.tainted, injection);
-      await this.audit(run, { tool: call.tool, level, outcome: "needs_approval", reason, approvalId: same.id }, call.args);
+      const ok = await this.audit(run, { tool: call.tool, level, outcome: "needs_approval", reason, approvalId: same.id }, call.args);
+      if (this.auditBlocked(ok)) return { action: "block", code: "audit_failed", reason: "the audit log could not be written" };
       return { action: "approve", level: "critical", approvalId: same.id, reason, injection };
     }
     const limited = await this.rate.take(call.tool, "critical", run.requester);
@@ -377,7 +421,8 @@ export class Guard {
       return this.block(run, call, "policy", "the approval request could not be saved; try again later");
     }
     if (!req.ok) return this.block(run, call, "approvals_full", req.reason);
-    await this.audit(run, { tool: call.tool, level, outcome: "needs_approval", reason, approvalId: req.id }, call.args);
+    const ok = await this.audit(run, { tool: call.tool, level, outcome: "needs_approval", reason, approvalId: req.id }, call.args);
+    if (this.auditBlocked(ok)) return { action: "block", code: "audit_failed", reason: "the audit log could not be written" };
     return { action: "approve", level: "critical", approvalId: req.id, reason, injection };
   }
 
@@ -509,6 +554,7 @@ export class Guard {
       tool = rec.tool;
       const ex = (typeof executors === "function" ? executors(rec.tool) : Object.prototype.hasOwnProperty.call(executors, rec.tool) ? executors[rec.tool] : undefined) ?? this.defs.get(rec.tool)?.run ?? this.extraExecutors.get(rec.tool);
       if (!ex) throw new Error(`no executor for ${rec.tool}`);
+      if (this.opts.auditFailClosed && this.lastAuditFailed) throw new Error("the audit log could not be written");
       // The kill switch may have been pulled while the answer was being checked: never start after it.
       // Read the store directly (not the 1-second cache), so a kill pulled on another server is seen too.
       if (this.killedLocal || this.approvedCtrl.signal.aborted || (await this.stores.kill.isKilled().catch(() => true))) throw new ToolStoppedError(new Error("kill switch"));

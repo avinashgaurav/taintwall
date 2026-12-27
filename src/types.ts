@@ -17,7 +17,7 @@ export interface InjectionScore {
   reasons: string[];
 }
 
-export type BlockCode = "killed" | "budget" | "path" | "url" | "rate_limit" | "approvals_full" | "policy";
+export type BlockCode = "killed" | "budget" | "path" | "url" | "rate_limit" | "approvals_full" | "policy" | "audit_failed";
 
 /** What the guard decided for one tool call. */
 export type Decision =

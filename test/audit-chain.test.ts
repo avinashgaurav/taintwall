@@ -1,32 +1,33 @@
-import { describe, it, expect } from "vitest";
-import { mkdtempSync, appendFileSync } from "node:fs";
+import { describe, it, expect, vi } from "vitest";
+import { mkdtempSync, appendFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { createGuard, defineTool, memoryAudit } from "../src/guard.js";
-import { AUDIT_GENESIS, sealAuditEvent, verifyAuditChain } from "../src/audit-chain.js";
+import { auditGenesis, sealAuditEvent, verifyAuditChain, parseAuditLine } from "../src/audit-chain.js";
 import { MemoryAuditStore } from "../src/stores/memory.js";
 import { FileAuditStore } from "../src/stores/file.js";
-import { migrate, PgAuditStore } from "../src/stores/postgres.js";
-import { hmacApprover } from "../src/approvals.js";
+import { migrate, PgAuditStore, type SqlClient } from "../src/stores/postgres.js";
+import { hmacApprover, signAnswerHmac } from "../src/approvals.js";
 import type { AuditStore } from "../src/stores/types.js";
 import type { AuditEvent } from "../src/types.js";
 
 const KEY = "an-audit-chain-test-key-0123456789";
 const ev = (i: number): AuditEvent => ({ at: 1000 + i, runId: `r${i}`, requester: "u1", agent: "main", tool: `t${i}`, outcome: "allowed" });
+const seal = (i: number, chainId?: string) => (prev: string | null, seq: number) => sealAuditEvent(ev(i), prev, seq, KEY, chainId);
 
-async function fill(store: AuditStore, n: number) {
-  for (let i = 0; i < n; i++) await store.append((prev, seq) => sealAuditEvent(ev(i), prev, seq, KEY));
-  return store.list();
+async function fill(store: AuditStore, n: number): Promise<AuditEvent[]> {
+  for (let i = 0; i < n; i++) await store.append(seal(i));
+  return (await store.list()) as AuditEvent[];
 }
 
 describe("verifyAuditChain", () => {
-  it("a clean chain verifies, and the head is the last hash", async () => {
+  it("a clean chain verifies and returns a checkpoint", async () => {
     const list = await fill(new MemoryAuditStore(), 5);
-    expect(list[0]!.prev).toBe(AUDIT_GENESIS);
+    expect(list[0]!.prev).toBe(auditGenesis());
     expect(list.map((e) => e.seq)).toEqual([0, 1, 2, 3, 4]);
-    expect(verifyAuditChain(list, KEY)).toEqual({ ok: true, count: 5, head: list[4]!.hash });
-    expect(verifyAuditChain([], KEY)).toMatchObject({ ok: true, count: 0 });
+    expect(verifyAuditChain(list, KEY)).toEqual({ ok: true, count: 5, checkpoint: { seq: 4, hash: list[4]!.hash } });
+    expect(verifyAuditChain([], KEY)).toEqual({ ok: true, count: 0, checkpoint: null });
   });
 
   it("the wrong key fails", async () => {
@@ -63,54 +64,113 @@ describe("verifyAuditChain", () => {
     expect(verifyAuditChain([...list.slice(0, 4), list[1]!, list[4]!], KEY)).toEqual({ ok: false, index: 4, reason: "inserted" });
   });
 
-  it("entries cut from the end are found with a saved head", async () => {
-    const list = await fill(new MemoryAuditStore(), 5);
-    const head = list[4]!.hash!;
-    expect(verifyAuditChain(list, KEY, { head })).toMatchObject({ ok: true });
-    expect(verifyAuditChain(list.slice(0, 3), KEY)).toMatchObject({ ok: true });
-    expect(verifyAuditChain(list.slice(0, 3), KEY, { head })).toEqual({ ok: false, index: 3, reason: "truncated" });
+  it("checkpoint: still valid after the log grows; truncation and a changed entry are found", async () => {
+    const s = new MemoryAuditStore();
+    const early = verifyAuditChain(await fill(s, 3), KEY);
+    expect(early.ok).toBe(true);
+    const checkpoint = early.ok ? early.checkpoint! : { seq: 0, hash: "" };
+    for (let i = 3; i < 6; i++) await s.append(seal(i));
+    const list = (await s.list()) as AuditEvent[];
+    expect(verifyAuditChain(list, KEY, { checkpoint })).toMatchObject({ ok: true, count: 6 });
+    expect(verifyAuditChain(list.slice(0, 2), KEY, { checkpoint })).toEqual({ ok: false, index: 2, reason: "truncated" });
+    expect(verifyAuditChain(list, KEY, { checkpoint: { seq: 2, hash: "0".repeat(64) } })).toEqual({ ok: false, index: 2, reason: "changed" });
+  });
+
+  it("never throws: bad shapes, deep nesting, bad seq are unreadable", async () => {
+    const list = await fill(new MemoryAuditStore(), 2);
+    for (const bad of [null, [], "text", 7]) expect(verifyAuditChain([list[0]!, bad], KEY)).toEqual({ ok: false, index: 1, reason: "unreadable" });
+    let deep: unknown = 1;
+    for (let i = 0; i < 100_000; i++) deep = [deep];
+    expect(verifyAuditChain([{ ...list[0]!, args: deep }], KEY)).toEqual({ ok: false, index: 0, reason: "unreadable" });
+    for (const seq of [NaN, 1.5, -1, "0"]) expect(verifyAuditChain([{ ...list[0]!, seq } as unknown], KEY)).toEqual({ ok: false, index: 0, reason: "unreadable" });
+    const cyc: Record<string, unknown> = { ...list[0]! };
+    cyc.args = cyc;
+    expect(verifyAuditChain([cyc], KEY)).toEqual({ ok: false, index: 0, reason: "unreadable" });
+    expect(parseAuditLine("[".repeat(100_000))).toBeNull();
+  });
+
+  it("the chain id is bound into the first entry", async () => {
+    const s = new MemoryAuditStore();
+    await s.append(seal(0, "logs-a"));
+    const list = await s.list();
+    expect(verifyAuditChain(list, KEY, { chainId: "logs-a" })).toMatchObject({ ok: true });
+    expect(verifyAuditChain(list, KEY, { chainId: "logs-b" })).toEqual({ ok: false, index: 0, reason: "deleted" });
+  });
+});
+
+describe("sealing odd values", () => {
+  it("BigInt, NaN, Infinity, cycles and class instances do not drop the event", async () => {
+    const args: Record<string, unknown> = { big: 10n, nan: NaN, inf: Infinity, when: new Date(0), m: new Map([[1, 2]]) };
+    args.self = args;
+    const s = new MemoryAuditStore();
+    await s.append((prev, seq) => sealAuditEvent({ ...ev(0), args }, prev, seq, KEY));
+    const [e] = await s.list();
+    expect(e!.args).toEqual({ big: "10", nan: null, inf: null, when: "1970-01-01T00:00:00.000Z", m: {}, self: "[cycle]" });
+    expect(verifyAuditChain([e], KEY)).toMatchObject({ ok: true });
   });
 });
 
 describe("parallel writers keep one chain", () => {
   it("memory store", async () => {
     const s = new MemoryAuditStore();
-    await Promise.all(Array.from({ length: 50 }, (_, i) => s.append((prev, seq) => sealAuditEvent(ev(i), prev, seq, KEY))));
+    await Promise.all(Array.from({ length: 50 }, (_, i) => s.append(seal(i, s.chainId))));
     const list = await s.list();
     expect(list.length).toBe(50);
-    expect(verifyAuditChain(list, KEY)).toMatchObject({ ok: true, count: 50 });
+    expect(verifyAuditChain(list, KEY, { chainId: s.chainId })).toMatchObject({ ok: true, count: 50 });
   });
 
   it("file store, two instances on one folder", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tw-audit-"));
     const a = new FileAuditStore(dir), b = new FileAuditStore(dir);
-    await Promise.all(Array.from({ length: 40 }, (_, i) => (i % 2 ? a : b).append((prev, seq) => sealAuditEvent(ev(i), prev, seq, KEY))));
+    await Promise.all(Array.from({ length: 40 }, (_, i) => (i % 2 ? a : b).append(seal(i))));
     const list = await a.list();
     expect(list.length).toBe(40);
     expect(verifyAuditChain(list, KEY)).toMatchObject({ ok: true, count: 40 });
   });
 
-  it("file store: a damaged line is pointed at", async () => {
+  it("file store: multi-byte text across the read chunk boundary is read back whole", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-audit-"));
+    const s = new FileAuditStore(dir);
+    for (let i = 0; i < 3; i++) await s.append((prev, seq) => sealAuditEvent({ ...ev(i), reason: "नमस्ते ".repeat(12_000) }, prev, seq, KEY));
+    const list = await s.list();
+    expect(verifyAuditChain(list, KEY)).toMatchObject({ ok: true, count: 3 });
+    expect(readFileSync(join(dir, "audit.jsonl"), "utf8").split("\n").length).toBe(4);
+  });
+
+  it("file store: a damaged line is pointed at, and appending refuses", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tw-audit-"));
     const s = new FileAuditStore(dir);
     await fill(s, 2);
     appendFileSync(join(dir, "audit.jsonl"), "not json\n");
-    expect(verifyAuditChain(await s.list(), KEY)).toEqual({ ok: false, index: 2, reason: "changed" });
-    await expect(s.append((prev, seq) => sealAuditEvent(ev(9), prev, seq, KEY))).rejects.toThrow(/damaged/);
+    expect(verifyAuditChain(await s.list(), KEY)).toEqual({ ok: false, index: 2, reason: "unreadable" });
+    await expect(s.append(seal(9))).rejects.toThrow(/damaged/);
   });
 
   it("postgres store (PGlite)", async () => {
     const db = new PGlite();
     await migrate(db);
     const s = new PgAuditStore(db);
-    await Promise.all(Array.from({ length: 30 }, (_, i) => s.append((prev, seq) => sealAuditEvent(ev(i), prev, seq, KEY))));
+    await Promise.all(Array.from({ length: 30 }, (_, i) => s.append(seal(i))));
     const list = await s.list();
     expect(list.length).toBe(30);
     expect(verifyAuditChain(list, KEY)).toMatchObject({ ok: true, count: 30 });
     await db.query(`update taintwall_audit set entry = replace(entry, '"outcome":"allowed"', '"outcome":"blocked"') where seq = 7`);
     expect(verifyAuditChain(await s.list(), KEY)).toEqual({ ok: false, index: 7, reason: "changed" });
     await db.query(`delete from taintwall_audit where seq = 12`);
-    expect(verifyAuditChain((await s.list()).filter((e) => e.seq !== 7), KEY)).toMatchObject({ ok: false, reason: "deleted" });
+    expect(verifyAuditChain((await s.list()).filter((e) => e?.seq !== 7), KEY)).toMatchObject({ ok: false, reason: "deleted" });
+  });
+
+  it("postgres: one process never races itself (no conflict retries), and prev comes from the entry, not the column", async () => {
+    const db = new PGlite();
+    await migrate(db);
+    let conflicts = 0;
+    const sql: SqlClient = { query: async (t, p) => { const r = await db.query(t, p); if (/^insert into taintwall_audit/.test(t) && r.rows.length === 0) conflicts++; return r as { rows: any[] }; } };
+    const s = new PgAuditStore(sql);
+    await Promise.all(Array.from({ length: 20 }, (_, i) => s.append(seal(i))));
+    expect(conflicts).toBe(0);
+    await db.query(`update taintwall_audit set hash = 'bogus' where seq = 19`);
+    await s.append(seal(20));
+    expect(verifyAuditChain(await s.list(), KEY)).toMatchObject({ ok: true, count: 21 });
   });
 });
 
@@ -135,16 +195,66 @@ describe("guard auditChain option", () => {
     const res = await g.verifyAudit();
     expect(res).toMatchObject({ ok: true, count: sink.events.length });
     expect(await g.stores.audit!.list()).toEqual(sink.events);
-    expect(await g.verifyAudit({ head: res.ok ? res.head : "" })).toMatchObject({ ok: true });
+    await g.run(run, "lookup", { q: 3 });
+    expect(await g.verifyAudit({ checkpoint: res.ok ? res.checkpoint! : undefined })).toMatchObject({ ok: true });
   });
 
-  it("works without a sink, and with an explicit key", async () => {
+  it("uses the store's chain id by default, or the one given", async () => {
     const g = createGuard({ tools, auditChain: { key: KEY } });
     await g.run(g.startRun({ requester: "u1", agent: "main" }), "lookup", {});
-    expect(verifyAuditChain(await g.stores.audit!.list(), KEY)).toMatchObject({ ok: true });
+    const list = await g.stores.audit!.list();
+    expect(verifyAuditChain(list, KEY, { chainId: "memory" })).toMatchObject({ ok: true });
+    const g2 = createGuard({ tools, auditChain: { key: KEY, chainId: "prod-eu" } });
+    await g2.run(g2.startRun({ requester: "u1", agent: "main" }), "lookup", {});
+    expect(verifyAuditChain(await g2.stores.audit!.list(), KEY, { chainId: "prod-eu" })).toMatchObject({ ok: true });
+    expect(await g2.verifyAudit()).toMatchObject({ ok: true });
   });
 
-  it("refuses to start without a key", () => {
+  it("refuses to start without a key, or with a short one", () => {
     expect(() => createGuard({ tools, auditChain: true })).toThrow(/needs a key/);
+    expect(() => createGuard({ tools, auditChain: { key: "short" } })).toThrow(/16 bytes/);
+  });
+
+  it("a failed audit write is reported (once per error by default) and fails open", async () => {
+    const broken: AuditStore = { append: async () => { throw new Error("disk full"); }, list: async () => [] };
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const g = createGuard({ tools, stores: { audit: broken }, auditChain: { key: KEY } });
+      const run = g.startRun({ requester: "u1", agent: "main" });
+      expect((await g.run(run, "lookup", {})).status).toBe("ok");
+      expect((await g.run(run, "lookup", {})).status).toBe("ok");
+      expect(err).toHaveBeenCalledTimes(1);
+      expect(String(err.mock.calls[0]![0])).toMatch(/disk full/);
+    } finally { err.mockRestore(); }
+
+    const seen: unknown[] = [];
+    const g = createGuard({ tools, stores: { audit: broken }, auditChain: { key: KEY }, onAuditError: (e) => { seen.push(e); throw new Error("handler broke"); } });
+    expect((await g.run(g.startRun({ requester: "u1", agent: "main" }), "lookup", {})).status).toBe("ok");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(seen.length).toBeGreaterThanOrEqual(1);
+    expect(seen.every((e) => (e as Error).message === "disk full")).toBe(true);
+  });
+
+  it("auditFailClosed blocks calls and approved runs when the write fails", async () => {
+    let fail = false;
+    const inner = new MemoryAuditStore();
+    const flaky: AuditStore = { chainId: "memory", append: (s) => (fail ? Promise.reject(new Error("db down")) : inner.append(s)), list: () => inner.list() };
+    const ran: string[] = [];
+    const g = createGuard({
+      tools: [defineTool({ name: "lookup", level: "read", run: async () => "ok" }), defineTool({ name: "send", level: "critical", run: async () => { ran.push("send"); return "sent"; } })],
+      stores: { audit: flaky }, auditChain: { key: KEY }, auditFailClosed: true, onAuditError: () => {},
+      approvals: { approver: hmacApprover(KEY) },
+    });
+    const run = g.startRun({ requester: "u1", agent: "main" });
+    expect((await g.run(run, "lookup", {})).status).toBe("ok");
+    const pending = await g.run(run, "send", { to: "a" });
+    expect(pending.status).toBe("needs_approval");
+    fail = true;
+    expect(await g.run(run, "lookup", {})).toMatchObject({ status: "blocked", code: "audit_failed" });
+    const [p] = await g.pending();
+    const a = { approvalId: p!.id, callHash: p!.callHash, approve: true, approver: "avi", at: Date.now() };
+    const r = await g.decide({ ...a, proof: signAnswerHmac(a, KEY) });
+    expect(r).toMatchObject({ status: "failed" });
+    expect(ran).toEqual([]);
   });
 });

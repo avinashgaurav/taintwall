@@ -30,8 +30,8 @@ export type { SealerOptions } from "./sealer.js";
 export { DeviceRegistry, DeviceAuthError, deviceApprover, canonicalRequest } from "./devices.js";
 export type { SignedRequest } from "./devices.js";
 
-export { verifyAuditChain, sealAuditEvent, auditEntryHash, AUDIT_GENESIS } from "./audit-chain.js";
-export type { AuditChainResult } from "./audit-chain.js";
+export { verifyAuditChain, sealAuditEvent, auditEntryHash, auditGenesis, toPlainJson, AUDIT_MAX_DEPTH } from "./audit-chain.js";
+export type { AuditChainResult, AuditChainReason, AuditCheckpoint, VerifyAuditOptions } from "./audit-chain.js";
 
 export { memoryStores, MemoryAuditStore } from "./stores/memory.js";
 export { FileAuditStore } from "./stores/file.js";

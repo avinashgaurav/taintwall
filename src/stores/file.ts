@@ -14,7 +14,7 @@ import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdir
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import type { ApprovalAnswer } from "../approvals.js";
-import { AUDIT_GENESIS } from "../audit-chain.js";
+import { parseAuditLine } from "../audit-chain.js";
 import type { AuditEvent } from "../types.js";
 import type { ApprovalRecord, ApprovalStatus, ApprovalStore, AuditStore } from "./types.js";
 
@@ -331,12 +331,14 @@ export class FileApprovalStore implements ApprovalStore {
  *  folder never fork the chain. Only the end of the file is read on append. */
 export class FileAuditStore implements AuditStore {
   readonly path: string;
+  readonly chainId: string;
   private readonly lockPath: string;
 
   constructor(readonly dir: string) {
     ensurePrivateDir(dir);
     this.path = join(dir, "audit.jsonl");
     this.lockPath = join(dir, "audit.lock");
+    this.chainId = `file:${this.path}`;
   }
 
   private open(flags: string): number | null {
@@ -350,33 +352,42 @@ export class FileAuditStore implements AuditStore {
     } catch (e) { closeSync(fd); throw e; }
   }
 
-  /** The last entry, read backwards from the end of the file. */
+  /** The last entry, read backwards from the end of the file in chunks (decoded once, so no character is split). */
   private last(fd: number): AuditEvent | null {
     const size = fstatSync(fd).size;
     if (size === 0) return null;
-    let text = "";
+    const chunks: Buffer[] = [];
+    let total = 0;
     for (let end = size; end > 0;) {
       const start = Math.max(0, end - 65536);
       const buf = Buffer.alloc(end - start);
       readSync(fd, buf, 0, buf.length, start);
-      text = buf.toString("utf8") + text;
+      chunks.unshift(buf);
+      total += buf.length;
       end = start;
-      const body = text.endsWith("\n") ? text.slice(0, -1) : text;
-      if (body.includes("\n") || end === 0) {
-        if (!text.endsWith("\n")) throw new Error(`taintwall: ${this.path} ends in a half-written line; fix it before adding more`);
-        try { return JSON.parse(body.slice(body.lastIndexOf("\n") + 1)) as AuditEvent; } catch { throw new Error(`taintwall: ${this.path} is damaged; fix it before adding more`); }
+      // 0x0a never appears inside a UTF-8 multi-byte character, so searching the bytes is safe.
+      const nl = buf.indexOf(0x0a);
+      const onlyTrailing = nl === buf.length - 1 && total === buf.length;
+      if ((nl !== -1 && !onlyTrailing) || end === 0) {
+        const all = Buffer.concat(chunks);
+        if (all[all.length - 1] !== 0x0a) throw new Error(`taintwall: ${this.path} ends in a half-written line; fix it before adding more`);
+        const body = all.subarray(0, all.length - 1);
+        const e = parseAuditLine(body.subarray(body.lastIndexOf(0x0a) + 1).toString("utf8"));
+        if (!e || typeof e.hash !== "string" || !Number.isSafeInteger(e.seq)) throw new Error(`taintwall: ${this.path} is damaged; fix it before adding more`);
+        return e;
       }
     }
     return null;
   }
 
-  async append(seal: (prev: string, seq: number) => AuditEvent): Promise<AuditEvent> {
+  async append(seal: (prev: string | null, seq: number) => AuditEvent): Promise<AuditEvent> {
     return withFileLock(this.lockPath, () => {
       const fd = this.open("a+")!;
       try {
         const last = this.last(fd);
-        const e = seal(last?.hash ?? AUDIT_GENESIS, last ? (last.seq ?? -1) + 1 : 0);
-        writeSync(fd, `${JSON.stringify(e)}\n`);
+        const e = seal(last ? last.hash! : null, last ? last.seq! + 1 : 0);
+        const bytes = Buffer.from(`${JSON.stringify(e)}\n`, "utf8");
+        for (let off = 0; off < bytes.length;) off += writeSync(fd, bytes, off, bytes.length - off);
         fsyncSync(fd);
         return clone(e);
       } finally {
@@ -385,14 +396,11 @@ export class FileAuditStore implements AuditStore {
     });
   }
 
-  async list(): Promise<AuditEvent[]> {
+  async list(): Promise<(AuditEvent | null)[]> {
     const fd = this.open("r");
     if (fd === null) return [];
     let text: string;
     try { text = readFileSync(fd, "utf8"); } finally { closeSync(fd); }
-    return text.split("\n").filter((l) => l.length > 0).map((l) => {
-      // A line that is not JSON stays in place without a hash, so verifyAuditChain points at it.
-      try { return JSON.parse(l) as AuditEvent; } catch { return { at: 0, runId: "", requester: "", agent: "", tool: "", outcome: "unknown", reason: "unreadable line" } as AuditEvent; }
-    });
+    return text.split("\n").filter((l) => l.length > 0).map(parseAuditLine);
   }
 }

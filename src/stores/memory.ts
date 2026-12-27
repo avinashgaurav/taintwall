@@ -1,6 +1,5 @@
 // In-memory stores. Good for tests, scripts and a single long-running process. Everything is lost on restart, and two
 // server instances do not share it: use postgresStores() for that.
-import { AUDIT_GENESIS } from "../audit-chain.js";
 import type { AuditEvent } from "../types.js";
 import type { ApprovalRecord, ApprovalStatus, ApprovalStore, AuditStore, DeviceRecord, DeviceStore, EgressStore, KillStore, RateStore, Stores } from "./types.js";
 
@@ -121,11 +120,12 @@ export class MemoryDeviceStore implements DeviceStore {
 }
 
 export class MemoryAuditStore implements AuditStore {
+  readonly chainId = "memory";
   private entries: AuditEvent[] = [];
   // No await between reading the end and pushing: JavaScript runs this in one step, so parallel calls never fork.
-  async append(seal: (prev: string, seq: number) => AuditEvent) {
+  async append(seal: (prev: string | null, seq: number) => AuditEvent) {
     const last = this.entries[this.entries.length - 1];
-    const e = clone(seal(last?.hash ?? AUDIT_GENESIS, this.entries.length));
+    const e = clone(seal(last?.hash ?? null, this.entries.length));
     this.entries.push(e);
     return clone(e);
   }
