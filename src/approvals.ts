@@ -151,6 +151,9 @@ export interface ApprovalsOptions {
   /** Only for local development: accept answers without checking a proof. Refused when NODE_ENV is "production". */
   allowUnverified?: boolean;
   audit?: AuditSink;
+  /** Do not run an approved call if its "approved" audit entry could not be written (set by the guard's
+   *  auditFailClosed). Default false. */
+  auditFailClosed?: boolean;
   now?: () => number;
 }
 
@@ -179,8 +182,9 @@ export class Approvals {
     if (opts.allowUnverified && process.env.NODE_ENV === "production") throw new Error("taintwall: allowUnverified cannot be used when NODE_ENV is production");
   }
 
-  private async log(e: Parameters<AuditSink["write"]>[0]) {
-    try { await this.opts.audit?.write(e); } catch { /* auditing must not break a decision */ }
+  /** Returns false if the write failed. Never throws: auditing must not break a decision. */
+  private async log(e: Parameters<AuditSink["write"]>[0]): Promise<boolean> {
+    try { await this.opts.audit?.write(e); return true; } catch { return false; }
   }
 
   /** A key derived (HKDF-SHA256) from `hashKey` for another purpose named by `label`, or null without a hashKey. The
@@ -270,7 +274,14 @@ export class Approvals {
       await this.log({ ...base, outcome: "denied", reason: `denied by ${answer.approver}` });
       return { ok: true, status: "denied" };
     }
-    await this.log({ ...base, outcome: "approved", reason: `approved by ${answer.approver}` });
+    const logged = await this.log({ ...base, outcome: "approved", reason: `approved by ${answer.approver}` });
+    if (!logged && this.opts.auditFailClosed) {
+      // This call's own audit entry failed: it never starts, so "failed" (not "unknown") is true.
+      const error = "the audit log could not be written; nothing was run";
+      await this.store.transition(moved.id, ["running"], "failed", { error }).catch(() => null);
+      await this.log({ ...base, at: this.now(), outcome: "failed", reason: error });
+      return { ok: false, status: "failed", error };
+    }
     let result: unknown;
     try {
       result = await execute(moved);

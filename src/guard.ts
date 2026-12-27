@@ -49,7 +49,7 @@ export interface GuardOptions {
   tools?: ToolDef[];
   /** Where state lives. Default: in memory. */
   stores?: Partial<Stores>;
-  approvals?: Omit<ApprovalsOptions, "audit" | "now">;
+  approvals?: Omit<ApprovalsOptions, "audit" | "now" | "auditFailClosed">;
   rateLimits?: RateLimitConfig;
   /** Limits for every run, on top of the defaults (50 steps, depth 3, 20 hops, 30 minutes, 2M tokens). */
   budget?: BudgetLimits;
@@ -69,8 +69,8 @@ export interface GuardOptions {
   /** Called (later, never changing the decision) when an audit write fails. Default: console.error once per distinct
    *  failure. */
   onAuditError?: (err: unknown) => unknown;
-  /** Block calls when the audit write for them fails (code "audit_failed"), and refuse to run an approved call after
-   *  a failed write. Default false: auditing fails open, and calls go on. */
+  /** Block a call when its own audit write fails (code "audit_failed"), and do not run an approved call when its
+   *  "approved" entry cannot be written. Default false: auditing fails open, and calls go on. */
   auditFailClosed?: boolean;
   /** Time zone for the egress log's days. Default "UTC". */
   egressTimeZone?: string;
@@ -118,7 +118,6 @@ export class Guard {
   private killedLocal = false;
   private chainKey: string | Buffer | null = null;
   private chainId = "taintwall";
-  private lastAuditFailed = false;
   private readonly auditErrorsSeen = new Set<string>();
   private killCache: { at: number; value: boolean } | null = null;
 
@@ -146,7 +145,7 @@ export class Guard {
       const w = write;
       // Every audit write (the guard's and the approvals') reports its failure, then throws on so the caller knows.
       this.opts = { ...opts, audit: { write: async (e) => {
-        try { await w(e); this.lastAuditFailed = false; } catch (err) { this.lastAuditFailed = true; this.reportAuditError(err); throw err; }
+        try { await w(e); } catch (err) { this.reportAuditError(err); throw err; }
       } } };
     }
     const tools: Record<string, ToolPolicy> = { ...(opts.policy?.tools ?? {}) };
@@ -159,7 +158,7 @@ export class Guard {
     }
     this.policy = new Policy({ ...(opts.policy ?? {}), tools });
     this.rate = new RateLimiter(this.stores.rate, { ...(opts.rateLimits ?? {}), perTool }, this.now);
-    this.approvals = new Approvals(this.stores.approvals, { ...(opts.approvals ?? {}), audit: this.opts.audit, now: this.now });
+    this.approvals = new Approvals(this.stores.approvals, { ...(opts.approvals ?? {}), audit: this.opts.audit, auditFailClosed: opts.auditFailClosed === true, now: this.now });
     if (opts.auditChain) {
       const o = typeof opts.auditChain === "object" ? opts.auditChain : {};
       const key = o.key ?? this.approvals.derivedKey("audit-chain");
@@ -554,7 +553,6 @@ export class Guard {
       tool = rec.tool;
       const ex = (typeof executors === "function" ? executors(rec.tool) : Object.prototype.hasOwnProperty.call(executors, rec.tool) ? executors[rec.tool] : undefined) ?? this.defs.get(rec.tool)?.run ?? this.extraExecutors.get(rec.tool);
       if (!ex) throw new Error(`no executor for ${rec.tool}`);
-      if (this.opts.auditFailClosed && this.lastAuditFailed) throw new Error("the audit log could not be written");
       // The kill switch may have been pulled while the answer was being checked: never start after it.
       // Read the store directly (not the 1-second cache), so a kill pulled on another server is seen too.
       if (this.killedLocal || this.approvedCtrl.signal.aborted || (await this.stores.kill.isKilled().catch(() => true))) throw new ToolStoppedError(new Error("kill switch"));

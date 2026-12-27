@@ -1,12 +1,14 @@
 import { describe, it, expect, vi } from "vitest";
 import { mkdtempSync, appendFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { createGuard, defineTool, memoryAudit } from "../src/guard.js";
 import { auditGenesis, sealAuditEvent, verifyAuditChain, parseAuditLine } from "../src/audit-chain.js";
 import { MemoryAuditStore } from "../src/stores/memory.js";
-import { FileAuditStore } from "../src/stores/file.js";
+import { FileAuditStore, fsOps } from "../src/stores/file.js";
+
+const absolute = (p: string) => resolve(p);
 import { migrate, PgAuditStore, type SqlClient } from "../src/stores/postgres.js";
 import { hmacApprover, signAnswerHmac } from "../src/approvals.js";
 import type { AuditStore } from "../src/stores/types.js";
@@ -94,7 +96,7 @@ describe("verifyAuditChain", () => {
     await s.append(seal(0, "logs-a"));
     const list = await s.list();
     expect(verifyAuditChain(list, KEY, { chainId: "logs-a" })).toMatchObject({ ok: true });
-    expect(verifyAuditChain(list, KEY, { chainId: "logs-b" })).toEqual({ ok: false, index: 0, reason: "deleted" });
+    expect(verifyAuditChain(list, KEY, { chainId: "logs-b" })).toEqual({ ok: false, index: 0, reason: "genesis_mismatch" });
   });
 });
 
@@ -105,8 +107,24 @@ describe("sealing odd values", () => {
     const s = new MemoryAuditStore();
     await s.append((prev, seq) => sealAuditEvent({ ...ev(0), args }, prev, seq, KEY));
     const [e] = await s.list();
-    expect(e!.args).toEqual({ big: "10", nan: null, inf: null, when: "1970-01-01T00:00:00.000Z", m: {}, self: "[cycle]" });
+    expect(e!.args).toEqual({ big: "10", nan: null, inf: null, when: "1970-01-01T00:00:00.000Z", m: [[1, 2]], self: "[cycle]" });
     expect(verifyAuditChain([e], KEY)).toMatchObject({ ok: true });
+  });
+});
+
+describe("sealing special keys", () => {
+  it("__proto__, constructor and prototype stay plain keys and verify", async () => {
+    const args = JSON.parse('{"__proto__":{"a":1},"constructor":{"b":2},"prototype":3}');
+    const s = new MemoryAuditStore();
+    await s.append((prev, seq) => sealAuditEvent({ ...ev(0), args }, prev, seq, KEY));
+    const [e] = await s.list();
+    expect(Object.keys(e!.args as object).sort()).toEqual(["__proto__", "constructor", "prototype"]);
+    expect(({} as Record<string, unknown>).a).toBeUndefined();
+    expect(verifyAuditChain([e], KEY)).toMatchObject({ ok: true });
+    const line = JSON.parse(JSON.stringify(e));
+    expect(verifyAuditChain([line], KEY)).toMatchObject({ ok: true });
+    expect(() => sealAuditEvent({ at: 1, args: JSON.parse('{"__proto__":{"a":1}}') } as AuditEvent, null, 0, KEY)).not.toThrow();
+    expect(sealAuditEvent({ ...ev(0), args: { s: new Set([1, 2]) } }, null, 0, KEY).args).toEqual({ s: [1, 2] });
   });
 });
 
@@ -135,6 +153,23 @@ describe("parallel writers keep one chain", () => {
     const list = await s.list();
     expect(verifyAuditChain(list, KEY)).toMatchObject({ ok: true, count: 3 });
     expect(readFileSync(join(dir, "audit.jsonl"), "utf8").split("\n").length).toBe(4);
+  });
+
+  it("file store: default chain id uses the absolute path", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-audit-"));
+    const rel = relative(process.cwd(), dir);
+    expect(new FileAuditStore(rel).chainId).toBe(`file:${join(absolute(dir), "audit.jsonl")}`);
+  });
+
+  it("file store: a write that fails part way is cut back, so the log keeps working", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tw-audit-"));
+    const s = new FileAuditStore(dir);
+    await fill(s, 2);
+    const real = fsOps.writeSync;
+    fsOps.writeSync = (fd, buf, off, len) => { real(fd, buf, off, Math.min(len, 10)); throw Object.assign(new Error("no space"), { code: "ENOSPC" }); };
+    try { await expect(s.append(seal(2))).rejects.toThrow(/no space/); } finally { fsOps.writeSync = real; }
+    await s.append(seal(2));
+    expect(verifyAuditChain(await s.list(), KEY)).toMatchObject({ ok: true, count: 3 });
   });
 
   it("file store: a damaged line is pointed at, and appending refuses", async () => {
@@ -233,6 +268,28 @@ describe("guard auditChain option", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(seen.length).toBeGreaterThanOrEqual(1);
     expect(seen.every((e) => (e as Error).message === "disk full")).toBe(true);
+  });
+
+  it("auditFailClosed: one passing failure does not block later calls or approvals", async () => {
+    let failNext = 0;
+    const inner = new MemoryAuditStore();
+    const flaky: AuditStore = { chainId: "memory", append: (s) => (failNext-- > 0 ? Promise.reject(new Error("blip")) : inner.append(s)), list: () => inner.list() };
+    const ran: string[] = [];
+    const g = createGuard({
+      tools: [defineTool({ name: "lookup", level: "read", run: async () => "ok" }), defineTool({ name: "send", level: "critical", run: async () => { ran.push("send"); return "sent"; } })],
+      stores: { audit: flaky }, auditChain: { key: KEY }, auditFailClosed: true, onAuditError: () => {},
+      approvals: { approver: hmacApprover(KEY) },
+    });
+    const run = g.startRun({ requester: "u1", agent: "main" });
+    expect((await g.run(run, "send", { to: "a" })).status).toBe("needs_approval");
+    failNext = 1;
+    expect(await g.run(run, "lookup", {})).toMatchObject({ status: "blocked", code: "audit_failed" });
+    // The next write works: the approved call runs.
+    const [p] = await g.pending();
+    const a = { approvalId: p!.id, callHash: p!.callHash, approve: true, approver: "avi", at: Date.now() };
+    expect(await g.decide({ ...a, proof: signAnswerHmac(a, KEY) })).toMatchObject({ ok: true, status: "executed" });
+    expect(ran).toEqual(["send"]);
+    expect((await g.run(run, "lookup", {})).status).toBe("ok");
   });
 
   it("auditFailClosed blocks calls and approved runs when the write fails", async () => {

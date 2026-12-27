@@ -6,11 +6,12 @@
   and `hash` (HMAC-SHA256, keyed from `approvals.hashKey` or `auditChain: { key }`, 16 bytes or more), kept in one
   chain per store. A chain id is hashed into the first entry.
 - `guard.verifyAudit()` and `verifyAuditChain(entries, key)` never throw. They return `{ ok: true, checkpoint }` or
-  the first bad index with a reason: changed, deleted, reordered, inserted, unreadable, or truncated (with a saved
-  checkpoint).
+  the first bad index with a reason: changed, deleted, reordered, inserted, unreadable, genesis_mismatch (wrong
+  chain id), or truncated (with a saved checkpoint).
 - New `onAuditError` option: audit write failures are no longer silent (default `console.error`, once per distinct
   error). New `auditFailClosed` option blocks calls (code `audit_failed`) when the audit write fails. Default stays
-  fail open. `BlockCode` gains `audit_failed`.
+  fail open. `BlockCode` gains `audit_failed`: a `switch` over `BlockCode` that must cover every case needs a branch
+  for it.
 - New `AuditStore` (optional in `Stores`): memory, `FileAuditStore` (lock file) and Postgres (one append at a time
   per process, unique `seq` and retry across servers). Safe with many parallel writers.
 - Postgres: new `taintwall_audit` table. Run `migrate(sql)` again; nothing else changes. No new dependencies.

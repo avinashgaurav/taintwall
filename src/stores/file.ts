@@ -10,8 +10,8 @@
 //
 // Once a request is finished (executed, denied, expired, failed, unknown) its arguments, result and card text are
 // removed from the file. Only waiting and running requests keep their exact arguments, because those are what run.
-import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync, chmodSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, existsSync, fstatSync, ftruncateSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync, chmodSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import type { ApprovalAnswer } from "../approvals.js";
 import { parseAuditLine } from "../audit-chain.js";
@@ -326,6 +326,9 @@ export class FileApprovalStore implements ApprovalStore {
   }
 }
 
+/** @internal File calls the audit store makes, so tests can fail a write part way through. */
+export const fsOps = { writeSync: (fd: number, buf: Buffer, off: number, len: number): number => writeSync(fd, buf, off, len) };
+
 /** An audit chain in a file: one JSON entry per line (`audit.jsonl`, 0600, in a 0700 folder). Each append takes the
  *  folder's audit lock, reads the last line for its hash and seq, and appends one line, so processes sharing the
  *  folder never fork the chain. Only the end of the file is read on append. */
@@ -338,7 +341,7 @@ export class FileAuditStore implements AuditStore {
     ensurePrivateDir(dir);
     this.path = join(dir, "audit.jsonl");
     this.lockPath = join(dir, "audit.lock");
-    this.chainId = `file:${this.path}`;
+    this.chainId = `file:${resolve(this.path)}`;
   }
 
   private open(flags: string): number | null {
@@ -387,8 +390,15 @@ export class FileAuditStore implements AuditStore {
         const last = this.last(fd);
         const e = seal(last ? last.hash! : null, last ? last.seq! + 1 : 0);
         const bytes = Buffer.from(`${JSON.stringify(e)}\n`, "utf8");
-        for (let off = 0; off < bytes.length;) off += writeSync(fd, bytes, off, bytes.length - off);
-        fsyncSync(fd);
+        const before = fstatSync(fd).size;
+        try {
+          for (let off = 0; off < bytes.length;) off += fsOps.writeSync(fd, bytes, off, bytes.length - off);
+          fsyncSync(fd);
+        } catch (err) {
+          // A disk-full error part way through would leave half a line and wedge the log: cut back to where it was.
+          try { ftruncateSync(fd, before); } catch { /* the next append will report the damage */ }
+          throw err;
+        }
         return clone(e);
       } finally {
         closeSync(fd);
