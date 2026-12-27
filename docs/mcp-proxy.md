@@ -365,6 +365,8 @@ One proxy process is one session, and taint lasts for the whole session. Once th
 
 Logs go to stderr only (stdout is the protocol). They say what happened (allowed, tainted, waiting, blocked, the approval id), never the arguments or results. `--quiet` turns them off.
 
+Alerts on unusual tool use (many blocks, a high injection score, an unlisted tool, and so on) print as one line starting with `alert kind=`, even with `--quiet`. Turn them off with `"alerts": false` in the config, or change the rules with `"alerts": { "rules": { "blockedCalls": { "threshold": 3 } } }`. See [alerts](production.md#alerts-on-unusual-tool-use).
+
 ## Known limits
 
 - **One server per proxy, stdio only.** Servers that run over HTTP aren't covered yet.

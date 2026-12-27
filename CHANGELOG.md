@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Alerts on unusual tool use, opt in.** `createGuard({ alerts: { onAlert, rules? } })` calls `onAlert` when a
+  requester has many blocked calls (5 in 60 seconds), many new approval requests (10 in 10 minutes), a tool result with
+  a high injection score, a run near or over its hop, depth or time budget, tools not in the policy, or the exact
+  denied call asked for again (3 times). Each rule has its own threshold and window, or `false` to turn it off. A
+  backstop across all requesters catches floods. The alert text is redacted and capped and is never built from
+  arguments. `onAlert` never changes a decision and is not waited for; errors are caught and it is time-boxed. When it
+  is busy, alerts are dropped without muting the kind, audited, and counted in the next alert. Counters are bounded in
+  memory. `guard.flushAlerts()` waits for pending alerts before exit. See docs/production.md.
+- **New audit outcome `"alert"`.** With an audit sink, each alert (and each dropped alert) is written as an audit
+  event with outcome `"alert"`. Code that switches on `AuditEvent.outcome` should handle it.
+- **MCP proxy:** alerts print to stderr on one line (free text JSON-quoted), even with `--quiet`, and are flushed on
+  shutdown. `"alerts": false` in the config turns them
+  off; `"alerts": { "rules": { ... } }` changes them.
 - **Tamper-evident audit log.** New `auditChain` guard option (off by default). Each audit event gets `seq`, `prev`
   and `hash` (HMAC-SHA256, keyed from `approvals.hashKey` or `auditChain: { key }`, 16 bytes or more), kept in one
   chain per store. A chain id is hashed into the first entry.

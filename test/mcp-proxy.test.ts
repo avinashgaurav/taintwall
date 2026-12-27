@@ -859,3 +859,30 @@ describe("mcp proxy: presets", () => {
     expect(s.executed("write_file")).toHaveLength(0);
   });
 });
+
+describe("mcp proxy: alerts", () => {
+  const waitStderr = async (s: Session, re: RegExp) => { const end = Date.now() + 5000; while (!re.test(s.stderr) && Date.now() < end) await new Promise((r) => setTimeout(r, 25)); };
+
+  it("prints one line per alert to stderr, even with --quiet, and never the arguments", async () => {
+    const s = new Session(tmp(), POLICY_WRITE, ["--quiet"]);
+    await s.init();
+    await s.call("mystery", { secret_arg: "do-not-print-me" });
+    await s.call("read_email");
+    await waitStderr(s, /alert kind=injection/);
+    expect(s.stderr).toMatch(/^\[taintwall-mcp\] alert kind=unlisted_tool count=1 window=\d+s tool="mystery" detail="[^"\n]*"$/m);
+    expect(s.stderr).toMatch(/^\[taintwall-mcp\] alert kind=injection .*tool="read_email"/m);
+    expect(s.stderr).not.toContain("do-not-print-me");
+    expect(s.stderr).not.toMatch(/^\[taintwall-mcp\] alert\b(?!.*kind=)/m);
+  });
+
+  it("alerts: false turns them off", async () => {
+    const s = new Session(tmp(), { ...POLICY_WRITE, alerts: false });
+    await s.init();
+    await s.call("mystery", {});
+    await s.call("read_email");
+    await s.call("echo", { text: "x" });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(s.stderr).toContain("tainted");
+    expect(s.stderr).not.toContain("alert");
+  });
+});

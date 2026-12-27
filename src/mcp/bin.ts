@@ -40,7 +40,7 @@ Options:
                    --config replaces the preset's setting for that tool.
   --dir <folder>   Where waiting approvals and the signing key live. Default ~/.taintwall or $TAINTWALL_DIR.
                    Secrets always live in ~/.taintwall under your real home folder; --dir does not move them.
-  --quiet          Log only errors (logs go to stderr; stdout is the MCP protocol).
+  --quiet          Log only errors and alerts (logs go to stderr; stdout is the MCP protocol).
   --env-secret VAR=name   Give the server the secret <name> as $VAR (repeatable; same as "env" in the config).
   --secret-store <kind>   keychain, libsecret or file. Default: Keychain on macOS, secret-tool on Linux, else file.
 
@@ -191,7 +191,7 @@ async function main(argv: string[]): Promise<number> {
   const maxEnv = Number(process.env.TAINTWALL_MCP_MAX_LINE_BYTES);
   let proxy: McpProxy;
   try {
-    proxy = new McpProxy({ config, dir, customDir: dir !== join(homedir(), ".taintwall"), command: runCommand, args, log, ...(secretEnv ? { secretEnv } : {}), ...(serverEnvVars ? { env: serverEnvVars } : {}), ...(Number.isSafeInteger(maxEnv) && maxEnv > 0 ? { maxLineBytes: maxEnv } : {}) });
+    proxy = new McpProxy({ config, dir, customDir: dir !== join(homedir(), ".taintwall"), command: runCommand, args, log, alertLog: (m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`), ...(secretEnv ? { secretEnv } : {}), ...(serverEnvVars ? { env: serverEnvVars } : {}), ...(Number.isSafeInteger(maxEnv) && maxEnv > 0 ? { maxLineBytes: maxEnv } : {}) });
   } catch (e) {
     process.stderr.write(`taintwall-mcp: ${(e as Error).message.replace(/^taintwall-mcp: /, "")}\n`);
     return 1;
