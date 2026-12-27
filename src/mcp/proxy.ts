@@ -21,6 +21,7 @@ import type { ApprovalRecord } from "../stores/types.js";
 import type { AuditEvent, Run, ToolCall } from "../types.js";
 import { randomId } from "../util.js";
 import { PROXY_DEFAULT_BUDGET, toPolicy, type ProxyConfig } from "./config.js";
+import { SecretScrubber } from "./secrets.js";
 import { argsCard, cleanForDisplay, redactLong } from "./display.js";
 import {
   caseVariantKey, duplicateKey, hasUnsafeInteger, idFromHead, idKey, isObject, isNotification, isRequest, isResponse,
@@ -41,6 +42,10 @@ export interface ProxyOptions {
   stdout?: Writable;
   log?: (msg: string) => void;
   env?: NodeJS.ProcessEnv;
+  /** Secrets for the server, already read from the secret store: environment variable name to value. They are set
+   *  only in the server's environment, and any copy of a value is scrubbed from everything sent to the client and
+   *  from the logs. */
+  secretEnv?: Record<string, string>;
   /** Longest message accepted either way. Default 64 MB. */
   maxLineBytes?: number;
 }
@@ -117,6 +122,8 @@ export class McpProxy {
   private readonly child: ChildProcess;
   private readonly out: Writable;
   private readonly log: (msg: string) => void;
+  /** Hides any copy of a secret value (from secretEnv) in what goes to the client and to the logs. */
+  private readonly scrub: SecretScrubber;
   /** Records taint from resources/read and prompts/get answers. */
   private readonly readTaint: Policy;
   private seq = 0;
@@ -141,7 +148,9 @@ export class McpProxy {
 
   constructor(private readonly opts: ProxyOptions) {
     const c = opts.config;
-    this.log = opts.log ?? ((m) => process.stderr.write(`[taintwall-mcp] ${m}\n`));
+    this.scrub = new SecretScrubber(Object.values(opts.secretEnv ?? {}));
+    const log = opts.log ?? ((m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`));
+    this.log = (m) => log(this.scrub.text(m));
     this.out = opts.stdout ?? process.stdout;
     this.key = loadOrCreateKey(opts.dir);
     this.store = new FileApprovalStore(opts.dir);
@@ -174,7 +183,9 @@ export class McpProxy {
     this.done = new Promise((r) => { this.finish = r; });
 
     // No shell, on any platform: the arguments go to the program exactly as given.
-    this.child = spawn(opts.command, opts.args, { stdio: ["pipe", "pipe", "inherit"], env: opts.env ?? process.env });
+    // Secrets go only into the server's environment, never into the proxy's own.
+    const env = opts.secretEnv && Object.keys(opts.secretEnv).length ? { ...(opts.env ?? process.env), ...opts.secretEnv } : (opts.env ?? process.env);
+    this.child = spawn(opts.command, opts.args, { stdio: ["pipe", "pipe", "inherit"], env });
     this.child.on("error", (e) => {
       this.log(`could not start the MCP server: ${(e as NodeJS.ErrnoException).code ?? e.message}`);
       void this.shutdown(127);
@@ -213,7 +224,7 @@ export class McpProxy {
   // ---------- writing ----------
 
   private send(msg: unknown) { this.writeLine(JSON.stringify(msg)); }
-  private writeLine(line: string) { if (!this.out.writableEnded) this.out.write(`${line}\n`); }
+  private writeLine(line: string) { if (!this.out.writableEnded) this.out.write(`${this.scrub.line(line)}\n`); }
   private toServer(line: string) { if (this.child.stdin && !this.child.stdin.destroyed) this.child.stdin.write(`${line}\n`); }
   /** An error for the client that does not touch the calls in progress. */
   private rpcError(id: JsonRpcId, code: number, message: string) { this.send({ jsonrpc: "2.0", id, error: { code, message } }); }
@@ -593,8 +604,9 @@ export class McpProxy {
     const p = this.upstream.get(String(m.id));
     if (!p) return;   // a late answer to a call that timed out or was cancelled
     this.upstream.delete(String(m.id));
-    if (m.error) p.reject(new RpcError(typeof m.error.code === "number" ? m.error.code : -32603, String(m.error.message ?? "error"), m.error.data));
-    else p.resolve(m.result);
+    // Secret values are scrubbed before the guard, the approval store or the redaction see the answer.
+    if (m.error) p.reject(new RpcError(typeof m.error.code === "number" ? m.error.code : -32603, this.scrub.text(String(m.error.message ?? "error")), this.scrub.deep(m.error.data)));
+    else p.resolve(this.scrub.deep(m.result));
   }
 
   /** A server message too long to pass on: answer whoever was waiting for it, so nobody hangs. */

@@ -13,12 +13,62 @@ import { Approvals, hmacApprover, signAnswerHmac } from "../approvals.js";
 import { FileApprovalStore, loadOrCreateKey } from "../stores/file.js";
 import type { ApprovalRecord } from "../stores/types.js";
 import { argsCard, cleanForDisplay, fullArgs } from "./display.js";
+import { checkSecretName, type SecretStore } from "./secrets.js";
 
 export interface CliIO {
   out: (text: string) => void;
   err: (text: string) => void;
   /** Asks a question in a terminal and returns the typed answer, or null when there is no terminal. */
   ask: (question: string) => Promise<string | null>;
+  /** Asks for a value without showing what is typed (written to stderr). Null when there is no terminal. */
+  askHidden?: (question: string) => Promise<string | null>;
+  /** Everything piped to stdin, or null when stdin is a terminal. */
+  readStdin?: () => Promise<string | null>;
+}
+
+/** Reads one line from the terminal without echoing it. Null when stdin is not a terminal or on Ctrl-C. */
+export function readHidden(question: string): Promise<string | null> {
+  const input = process.stdin;
+  if (!input.isTTY || typeof input.setRawMode !== "function") return Promise.resolve(null);
+  process.stderr.write(question);
+  return new Promise((resolve) => {
+    let value = "";
+    const finish = (v: string | null) => {
+      input.off("data", onData);
+      input.setRawMode(false);
+      input.pause();
+      process.stderr.write("\n");
+      resolve(v);
+    };
+    const onData = (chunk: Buffer | string) => {
+      for (const ch of String(chunk)) {
+        if (ch === "\r" || ch === "\n") { finish(value); return; }
+        if (ch === "\u0003" || ch === "\u0004") { finish(null); return; }
+        if (ch === "\u007f" || ch === "\b") { value = [...value].slice(0, -1).join(""); continue; }
+        value += ch;
+      }
+    };
+    input.setRawMode(true);
+    input.setEncoding("utf8");
+    input.resume();
+    input.on("data", onData);
+  });
+}
+
+/** All of stdin when it is piped, with one trailing newline removed. */
+export function readPipedStdin(): Promise<string | null> {
+  if (process.stdin.isTTY) return Promise.resolve(null);
+  return new Promise((resolve, reject) => {
+    const parts: Buffer[] = [];
+    let size = 0;
+    process.stdin.on("data", (c: Buffer) => {
+      size += c.length;
+      if (size > 1024 * 1024) { reject(new Error("the value on stdin is larger than 1 MB")); process.stdin.destroy(); return; }
+      parts.push(c);
+    });
+    process.stdin.on("end", () => resolve(Buffer.concat(parts).toString("utf8").replace(/\r?\n$/, "")));
+    process.stdin.on("error", reject);
+  });
 }
 
 /** The terminal: questions only when both stdin and stdout are a TTY. */
@@ -26,6 +76,8 @@ export function terminalIO(): CliIO {
   return {
     out: (t) => process.stdout.write(`${t}\n`),
     err: (t) => process.stderr.write(`${t}\n`),
+    askHidden: readHidden,
+    readStdin: readPipedStdin,
     ask: (q) => {
       if (!process.stdin.isTTY || !process.stdout.isTTY) return Promise.resolve(null);
       const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
@@ -138,4 +190,46 @@ export async function denyCommand(dir: string, id: string, io: CliIO): Promise<n
 
 function safeUser(): string {
   try { return userInfo().username.replace(/[^\w.-]/g, "").slice(0, 32) || "user"; } catch { return "user"; }
+}
+
+const SECRET_HELP = `Keep API keys out of the AI app: the proxy holds them and gives each one only to the server it starts.
+
+  taintwall-mcp secret set <name>      asks for the value (hidden), or reads it from stdin
+  taintwall-mcp secret list            names only, never values
+  taintwall-mcp secret delete <name>
+
+Then in taintwall.mcp.json:  "env": { "GITHUB_TOKEN": { "secret": "<name>" } }
+or on the command line:      --env-secret GITHUB_TOKEN=<name>
+
+Names are 1 to 64 letters, digits or _ . -   The value is never taken from the command line.
+Store: --secret-store keychain|libsecret|file (default: Keychain on macOS, secret-tool on Linux, else an encrypted file).`;
+
+/** `taintwall-mcp secret <set|list|delete> [name]`. Never prints a value. */
+export async function secretCommand(args: string[], store: SecretStore, io: CliIO): Promise<number> {
+  const [sub, name, ...rest] = args;
+  if (!sub || sub === "help" || sub === "--help") { io.out(SECRET_HELP); return sub ? 0 : 2; }
+  if (sub === "list") {
+    const names = await store.list();
+    io.out(names.length ? names.join("\n") : `No secrets saved in the ${store.kind} store.`);
+    return 0;
+  }
+  if (sub !== "set" && sub !== "delete") { io.err(SECRET_HELP); return 2; }
+  if (!name) { io.err(`Give the secret's name, for example: taintwall-mcp secret ${sub} github`); return 2; }
+  if (rest.length) {
+    // Most likely the value itself, typed on the command line (where ps and shell history keep it). Never echo it.
+    io.err("taintwall-mcp: secret takes only a name. The value is never read from the command line; it is asked for, or read from stdin. If you typed the value, clear it from your shell history.");
+    return 2;
+  }
+  checkSecretName(name);
+  if (sub === "delete") {
+    const had = await store.delete(name);
+    io.out(had ? `Deleted secret ${name} from the ${store.kind} store.` : `There was no secret ${name} in the ${store.kind} store.`);
+    return had ? 0 : 1;
+  }
+  let value = await io.readStdin?.() ?? null;
+  if (value === null) value = await io.askHidden?.(`Value for ${name} (it is not shown): `) ?? null;
+  if (value === null) { io.err("taintwall-mcp: no value: run this in a terminal, or pipe the value on stdin"); return 1; }
+  await store.set(name, value);
+  io.out(`Saved secret ${name} in the ${store.kind} store. Use it with "env": { "VARIABLE": { "secret": "${name}" } } or --env-secret VARIABLE=${name}.`);
+  return 0;
 }

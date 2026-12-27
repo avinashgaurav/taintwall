@@ -110,6 +110,61 @@ export default {
 
 Unknown settings are an error, so a typo never turns a rule off silently.
 
+## Keep keys out of the AI app
+
+taintwall only checks calls that go through it. If the AI app holds your GitHub or Slack token, it could use the token
+another way and skip the proxy. So let the proxy hold the token instead. It gives the token only to the server it
+starts. Your client's config never has it, and the model never sees it.
+
+Save the key once, in a terminal:
+
+```bash
+npx -y taintwall-mcp secret set github     # asks for the value; what you type is not shown
+npx -y taintwall-mcp secret list           # names only, never values
+npx -y taintwall-mcp secret delete github
+```
+
+You can also pipe the value in: `pbpaste | npx -y taintwall-mcp secret set github`. The value is never read from the
+command line, because other programs can see command lines (`ps`) and your shell keeps them in its history.
+Names are 1 to 64 letters, digits or `_ . -`.
+
+Then tell the proxy which variable gets which key, in the config:
+
+```json
+{ "env": { "GITHUB_TOKEN": { "secret": "github" } } }
+```
+
+or on the command line: `--env-secret GITHUB_TOKEN=github` (you can repeat it). Then take the token out of your
+client's config.
+
+What happens:
+
+- The proxy reads the keys when it starts and sets them only in the server's environment.
+- If a key is missing, the server is not started, and the proxy says which name is missing.
+- The proxy never prints, logs or audits a key. If the server sends a key back (in a result, an error or a message),
+  every exact copy is replaced with `[secret]` before it reaches the client.
+
+Where keys are kept (picked for you; change it with `--secret-store` or `$TAINTWALL_SECRET_STORE`):
+
+| Store | Where | How the value gets in |
+| --- | --- | --- |
+| `keychain` | macOS Keychain (default on macOS) | Sent on stdin to `/usr/bin/security -i`, never as a command line argument |
+| `libsecret` | GNOME Keyring or KWallet, through `secret-tool` (default on Linux when it is installed) | On stdin to `secret-tool store` |
+| `file` | `secrets.enc.json` in the taintwall folder, 0600 (default anywhere else, Windows included) | Encrypted with AES-256-GCM, with a key made from your passphrase (scrypt) |
+
+The file store needs a passphrase: from `$TAINTWALL_SECRET_PASSPHRASE`, or typed in a terminal. The proxy has no
+terminal when a client starts it, so it needs the variable there. Use the variable only where the AI app can't read it.
+
+Be honest about what this does:
+
+- **The server still has the key.** It needs it to work. This keeps the key away from the AI app and the model, not
+  from the server.
+- **It is not a wall against programs running as you.** Any program running as your user can ask the Keychain or the
+  Secret Service for the key, and can read the file store if it also has the passphrase. If your AI app has a shell
+  tool, it could do that too. Guard that shell tool with taintwall, or don't give the app one.
+- **Scrubbing only catches exact copies.** A server that sends the key back encoded (say in base64) is not caught.
+- Values must be at least 4 characters, so scrubbing never hits ordinary text.
+
 ## Approvals
 
 When a call needs a person, it doesn't run. The model gets an error result like this:
@@ -170,7 +225,7 @@ While you decide, other tool calls keep working. Turn it off with `"approvals": 
 
 ## Trust boundary
 
-taintwall-mcp protects you from a model that has been tricked by text it read. It does not protect you from a program running as you. Any process running as your user can read `~/.taintwall/key` and write `approvals.json`, and so approve a call. That includes the MCP server behind the proxy (it runs as you, with your environment) and any shell tool the agent has. Use a separate user account if you need that boundary too.
+taintwall-mcp protects you from a model that has been tricked by text it read. It does not protect you from a program running as you. Any process running as your user can read `~/.taintwall/key` and write `approvals.json`, and so approve a call. That includes the MCP server behind the proxy (it runs as you, with your environment) and any shell tool the agent has. The same goes for keys in the secret store (see [Keep keys out of the AI app](#keep-keys-out-of-the-ai-app)). Use a separate user account if you need that boundary too.
 
 ## Sessions and taint
 

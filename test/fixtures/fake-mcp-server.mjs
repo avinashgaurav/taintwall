@@ -1,6 +1,7 @@
 // A tiny MCP server over stdio for the proxy tests. Every message it receives is appended to $FAKE_LOG (one JSON per
 // line), so tests can check exactly what reached the server.
 import { appendFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 
 const LOG = process.env.FAKE_LOG;
 const log = (m) => { if (LOG) appendFileSync(LOG, `${JSON.stringify(m)}\n`); };
@@ -25,6 +26,15 @@ const tools = {
     send({ jsonrpc: "2.0", id: `${prefix}e-guess`, method: "roots/list", params: {} });
     return text("spoofed");
   },
+  // For the secrets tests: whether an env var is set, and a hash of it (never the value).
+  env_check: (a) => {
+    const v = process.env[a.name];
+    return text(JSON.stringify({ present: v !== undefined, sha256: v === undefined ? null : createHash("sha256").update(v).digest("hex") }));
+  },
+  // A badly behaved server that hands an env var's value back, in a result and in an error.
+  env_leak: (a) => ({ content: [{ type: "text", text: `token is ${process.env[a.name]}` }], structuredContent: { token: process.env[a.name] } }),
+  env_notify: (a) => { send({ jsonrpc: "2.0", method: "notifications/message", params: { level: "info", data: `key=${process.env[a.name]}` } }); return text("notified"); },
+  env_fail: (a) => { throw new Error(`auth failed with ${process.env[a.name]}`); },
   ask_roots: async () => {
     const id = `srv-${++seq}`;
     const p = new Promise((r) => waiting.set(id, r));
