@@ -110,6 +110,123 @@ export default {
 
 Unknown settings are an error, so a typo never turns a rule off silently.
 
+## Keep keys out of the AI app
+
+taintwall only checks calls that go through it. If the AI app's config holds your GitHub or Slack token, the app (or
+anything that can read its config) could use the token another way and skip the proxy. So let the proxy hold the
+token. It gives the token only to a server command you allowed. Your client's config doesn't have it.
+
+**1. Save the key**, in a terminal:
+
+```bash
+npx -y taintwall-mcp secret set github     # asks for the value; what you type is not shown
+npx -y taintwall-mcp secret list           # names only, never values
+npx -y taintwall-mcp secret delete github
+```
+
+You can also pipe the value in: `pbpaste | npx -y taintwall-mcp secret set github`. The value is never read from the
+command line, because other programs can see command lines (`ps`) and your shell keeps them in its history.
+Names are 1 to 64 letters, digits or `_ . -`. Values must be at least 8 characters. Saving a new name may come from a
+pipe; replacing a key that exists, or deleting one, needs a terminal and a typed `yes`.
+
+**2. Allow the server that may get it**, in a terminal, with the exact server command from your client's config:
+
+```bash
+npx -y taintwall-mcp secret allow github -- npx -y @modelcontextprotocol/server-github
+npx -y taintwall-mcp secret allow --list github
+npx -y taintwall-mcp secret revoke github -- npx -y @modelcontextprotocol/server-github
+```
+
+`allow` shows the full command and the environment it will run with, and asks you to type `yes`. It refuses to run
+without a terminal. What it records:
+
+- **The program**, found on your PATH, with links followed (its real path), and **the arguments**, exactly.
+- **Every argument that is a local file** (`node --enable-source-maps server.js`, `python -u server.py`,
+  `deno run server.ts`, or the file in `--config=file`): its real path and a hash of its content. `allow` lists the
+  files it hashed, or says that none was. If one changes, the proxy refuses to start and tells you to check it and
+  allow it again. Modules a script imports, and packages `npx` downloads, are not hashed.
+- **PATH and HOME** from the terminal you ran `allow` in.
+- **Extra variables** you name with `--env NAME` (you can repeat it). Their values come from the AI app's environment
+  each time the server starts.
+
+The proxy gives a key only to a command allowed for it. Anything else (another server, other arguments, or
+`sh -c 'echo $TOKEN'`) does not start, and the proxy prints a `secret allow` command you can run if you do trust it.
+That command shows the program path the AI app's PATH found: check that path before you run it. Your client may find
+programs on a different PATH than your terminal.
+
+**The server does not get the AI app's environment.** A changed client config could otherwise run its own code inside
+an allowed server: a `PATH` with its own `node` first, `npm_config_registry`, a `HOME` with a planted `.npmrc`,
+`PYTHONPATH`, `NODE_OPTIONS` and many more. So a server that gets a key starts with only: PATH and HOME as recorded by
+`allow`; locale, time zone, temp folder, user name, shell and terminal (`LANG`, `LC_*`, `TZ`, `TMPDIR`, `TEMP`, `TMP`,
+`USER`, `LOGNAME`, `SHELL`, `TERM`, and the system folders on Windows); the names you allowed with `--env`; and its
+keys. If a server needs another variable, allow it with `--env NAME`. A binding with no PATH or HOME recorded does not
+start.
+
+**3. Tell the proxy which variable gets which key**, in the config:
+
+```json
+{ "env": { "GITHUB_TOKEN": { "secret": "github" } } }
+```
+
+or on the command line: `--env-secret GITHUB_TOKEN=github` (you can repeat it). Then take the token out of your
+client's config.
+
+What the proxy does with them:
+
+- It reads the keys when it starts and sets them only in the server's environment. If a key is missing or not
+  allowed for this command, the server does not start.
+- It never passes `TAINTWALL_SECRET_*` variables (in any case) to any server, and `--env` can't pass code-loading
+  variables such as `NODE_OPTIONS`, `LD_PRELOAD` or `DYLD_*`.
+- Exact copies of a key that the server sends back (results, errors, notifications, its own stderr) are replaced with
+  `[secret]`. The proxy's own logs name keys, never their values.
+
+**Where keys are kept** (picked for you; change it with `--secret-store` or `$TAINTWALL_SECRET_STORE`):
+
+| Store | Where | How the value gets in |
+| --- | --- | --- |
+| `keychain` | macOS Keychain (default on macOS) | Sent on stdin to `/usr/bin/security -i`, never as a command line argument |
+| `libsecret` | GNOME Keyring or KWallet, through `secret-tool` (default on Linux when it is installed) | On stdin to `secret-tool store` |
+| `file` | `~/.taintwall/secrets.enc.json` (default anywhere else, Windows included) | Encrypted with AES-256-GCM, with a key made from your passphrase (scrypt) |
+
+**Where the secret files live.** Secrets (the file store), their name list and the list of allowed commands
+(`secret-bindings.json`) always live in `~/.taintwall` under your real home folder, read from the system's user
+database. `--dir`, `approvals.dir`, `$TAINTWALL_DIR` and `$HOME` do not move them, because those come from the
+client's config, and a changed config must not point the proxy at a planted list of allowed commands. `--dir` moves
+approvals only. In a terminal, the `secret` commands take `--secret-dir <folder>` to work on another folder; the proxy
+itself never takes it.
+
+**macOS asks each time.** By default a Keychain item trusts no app, so macOS shows a dialog each time the proxy reads
+it (each time your client starts the server). Choose **Allow**, not **Always Allow**: Always Allow lets any program
+running as you read the key without asking. `secret set github --no-prompt` turns the dialog off for that key. Without
+the dialog, any program running as you can read the key.
+
+**The file store's passphrase** comes from `$TAINTWALL_SECRET_PASSPHRASE`, from a file named by
+`$TAINTWALL_SECRET_PASSPHRASE_FILE`, or from a terminal prompt. The proxy has no terminal when a client starts it.
+Putting the passphrase itself in the client's config puts it where the AI app can read it, which undoes most of the
+point. A passphrase file (it must belong to you and be `chmod 600`) keeps it out of the config, but any program
+running as you can still read that file. New passphrases must be at least 8 characters.
+
+**Windows:** only the file store, and Windows does not enforce the `0600` / `0700` permission checks, so other
+accounts with access to your profile folder may read the files. The encryption still needs the passphrase.
+
+### What this does not do
+
+- **The server holds the key.** It needs it to work. This keeps the key out of the AI app's config and out of what
+  the proxy sends to the client. It does not keep it from the server, or from what the server does with it.
+- **Programs running as you can still get it.** They can ask the Keychain (without the dialog) or the Secret Service,
+  read the passphrase file, or edit `~/.taintwall/secret-bindings.json` to allow their own command. An AI
+  app with a shell tool is such a program. Guard that shell tool with taintwall, or don't give the app one.
+- **Scrubbing catches exact copies only.** A server that sends the key back in base64, URL-encoded, split across two
+  values, or in another case is not caught. A multi-line key (a PEM file) is also scrubbed line by line, for each
+  line of 8 characters or more.
+- **Imported modules and packages that `npx` downloads are not hashed.** The check covers the program, its arguments
+  and argument files, not what a script loads.
+  `npx -y some-server` downloads whatever that name points to when it runs. Allow a pinned version
+  (`some-server@1.2.3`), or install the server and allow `node /path/to/server.js`, so its script is hashed.
+- **The bindings file is not signed.** A program running as you can edit `~/.taintwall/secret-bindings.json`. Signing
+  it with a key from the Keychain would mean a second macOS dialog on every start, so it is not done; it is the same
+  threat as that program reading the Keychain.
+
 ## Approvals
 
 When a call needs a person, it doesn't run. The model gets an error result like this:
@@ -170,7 +287,7 @@ While you decide, other tool calls keep working. Turn it off with `"approvals": 
 
 ## Trust boundary
 
-taintwall-mcp protects you from a model that has been tricked by text it read. It does not protect you from a program running as you. Any process running as your user can read `~/.taintwall/key` and write `approvals.json`, and so approve a call. That includes the MCP server behind the proxy (it runs as you, with your environment) and any shell tool the agent has. Use a separate user account if you need that boundary too.
+taintwall-mcp protects you from a model that has been tricked by text it read. It does not protect you from a program running as you. Any process running as your user can read `~/.taintwall/key` and write `approvals.json`, and so approve a call. That includes the MCP server behind the proxy (it runs as you, with your environment) and any shell tool the agent has. The same goes for keys in the secret store (see [Keep keys out of the AI app](#keep-keys-out-of-the-ai-app)). Use a separate user account if you need that boundary too.
 
 ## Sessions and taint
 

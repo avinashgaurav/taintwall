@@ -11,6 +11,7 @@ import type { RateLimitConfig } from "../ratelimit.js";
 import { validateRateLimits } from "../ratelimit.js";
 import type { PathRules } from "../paths.js";
 import type { InjectionOptions } from "../injection.js";
+import { checkEnvName, checkSecretName } from "./secrets.js";
 
 export interface ProxyConfig {
   /** Name shown on approval requests. Default: taken from the server command. */
@@ -28,6 +29,10 @@ export interface ProxyConfig {
   /** Stop waiting for a tool after this long. Default 2 minutes. */
   toolTimeoutMs?: number;
   injection?: InjectionOptions;
+  /** Environment variables for the server, read from the secret store when the proxy starts:
+   *  `{ "GITHUB_TOKEN": { "secret": "github" } }`. They are set only in the server's environment. If one is missing,
+   *  the server is not started. */
+  env?: Record<string, { secret: string }>;
   approvals?: {
     /** Folder for waiting approvals and the signing key. Default ~/.taintwall (or $TAINTWALL_DIR). */
     dir?: string;
@@ -44,7 +49,7 @@ export const PROXY_DEFAULT_BUDGET: BudgetLimits = { maxSteps: 1000, maxDurationM
 
 const LEVELS = new Set(["read", "write", "critical"]);
 const TOOL_KEYS = new Set(["level", "taints", "safeWhenTainted", "alwaysApprove", "urlArgs", "pathArgs", "summarize", "timeoutMs"]);
-const TOP_KEYS = new Set(["$schema", "name", "policy", "budget", "rateLimits", "paths", "redactOutputs", "toolTimeoutMs", "injection", "approvals"]);
+const TOP_KEYS = new Set(["$schema", "name", "policy", "budget", "rateLimits", "paths", "redactOutputs", "toolTimeoutMs", "injection", "approvals", "env"]);
 const POLICY_KEYS = new Set(["tools", "defaultLevel", "isTaintSource", "sensitiveWhenTainted", "maxOutsidePieces", "readsTaintByDefault"]);
 const BUDGET_KEYS = new Set(["maxSteps", "maxDepth", "maxHops", "maxDurationMs", "maxTokens"]);
 const PATH_KEYS = new Set(["root", "allow", "deny", "tools", "caseInsensitive"]);
@@ -108,6 +113,16 @@ export function validateConfig(c: unknown): ProxyConfig {
     for (const k of ["allow", "deny", "tools"]) if (c.paths[k] !== undefined && !strList(c.paths[k])) fail(`paths.${k}`, "must be a list of text");
   }
   if (c.injection !== undefined && !isObj(c.injection)) fail("injection", "must be an object");
+  if (c.env !== undefined) {
+    if (!isObj(c.env)) return fail("env", "must be an object of variable name to { \"secret\": \"name\" }");
+    for (const [k, v] of Object.entries(c.env)) {
+      try { checkEnvName(k); } catch (e) { fail(`env.${k.slice(0, 70)}`, (e as Error).message.replace(/^taintwall-mcp: /, "")); }
+      // A plain value here would put the key back in a file next to the client's config: only secret names.
+      if (!isObj(v)) return fail(`env.${k}`, "must be { \"secret\": \"name\" }; put the value in the secret store with: taintwall-mcp secret set <name>");
+      checkKeys(`env.${k}`, v, new Set(["secret"]));
+      try { checkSecretName(v.secret as string); } catch { fail(`env.${k}.secret`, "must be a secret name: 1 to 64 letters, digits or _ . -"); }
+    }
+  }
   if (c.approvals !== undefined) {
     const a = c.approvals;
     if (!isObj(a)) return fail("approvals", "must be an object");

@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **MCP proxy: keep keys out of the AI app's config.** The proxy can hold a server's API keys and pass each one only to
+  a server command you allowed, so the client's config doesn't hold them.
+  - `taintwall-mcp secret set <name>` saves a key (asked for, or read from stdin; never from the command line).
+    `secret list` shows names, `secret delete` removes one.
+  - `taintwall-mcp secret allow <name> -- <server command>` (in a terminal, after typing `yes`) lets that exact
+    program and arguments get the key. `secret allow --list` and `secret revoke` manage it. Any other command does
+    not start, and the proxy prints the `allow` command to run.
+  - Use a key with `"env": { "GITHUB_TOKEN": { "secret": "github" } }` in the config or `--env-secret GITHUB_TOKEN=github`.
+    If a key is missing or not allowed, the server does not start.
+- Keys live in the macOS Keychain (written through `security -i` on stdin; by default macOS asks each time one is
+  read, `--no-prompt` turns that off), the Linux Secret Service through `secret-tool`, or an encrypted file
+  (AES-256-GCM, scrypt) anywhere else, Windows included. The file's passphrase can come from
+  `TAINTWALL_SECRET_PASSPHRASE_FILE`. No new dependencies.
+- Secrets, their names and their allowed commands always live in `~/.taintwall` under the real home folder (from the
+  user database, not `$HOME`); `--dir` moves approvals only, so a changed client config can't plant its own list of
+  allowed commands.
+- A server that gets a key does not inherit the client's environment: it gets PATH and HOME recorded by
+  `secret allow`, a few safe variables (locale, time zone, temp folder), names allowed with `secret allow --env NAME`,
+  and its keys. `TAINTWALL_SECRET_*` variables never reach any server.
+- An allow covers the program's real path, its arguments, and the content of every argument that is a local file;
+  a changed file needs a new allow. Imported modules and npx-downloaded packages are not hashed. Replacing or deleting a key needs a terminal and a typed `yes`.
+- Exact copies of a key sent back by the server (results, errors, notifications, its stderr) become `[secret]`.
+- Limits: the server holds the key; programs running as you can still get it; scrubbing only catches exact copies.
+  See docs/mcp-proxy.md.
 - **Egress guard (`taintwall/egress-guard`), opt in.** taintwall only saw tool calls that went through it; if app code
   sent data out another way, it was never checked. `installEgressGuard(guard, { allow })` checks fetch, `node:http` and
   `node:https` requests, and TCP connections (`net.connect`, `tls.connect`, SMTP and database clients, the undici

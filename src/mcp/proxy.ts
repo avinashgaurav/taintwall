@@ -21,6 +21,7 @@ import type { ApprovalRecord } from "../stores/types.js";
 import type { AuditEvent, Run, ToolCall } from "../types.js";
 import { randomId } from "../util.js";
 import { PROXY_DEFAULT_BUDGET, toPolicy, type ProxyConfig } from "./config.js";
+import { childEnv, SecretScrubber } from "./secrets.js";
 import { argsCard, cleanForDisplay, redactLong } from "./display.js";
 import {
   caseVariantKey, duplicateKey, hasUnsafeInteger, idFromHead, idKey, isObject, isNotification, isRequest, isResponse,
@@ -41,6 +42,12 @@ export interface ProxyOptions {
   stdout?: Writable;
   log?: (msg: string) => void;
   env?: NodeJS.ProcessEnv;
+  /** Secrets for the server, already read from the secret store: environment variable name to value. They are set
+   *  only in the server's environment, and exact copies of a value are scrubbed from what is sent to the client and
+   *  from the logs. */
+  secretEnv?: Map<string, string>;
+  /** Where the server's own stderr goes when it is scrubbed (when there are secrets). Default process.stderr. */
+  stderr?: Writable;
   /** Longest message accepted either way. Default 64 MB. */
   maxLineBytes?: number;
 }
@@ -117,6 +124,8 @@ export class McpProxy {
   private readonly child: ChildProcess;
   private readonly out: Writable;
   private readonly log: (msg: string) => void;
+  /** Hides any copy of a secret value (from secretEnv) in what goes to the client and to the logs. */
+  private readonly scrub: SecretScrubber;
   /** Records taint from resources/read and prompts/get answers. */
   private readonly readTaint: Policy;
   private seq = 0;
@@ -141,7 +150,9 @@ export class McpProxy {
 
   constructor(private readonly opts: ProxyOptions) {
     const c = opts.config;
-    this.log = opts.log ?? ((m) => process.stderr.write(`[taintwall-mcp] ${m}\n`));
+    this.scrub = new SecretScrubber(opts.secretEnv?.values() ?? []);
+    const log = opts.log ?? ((m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`));
+    this.log = (m) => log(this.scrub.text(m));
     this.out = opts.stdout ?? process.stdout;
     this.key = loadOrCreateKey(opts.dir);
     this.store = new FileApprovalStore(opts.dir);
@@ -174,7 +185,11 @@ export class McpProxy {
     this.done = new Promise((r) => { this.finish = r; });
 
     // No shell, on any platform: the arguments go to the program exactly as given.
-    this.child = spawn(opts.command, opts.args, { stdio: ["pipe", "pipe", "inherit"], env: opts.env ?? process.env });
+    // Secrets go only into the server's environment, never into the proxy's own. TAINTWALL_SECRET_* never goes there.
+    const env = childEnv(opts.env ?? process.env, opts.secretEnv);
+    // With secrets, the server's stderr is read line by line and scrubbed (a server may log its own key).
+    this.child = spawn(opts.command, opts.args, { stdio: ["pipe", "pipe", this.scrub.active ? "pipe" : "inherit"], env });
+    if (this.scrub.active && this.child.stderr) this.pipeStderr(this.child.stderr, opts.stderr ?? process.stderr);
     this.child.on("error", (e) => {
       this.log(`could not start the MCP server: ${(e as NodeJS.ErrnoException).code ?? e.message}`);
       void this.shutdown(127);
@@ -201,6 +216,32 @@ export class McpProxy {
     this.log(`session ${this.run.requester} started for ${this.run.agent}`);
   }
 
+  /** Copies the server's stderr to ours, one line at a time, with secret values and other secrets hidden. A line
+   *  longer than 64 KB is passed on in pieces, never cutting a secret in two. */
+  private pipeStderr(from: Readable, to: Writable) {
+    const MAX = 64 * 1024;
+    let buf = "";
+    const out = (line: string) => { if (!to.writableEnded) to.write(`${redactText(this.scrub.text(line)).text}\n`); };
+    /** Passes on the first pieces of `text` that are over MAX, cut so no secret is split; returns the rest. */
+    const drain = (text: string): string => {
+      while (text.length > MAX) {
+        let cut = this.scrub.safeCut(text.slice(0, MAX));
+        if (cut <= 0) cut = MAX;
+        out(text.slice(0, cut));
+        text = text.slice(cut);
+      }
+      return text;
+    };
+    from.setEncoding("utf8");
+    from.on("data", (c: string) => {
+      buf += c;
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) { out(drain(buf.slice(0, nl).replace(/\r$/, ""))); buf = buf.slice(nl + 1); }
+      buf = drain(buf);
+    });
+    from.on("end", () => { if (buf) out(buf); buf = ""; });
+  }
+
   private audit(e: AuditEvent) {
     // Never the arguments or the result: only what happened.
     const bits = [`${e.outcome}`, `tool=${cleanForDisplay(e.tool, 128)}`];
@@ -213,7 +254,7 @@ export class McpProxy {
   // ---------- writing ----------
 
   private send(msg: unknown) { this.writeLine(JSON.stringify(msg)); }
-  private writeLine(line: string) { if (!this.out.writableEnded) this.out.write(`${line}\n`); }
+  private writeLine(line: string) { if (!this.out.writableEnded) this.out.write(`${this.scrub.line(line)}\n`); }
   private toServer(line: string) { if (this.child.stdin && !this.child.stdin.destroyed) this.child.stdin.write(`${line}\n`); }
   /** An error for the client that does not touch the calls in progress. */
   private rpcError(id: JsonRpcId, code: number, message: string) { this.send({ jsonrpc: "2.0", id, error: { code, message } }); }
@@ -593,8 +634,9 @@ export class McpProxy {
     const p = this.upstream.get(String(m.id));
     if (!p) return;   // a late answer to a call that timed out or was cancelled
     this.upstream.delete(String(m.id));
-    if (m.error) p.reject(new RpcError(typeof m.error.code === "number" ? m.error.code : -32603, String(m.error.message ?? "error"), m.error.data));
-    else p.resolve(m.result);
+    // Secret values are scrubbed before the guard, the approval store or the redaction see the answer.
+    if (m.error) p.reject(new RpcError(typeof m.error.code === "number" ? m.error.code : -32603, this.scrub.text(String(m.error.message ?? "error")), this.scrub.deep(m.error.data)));
+    else p.resolve(this.scrub.deep(m.result));
   }
 
   /** A server message too long to pass on: answer whoever was waiting for it, so nobody hangs. */
@@ -632,6 +674,9 @@ export class McpProxy {
     while (this.active > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
     this.guard.endRun(this.run);
     await new Promise<void>((r) => { if (this.out.writableEnded || this.out.destroyed) r(); else this.out.write("", () => r()); });
+    // stderr too: on macOS a pipe is written in the background, and the process exits right after this.
+    const err = this.opts.stderr ?? process.stderr;
+    await new Promise<void>((r) => { if (err.writableEnded || err.destroyed) r(); else err.write("", () => r()); });
     this.finish(code);
   }
 }

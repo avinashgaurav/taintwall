@@ -13,12 +13,88 @@ import { Approvals, hmacApprover, signAnswerHmac } from "../approvals.js";
 import { FileApprovalStore, loadOrCreateKey } from "../stores/file.js";
 import type { ApprovalRecord } from "../stores/types.js";
 import { argsCard, cleanForDisplay, fullArgs } from "./display.js";
+import { checkPassName, checkSecretName, commandFingerprint, recordEnv, shellQuote, type SecretBindings, type SecretStore } from "./secrets.js";
 
 export interface CliIO {
   out: (text: string) => void;
   err: (text: string) => void;
   /** Asks a question in a terminal and returns the typed answer, or null when there is no terminal. */
   ask: (question: string) => Promise<string | null>;
+  /** Asks for a value without showing what is typed (written to stderr). Null when there is no terminal. */
+  askHidden?: (question: string) => Promise<string | null>;
+  /** Everything piped to stdin, or null when stdin is a terminal. */
+  readStdin?: () => Promise<string | null>;
+}
+
+/** Turns key presses into a hidden value: Enter ends it, Ctrl-C or Ctrl-D cancels, Backspace deletes, and escape
+ *  sequences (arrow keys, bracketed paste markers) are dropped. */
+export function hiddenInput() {
+  let value = "";
+  let esc: 0 | 1 | 2 | 3 = 0;   // 0 text, 1 after ESC, 2 inside CSI (ESC [ ... final), 3 one more char (ESC O x)
+  return {
+    get value() { return value; },
+    /** "done" or "cancel" when input is over, else null. */
+    feed(chunk: string): "done" | "cancel" | null {
+      for (const ch of chunk) {
+        if (esc === 1) { esc = ch === "[" ? 2 : ch === "O" ? 3 : 0; continue; }
+        if (esc === 2) { const c = ch.charCodeAt(0); if (c >= 0x40 && c <= 0x7e) esc = 0; continue; }
+        if (esc === 3) { esc = 0; continue; }
+        if (ch === "\u001b") { esc = 1; continue; }
+        if (ch === "\r" || ch === "\n") return "done";
+        if (ch === "\u0003" || ch === "\u0004") return "cancel";
+        if (ch === "\u007f" || ch === "\b") { value = [...value].slice(0, -1).join(""); continue; }
+        if (ch.charCodeAt(0) < 0x20) continue;
+        value += ch;
+      }
+      return null;
+    },
+  };
+}
+
+/** Reads one line from the terminal without echoing it. Null when stdin is not a terminal or on Ctrl-C. */
+export function readHidden(question: string): Promise<string | null> {
+  const input = process.stdin;
+  if (!input.isTTY || typeof input.setRawMode !== "function") return Promise.resolve(null);
+  process.stderr.write(question);
+  return new Promise((resolve) => {
+    const h = hiddenInput();
+    const finish = (v: string | null) => {
+      input.off("data", onData);
+      input.setRawMode(false);
+      input.pause();
+      process.stderr.write("\n");
+      resolve(v);
+    };
+    const onData = (chunk: Buffer | string) => {
+      const r = h.feed(String(chunk));
+      if (r) finish(r === "done" ? h.value : null);
+    };
+    input.setRawMode(true);
+    input.setEncoding("utf8");
+    input.resume();
+    input.on("data", onData);
+  });
+}
+
+/** All of a piped stdin, with one trailing newline removed. Null when stdin is a terminal. Fails if stdin does not
+ *  end within `timeoutMs`, so a forgotten pipe never hangs. */
+export function readPipedStdin(input: NodeJS.ReadableStream & { isTTY?: boolean } = process.stdin, timeoutMs = 30_000): Promise<string | null> {
+  if (input.isTTY) return Promise.resolve(null);
+  return new Promise((resolve, reject) => {
+    const parts: Buffer[] = [];
+    let size = 0;
+    const timer = setTimeout(() => {
+      reject(new Error(`taintwall-mcp: waited ${Math.round(timeoutMs / 1000)} seconds for the value on stdin and it did not end. Pipe the value in (for example: pbpaste | taintwall-mcp secret set github) or run this in a terminal`));
+    }, timeoutMs);
+    input.on("data", (c: Buffer | string) => {
+      const b = typeof c === "string" ? Buffer.from(c) : c;
+      size += b.length;
+      if (size > 1024 * 1024) { clearTimeout(timer); reject(new Error("taintwall-mcp: the value on stdin is larger than 1 MB")); return; }
+      parts.push(b);
+    });
+    input.on("end", () => { clearTimeout(timer); resolve(Buffer.concat(parts).toString("utf8").replace(/\r?\n$/, "")); });
+    input.on("error", (e) => { clearTimeout(timer); reject(e); });
+  });
 }
 
 /** The terminal: questions only when both stdin and stdout are a TTY. */
@@ -26,6 +102,8 @@ export function terminalIO(): CliIO {
   return {
     out: (t) => process.stdout.write(`${t}\n`),
     err: (t) => process.stderr.write(`${t}\n`),
+    askHidden: readHidden,
+    readStdin: () => readPipedStdin(),
     ask: (q) => {
       if (!process.stdin.isTTY || !process.stdout.isTTY) return Promise.resolve(null);
       const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
@@ -138,4 +216,124 @@ export async function denyCommand(dir: string, id: string, io: CliIO): Promise<n
 
 function safeUser(): string {
   try { return userInfo().username.replace(/[^\w.-]/g, "").slice(0, 32) || "user"; } catch { return "user"; }
+}
+
+const SECRET_HELP = `Keep API keys out of the AI app's config: the proxy holds them and gives each one only to a server
+command you allowed.
+
+  taintwall-mcp secret set <name> [--no-prompt]    asks for the value (hidden), or reads it from stdin
+  taintwall-mcp secret allow <name> [--env NAME] -- <command>
+                                                    in a terminal: let this exact server command get it
+  taintwall-mcp secret allow --list <name>          which commands may get it
+  taintwall-mcp secret revoke <name> -- <command>
+  taintwall-mcp secret list                         names only, never values
+  taintwall-mcp secret delete <name>
+
+Then in taintwall.mcp.json:  "env": { "GITHUB_TOKEN": { "secret": "<name>" } }
+or on the command line:      --env-secret GITHUB_TOKEN=<name>
+
+Names are 1 to 64 letters, digits or _ . -   The value is never taken from the command line.
+--no-prompt (macOS): do not ask each time the key is read. Then any program running as you can read it.
+A server that gets a secret does not inherit the client's environment: it gets PATH and HOME as they were in the
+terminal that ran allow, a few safe variables (locale, time zone, temp folder), and any --env NAME you allowed.
+Store: --secret-store keychain|libsecret|file (default: Keychain on macOS, secret-tool on Linux, else an encrypted file).`;
+
+export interface SecretContext {
+  /** Opened only when a command needs the store (allow and revoke don't). */
+  store: () => SecretStore;
+  bindings: SecretBindings;
+  /** The server command after "--", for allow and revoke. */
+  command: string[];
+}
+
+/** Asks a person to type yes. False (with a message) when there is no terminal or the answer is not yes. */
+async function confirmYes(io: CliIO, question: string): Promise<boolean> {
+  const a = await io.ask(question);
+  if (a === null) { io.err("This needs a terminal, so that a person sees it first. Run it yourself in a terminal window."); return false; }
+  if (a.trim().toLowerCase() !== "yes") { io.err("Nothing changed."); return false; }
+  return true;
+}
+
+/** `taintwall-mcp secret ...`. Never prints a value. */
+export async function secretCommand(argv: string[], ctx: SecretContext, io: CliIO): Promise<number> {
+  const flags = new Set<string>();
+  const pass: string[] = [];
+  const args: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "--no-prompt" || a === "--list") flags.add(a);
+    else if (a === "--env") { const n = argv[++i]; if (!n) { io.err("--env needs a variable name"); return 2; } checkPassName(n); pass.push(n); }
+    else args.push(a);
+  }
+  const [sub, name, ...rest] = args;
+  if (!sub || sub === "help" || sub === "--help") { io.out(SECRET_HELP); return sub ? 0 : 2; }
+  if (sub === "list") {
+    const store = ctx.store();
+    const names = await store.list();
+    io.out(names.length ? names.join("\n") : `No secrets saved in the ${store.kind} store.`);
+    return 0;
+  }
+  if (!["set", "delete", "allow", "revoke"].includes(sub)) { io.err(SECRET_HELP); return 2; }
+  if (!name) { io.err(`Give the secret's name, for example: taintwall-mcp secret ${sub} github`); return 2; }
+  if (rest.length) {
+    // Most likely the value itself, typed on the command line (where ps and shell history keep it). Never echo it.
+    io.err("taintwall-mcp: give only a name here. A value is never read from the command line; it is asked for, or read from stdin. If you typed a value, clear it from your shell history. A server command goes after --.");
+    return 2;
+  }
+  checkSecretName(name);
+  if (pass.length && sub !== "allow") { io.err("--env works only with secret allow"); return 2; }
+
+  if (sub === "allow" && flags.has("--list")) {
+    const list = ctx.bindings.list(name);
+    if (!list.length) { io.out(`No server command may get secret ${name} yet.`); return 0; }
+    for (const b of list) io.out([shellQuote(b.command), ...b.scripts.map((x) => `  file: ${x.path} (sha256 ${x.sha256.slice(0, 16)}...)`), `  PATH: ${b.env.PATH ?? "(none)"}`, `  home: ${b.env.HOME ?? b.env.USERPROFILE ?? "(none)"}`, ...(b.pass.length ? [`  also passes: ${b.pass.join(", ")}`] : [])].join("\n"));
+    return 0;
+  }
+  if (sub === "allow" || sub === "revoke") {
+    const [cmd, ...cmdArgs] = ctx.command;
+    if (!cmd) { io.err(`Give the server command after --, for example: taintwall-mcp secret ${sub} ${name} -- npx -y @modelcontextprotocol/server-github`); return 2; }
+    const f = commandFingerprint(cmd, cmdArgs);
+    if (sub === "revoke") {
+      const done = await ctx.bindings.revoke(name, f);
+      io.out(done ? `Secret ${name} will no longer be given to: ${shellQuote(f.argv)}` : `Secret ${name} was not allowed for: ${shellQuote(f.argv)}`);
+      return done ? 0 : 1;
+    }
+    const env = recordEnv();
+    if (!env.PATH || !(env.HOME || env.USERPROFILE)) { io.err("taintwall-mcp: this terminal has no PATH or HOME set, and the server needs them. Set them and try again."); return 1; }
+    io.out([
+      `Secret "${name}" would be given to this exact server command:`,
+      `  ${shellQuote(f.argv)}`,
+      ...(f.scripts.length
+        ? ["Files hashed (if one changes, it needs a new allow):", ...f.scripts.map((x) => `  ${x.path} (sha256 ${x.sha256.slice(0, 16)}...)`)]
+        : ["No script file hashed (none of the arguments is a local file). Modules it imports and packages npx downloads are never hashed."]),
+      "It runs with this environment (from this terminal), not the AI app's:",
+      `  PATH=${env.PATH}`,
+      `  ${env.HOME ? `HOME=${env.HOME}` : `USERPROFILE=${env.USERPROFILE}`}`,
+      ...(pass.length ? [`  also passed from the AI app's environment: ${pass.join(", ")}`] : []),
+      "That program gets the key. Allow only a command you trust and that you typed yourself.",
+    ].join("\n"));
+    if (!(await confirmYes(io, "\nType yes to allow it: "))) return 1;
+    await ctx.bindings.allow(name, f, env, pass);
+    io.out(`Allowed. The proxy will give ${name} to that command.`);
+    return 0;
+  }
+
+  const store = ctx.store();
+  const exists = (await store.list()).includes(name);
+  if (sub === "delete") {
+    if (!exists) { io.out(`There was no secret ${name} in the ${store.kind} store.`); return 1; }
+    if (!(await confirmYes(io, `Type yes to delete secret ${name} from the ${store.kind} store: `))) return 1;
+    const had = await store.delete(name);
+    io.out(had ? `Deleted secret ${name} from the ${store.kind} store.` : `There was no secret ${name} in the ${store.kind} store.`);
+    return had ? 0 : 1;
+  }
+  // Replacing a key needs a person at a terminal. A first save may come from stdin.
+  if (exists && !(await confirmYes(io, `Secret ${name} already exists. Type yes to replace it: `))) return 1;
+  let value = await io.readStdin?.() ?? null;
+  if (value === null) value = await io.askHidden?.(`Value for ${name} (it is not shown): `) ?? null;
+  if (value === null) { io.err("taintwall-mcp: no value: run this in a terminal, or pipe the value on stdin"); return 1; }
+  await store.set(name, value, flags.has("--no-prompt") ? { promptOnRead: false } : {});
+  io.out(`Saved secret ${name} in the ${store.kind} store.${store.kind === "keychain" && !flags.has("--no-prompt") ? " macOS will ask you each time it is read: choose Allow, not Always Allow." : ""}`);
+  io.out(`Next, allow the server that may get it: taintwall-mcp secret allow ${name} -- <server command>`);
+  return 0;
 }
