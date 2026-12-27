@@ -503,26 +503,38 @@ const real = (p: string) => { try { return realpathSync(p); } catch { return p; 
 export interface Fingerprint {
   /** The program's real path (links followed) and the arguments: what is shown and what runs. */
   argv: string[];
-  /** A hash of argv: the same command, whatever its script holds. */
+  /** A hash of argv: the same command, whatever its files hold. */
   key: string;
-  /** A hash of argv plus the script's content: what an allow binds to. */
+  /** A hash of argv plus the content of every argument that is a local file: what an allow binds to. */
   fp: string;
   /** When the first argument is a local file (node server.js): its real path and sha256. */
-  script?: { path: string; sha256: string };
+  scripts: { path: string; sha256: string }[];
 }
 
 /** The program (found on PATH, links followed) and its arguments, and hashes of them. When the first argument is a
- *  local file, its content is hashed too, so an edited script needs a new allow. */
+ *  local file, its content is hashed too, so an edited script needs a new allow. Modules a script imports, and
+ *  packages npx downloads, are not hashed. */
 export function commandFingerprint(command: string, args: string[], env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): Fingerprint {
   const argv = [real(resolveCommand(command, env, cwd)), ...args];
   const key = sha256(JSON.stringify(argv));
-  let script: Fingerprint["script"];
-  const first = args[0];
-  if (first && !first.startsWith("-")) {
-    const p = resolve(cwd, first);
-    try { if (statSync(p).isFile()) script = { path: real(p), sha256: sha256(readFileSync(p)) }; } catch { /* not a local file */ }
+  // Every argument that is a local file (also the value of --flag=file): `node --enable-source-maps server.js`,
+  // `python -u server.py`, `deno run server.ts`.
+  const scripts: Fingerprint["scripts"] = [];
+  const seen = new Set<string>();
+  for (const a of args) {
+    for (const cand of [a, ...(a.startsWith("-") && a.includes("=") ? [a.slice(a.indexOf("=") + 1)] : [])]) {
+      if (!cand) continue;
+      const p = resolve(cwd, cand);
+      try {
+        if (!statSync(p).isFile()) continue;
+        const rp = real(p);
+        if (seen.has(rp)) continue;
+        seen.add(rp);
+        scripts.push({ path: rp, sha256: sha256(readFileSync(p)) });
+      } catch { /* not a local file */ }
+    }
   }
-  return { argv, key, fp: script ? sha256(JSON.stringify([argv, script])) : key, ...(script ? { script } : {}) };
+  return { argv, key, fp: scripts.length ? sha256(JSON.stringify([argv, scripts])) : key, scripts };
 }
 
 /** Quotes a command for showing it to a person to copy into a POSIX shell. */
@@ -537,7 +549,7 @@ export interface Binding {
   key: string;
   fp: string;
   command: string[];
-  script?: { path: string; sha256: string };
+  scripts: { path: string; sha256: string }[];
   /** Used as is for the server, never the client's. */
   env: BindingEnv;
   /** Extra variables passed through from the proxy's environment (secret allow --env NAME). */
@@ -578,6 +590,7 @@ export class SecretBindings {
       out.set(name, list.filter((b): b is Binding => b && typeof b.fp === "string" && typeof b.key === "string" && Array.isArray(b.command)).map((b) => ({
         ...b,
         env: b.env && typeof b.env === "object" ? b.env : {},
+        scripts: Array.isArray(b.scripts) ? b.scripts : [],
         pass: Array.isArray(b.pass) ? b.pass.filter((n: unknown): n is string => typeof n === "string") : [],
       })));
     }
@@ -609,7 +622,7 @@ export class SecretBindings {
     await withFileLock(`${this.path}.lock`, () => {
       const m = this.read();
       const list = (m.get(name) ?? []).filter((b) => b.key !== f.key);
-      m.set(name, [...list, { key: f.key, fp: f.fp, command: f.argv, ...(f.script ? { script: f.script } : {}), env, pass: [...new Set(pass)].sort(), at: Date.now() }]);
+      m.set(name, [...list, { key: f.key, fp: f.fp, command: f.argv, scripts: f.scripts, env, pass: [...new Set(pass)].sort(), at: Date.now() }]);
       this.write(m);
     });
   }
@@ -703,8 +716,15 @@ export function parseEnvSecret(spec: string): [string, string] {
 export class SecretScrubber {
   private readonly values: string[];
   constructor(values: Iterable<string>) {
+    // A multi-line secret (a PEM key) is also scrubbed line by line, since output is often read a line at a time.
+    const all: string[] = [];
+    for (const v of values) {
+      if (typeof v !== "string") continue;
+      all.push(v);
+      if (/[\r\n]/.test(v)) for (const line of v.split(/\r?\n|\r/)) all.push(line);
+    }
     // Longest first, so a secret that contains another is replaced whole.
-    this.values = [...new Set([...values].filter((v) => typeof v === "string" && v.length >= MIN_SECRET_LENGTH))].sort((a, b) => b.length - a.length);
+    this.values = [...new Set(all.filter((v) => v.length >= MIN_SECRET_LENGTH))].sort((a, b) => b.length - a.length);
   }
   get active(): boolean { return this.values.length > 0; }
 

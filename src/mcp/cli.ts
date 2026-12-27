@@ -286,7 +286,7 @@ export async function secretCommand(argv: string[], ctx: SecretContext, io: CliI
   if (sub === "allow" && flags.has("--list")) {
     const list = ctx.bindings.list(name);
     if (!list.length) { io.out(`No server command may get secret ${name} yet.`); return 0; }
-    for (const b of list) io.out([shellQuote(b.command), ...(b.script ? [`  script: ${b.script.path} (sha256 ${b.script.sha256.slice(0, 16)}...)`] : []), `  PATH: ${b.env.PATH ?? "(none)"}`, `  home: ${b.env.HOME ?? b.env.USERPROFILE ?? "(none)"}`, ...(b.pass.length ? [`  also passes: ${b.pass.join(", ")}`] : [])].join("\n"));
+    for (const b of list) io.out([shellQuote(b.command), ...b.scripts.map((x) => `  file: ${x.path} (sha256 ${x.sha256.slice(0, 16)}...)`), `  PATH: ${b.env.PATH ?? "(none)"}`, `  home: ${b.env.HOME ?? b.env.USERPROFILE ?? "(none)"}`, ...(b.pass.length ? [`  also passes: ${b.pass.join(", ")}`] : [])].join("\n"));
     return 0;
   }
   if (sub === "allow" || sub === "revoke") {
@@ -303,7 +303,9 @@ export async function secretCommand(argv: string[], ctx: SecretContext, io: CliI
     io.out([
       `Secret "${name}" would be given to this exact server command:`,
       `  ${shellQuote(f.argv)}`,
-      ...(f.script ? [`  script: ${f.script.path} (sha256 ${f.script.sha256.slice(0, 16)}...); a changed script needs a new allow`] : []),
+      ...(f.scripts.length
+        ? ["Files hashed (if one changes, it needs a new allow):", ...f.scripts.map((x) => `  ${x.path} (sha256 ${x.sha256.slice(0, 16)}...)`)]
+        : ["No script file hashed (none of the arguments is a local file). Modules it imports and packages npx downloads are never hashed."]),
       "It runs with this environment (from this terminal), not the AI app's:",
       `  PATH=${env.PATH}`,
       `  ${env.HOME ? `HOME=${env.HOME}` : `USERPROFILE=${env.USERPROFILE}`}`,

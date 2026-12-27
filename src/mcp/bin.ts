@@ -159,7 +159,7 @@ async function main(argv: string[]): Promise<number> {
       const refused = checks.filter((x) => x.c.status === "no");
       if (changed.length || refused.length) {
         const lines = [`taintwall-mcp: the server was not started.`];
-        if (changed.length) lines.push(`Secret ${changed.map((x) => `"${x.name}"`).join(", ")} was allowed for this command, but the program or its script has changed since. Check it, then allow it again.`);
+        if (changed.length) lines.push(`Secret ${changed.map((x) => `"${x.name}"`).join(", ")} was allowed for this command, but the program or a file it was given has changed since. Check it, then allow it again.`);
         if (refused.length) lines.push(`Secret ${refused.map((x) => `"${x.name}"`).join(", ")} is not allowed for this server command.`);
         lines.push(
           "If you trust it, allow it yourself in a terminal. The program path below is what the AI app's PATH found; check this path before running it:",

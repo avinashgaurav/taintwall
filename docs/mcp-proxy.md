@@ -141,8 +141,10 @@ npx -y taintwall-mcp secret revoke github -- npx -y @modelcontextprotocol/server
 without a terminal. What it records:
 
 - **The program**, found on your PATH, with links followed (its real path), and **the arguments**, exactly.
-- **The script**, when the first argument is a local file (`node server.js`): its real path and a hash of its content.
-  If the script changes, the proxy refuses to start and tells you to check it and allow it again.
+- **Every argument that is a local file** (`node --enable-source-maps server.js`, `python -u server.py`,
+  `deno run server.ts`, or the file in `--config=file`): its real path and a hash of its content. `allow` lists the
+  files it hashed, or says that none was. If one changes, the proxy refuses to start and tells you to check it and
+  allow it again. Modules a script imports, and packages `npx` downloads, are not hashed.
 - **PATH and HOME** from the terminal you ran `allow` in.
 - **Extra variables** you name with `--env NAME` (you can repeat it). Their values come from the AI app's environment
   each time the server starts.
@@ -215,8 +217,10 @@ accounts with access to your profile folder may read the files. The encryption s
   read the passphrase file, or edit `~/.taintwall/secret-bindings.json` to allow their own command. An AI
   app with a shell tool is such a program. Guard that shell tool with taintwall, or don't give the app one.
 - **Scrubbing catches exact copies only.** A server that sends the key back in base64, URL-encoded, split across two
-  values, or in another case is not caught.
-- **Packages that `npx` downloads are not pinned.** The check covers the program, its arguments and a local script.
+  values, or in another case is not caught. A multi-line key (a PEM file) is also scrubbed line by line, for each
+  line of 8 characters or more.
+- **Imported modules and packages that `npx` downloads are not hashed.** The check covers the program, its arguments
+  and argument files, not what a script loads.
   `npx -y some-server` downloads whatever that name points to when it runs. Allow a pinned version
   (`some-server@1.2.3`), or install the server and allow `node /path/to/server.js`, so its script is hashed.
 - **The bindings file is not signed.** A program running as you can edit `~/.taintwall/secret-bindings.json`. Signing

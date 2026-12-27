@@ -445,13 +445,54 @@ describe("recheck fixes", () => {
     const link = join(d, "link.mjs");
     symlinkSync(script, link);
     const a = commandFingerprint(process.execPath, [link]);
-    expect(a.script?.path).toBe(commandFingerprint(process.execPath, [script]).script?.path);
+    expect(a.scripts[0]?.path).toBe(commandFingerprint(process.execPath, [script]).scripts[0]?.path);
     expect(a.argv[0]).toBe(commandFingerprint(process.execPath, []).argv[0]);
     writeFileSync(script, "console.log(2)\n");
     const b = commandFingerprint(process.execPath, [link]);
     expect(b.key).toBe(a.key);   // same command
     expect(b.fp).not.toBe(a.fp);   // other content
-    expect(commandFingerprint(process.execPath, ["-y", "pkg"]).script).toBeUndefined();
+    expect(commandFingerprint(process.execPath, ["-y", "pkg"]).scripts).toEqual([]);
+  });
+
+  it("fingerprint hashes every argument that is a local file, not just the first", () => {
+    const d = tmp();
+    const script = join(d, "server.py");
+    const conf = join(d, "conf.json");
+    writeFileSync(script, "print(1)\n");
+    writeFileSync(conf, "{}\n");
+    const cases = [["--enable-source-maps", script], ["-u", script], ["run", script], ["run", script, `--config=${conf}`]];
+    for (const args of cases) {
+      const a = commandFingerprint(process.execPath, args);
+      expect(a.scripts.map((x) => x.path)).toContain(commandFingerprint(process.execPath, [script]).scripts[0]!.path);
+      writeFileSync(script, `print(${Math.random()})\n`);
+      const b = commandFingerprint(process.execPath, args);
+      expect(b.key).toBe(a.key);
+      expect(b.fp).not.toBe(a.fp);
+    }
+    const withConf = commandFingerprint(process.execPath, ["run", script, `--config=${conf}`]);
+    expect(withConf.scripts).toHaveLength(2);
+    writeFileSync(conf, '{"x":1}\n');
+    expect(commandFingerprint(process.execPath, ["run", script, `--config=${conf}`]).fp).not.toBe(withConf.fp);
+  });
+
+  it("allow says which files are hashed, or that none is", async () => {
+    const d = tmp();
+    const script = join(d, "server.mjs");
+    writeFileSync(script, "1\n");
+    const a = memIO(null, "yes");
+    expect(await secretCommand(["allow", "k"], ctx(tmp(), undefined, [process.execPath, "--enable-source-maps", script]), a.io)).toBe(0);
+    expect(a.out.join("\n")).toMatch(/Files hashed[\s\S]*server\.mjs/);
+    const b = memIO(null, "yes");
+    expect(await secretCommand(["allow", "k"], ctx(tmp(), undefined, [process.execPath, "-e", "1"]), b.io)).toBe(0);
+    expect(b.out.join("\n")).toContain("No script file hashed");
+  });
+
+  it("a multi-line secret (PEM) is scrubbed line by line too", () => {
+    const pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nabc\n-----END PRIVATE KEY-----";
+    const s = new SecretScrubber([pem]);
+    expect(s.text(`log: ${pem}`)).toBe("log: [secret]");
+    expect(s.text("line: MIIEvQIBADANBgkqhkiG9w0BAQEFAASC")).toBe("line: [secret]");
+    expect(s.text("short abc stays")).toBe("short abc stays");   // lines under 8 characters are not scrubbed alone
   });
 
   it("server env is built from an allowlist, PATH and HOME from the binding, plus --env names", async () => {
@@ -750,12 +791,13 @@ describe("proxy end to end with a secret", () => {
     await fstore(dir).set("github", VALUE);
     const copy = join(tmp(), "server.mjs");
     copyFileSync(SERVER, copy);
-    await allow(dir, "github", [], [], copy);
+    // A flag before the script (node --no-warnings server.mjs): the script is still hashed.
+    await new SecretBindings(dir).allow("github", commandFingerprint(process.execPath, ["--no-warnings", copy]), recordEnv());
     writeFileSync(copy, `${readFileSync(copy, "utf8")}\n// changed\n`);
     const work = tmp();
     const config = join(work, "c.json");
     writeFileSync(config, JSON.stringify({ policy: { tools: TOOLS } }));
-    const r = await runBin(["--dir", tmp(), "--config", config, "--secret-store", "file", "--env-secret", "T=github", "--", process.execPath, copy], { TAINTWALL_SECRET_PASSPHRASE: PASS }, "", dir);
+    const r = await runBin(["--dir", tmp(), "--config", config, "--secret-store", "file", "--env-secret", "T=github", "--", process.execPath, "--no-warnings", copy], { TAINTWALL_SECRET_PASSPHRASE: PASS }, "", dir);
     expect(r.code).toBe(1);
     expect(r.stderr).toMatch(/has changed since/);
     expect(r.stderr).toMatch(/check this path before running it/);
