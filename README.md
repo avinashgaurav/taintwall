@@ -112,7 +112,7 @@ import { guardVercelTools } from "taintwall/adapters/vercel-ai";
 await generateText({ model, tools: guardVercelTools(guard, run, tools), prompt });
 ```
 
-**Any MCP client and server, no code:** `npx -y taintwall-mcp --config taintwall.mcp.json -- <server command>` puts the guard in front of any stdio MCP server for Claude Desktop, Claude Code or Cursor. See [docs/mcp-proxy.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md). The proxy can also hold the server's API keys (`taintwall-mcp secret set github`), so the AI app never has them.
+**Any MCP client and server, no code:** `npx -y taintwall-mcp --config taintwall.mcp.json -- <server command>` puts the guard in front of any stdio MCP server for Claude Desktop, Claude Code or Cursor. See [docs/mcp-proxy.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md). The proxy can also hold the server's API keys (`taintwall-mcp secret set github`) and give them only to a server you allowed, so they stay out of the AI app's config.
 
 Each adapter, the Strands and ADK plugins, the Genkit middleware and guarded tools (use both), what each one does not cover, and the approval flow: [docs/adapters.md](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md). For any
 other framework, use `guard.check(run, call)` before the tool and `guard.observe(run, call, output)` after.

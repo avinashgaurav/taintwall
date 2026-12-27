@@ -11,7 +11,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { approveCommand, denyCommand, pendingCommand, readHidden, secretCommand, showCommand, terminalIO } from "./cli.js";
 import { loadConfig, resolvePath, type ProxyConfig } from "./config.js";
-import { envPassphrase, openSecretStore, parseEnvSecret, resolveEnvSecrets, type PassphraseSource } from "./secrets.js";
+import {
+  commandFingerprint, envPassphrase, MIN_PASSPHRASE_LENGTH, openSecretStore, parseEnvSecret, resolveEnvSecrets, SecretBindings, shellQuote,
+  type PassphraseSource,
+} from "./secrets.js";
 import { redactText } from "../redact.js";
 import { McpProxy } from "./proxy.js";
 
@@ -28,7 +31,8 @@ Answer approvals (in a terminal):
 
 Keep API keys out of the AI app (the proxy gives them only to the server):
   taintwall-mcp secret set <name>      asks for the value; never takes it from the command line
-  taintwall-mcp secret list | delete <name>
+  taintwall-mcp secret allow <name> -- <server command>   in a terminal: which server may get it
+  taintwall-mcp secret list | delete <name>               (see: taintwall-mcp secret help)
 
 Options:
   --config <file>  JSON (or .js/.mjs) config: which tools bring in outside text, which are risky, budgets.
@@ -71,13 +75,17 @@ const defaultDir = () => process.env.TAINTWALL_DIR ? resolvePath(process.env.TAI
 async function main(argv: string[]): Promise<number> {
   let p: Parsed;
   try { p = parseArgs(argv); } catch (e) { process.stderr.write(`taintwall-mcp: ${(e as Error).message}\n`); return 2; }
-  const sub = p.command.length ? undefined : p.positional[0];
+  // "secret allow <name> -- <command>" has a command after "--" too.
+  const sub = p.positional[0] === "secret" ? "secret" : p.command.length ? undefined : p.positional[0];
   if (p.help || (!sub && !p.command.length)) { (p.help ? process.stdout : process.stderr).write(`${HELP}\n`); return p.help ? 0 : 2; }
 
   let config: ProxyConfig = {};
   let base = process.cwd();
   if (p.config) {
-    try { ({ config, base } = await loadConfig(p.config)); } catch (e) { process.stderr.write(`${(e as Error).message}\n`); return 2; }
+    try { ({ config, base } = await loadConfig(p.config)); } catch (e) {
+      // The secret commands never need the config; they only use its approvals.dir when it loads.
+      if (sub !== "secret") { process.stderr.write(`${(e as Error).message}\n`); return 2; }
+    }
   }
   const dir = p.dir ? resolvePath(p.dir, process.cwd()) : config.approvals?.dir ? resolvePath(config.approvals.dir, base) : defaultDir();
   if (config.paths?.root) config.paths = { ...config.paths, root: resolvePath(config.paths.root, base) };
@@ -85,17 +93,21 @@ async function main(argv: string[]): Promise<number> {
   const io = terminalIO();
   if (sub === "secret") {
     // In a terminal the passphrase (file store only) is asked for, twice when the file is new.
-    const passphrase: PassphraseSource = async (confirm) => {
-      const fromEnv = await envPassphrase(confirm);
+    const passphrase: PassphraseSource = async (creating) => {
+      const fromEnv = await envPassphrase(creating);
       if (fromEnv) return fromEnv;
-      const a = await readHidden("Passphrase for the encrypted secrets file: ");
-      if (!a || !confirm) return a;
+      const a = await readHidden(creating ? `New passphrase for the encrypted secrets file (at least ${MIN_PASSPHRASE_LENGTH} characters): ` : "Passphrase for the encrypted secrets file: ");
+      if (!a || !creating) return a;
       const b = await readHidden("Type it again: ");
       if (a !== b) throw new Error("taintwall-mcp: the two passphrases differ; nothing was saved");
       return a;
     };
     try {
-      return await secretCommand(p.positional.slice(1), openSecretStore({ dir, ...(p.secretStore ? { kind: p.secretStore } : {}), passphrase }), io);
+      return await secretCommand(p.positional.slice(1), {
+        store: () => openSecretStore({ dir, ...(p.secretStore ? { kind: p.secretStore } : {}), passphrase }),
+        bindings: new SecretBindings(dir),
+        command: p.command,
+      }, io);
     } catch (e) {
       io.err(redactText((e as Error).message).text);
       return 1;
@@ -121,25 +133,41 @@ async function main(argv: string[]): Promise<number> {
   if (!command) { process.stderr.write(`${HELP}\n`); return 2; }
   const log = p.quiet ? () => {} : (m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`);
   if (!p.config) process.stderr.write("[taintwall-mcp] no --config given: every tool call will wait for a person's approval. See docs/mcp-proxy.md to list your tools.\n");
-  // Secrets for the server: read now, set only in the server's environment. One missing means no start.
-  const envMap: Record<string, string> = {};
-  for (const [k, v] of Object.entries(config.env ?? {})) envMap[k] = v.secret;
-  for (const [k, v] of p.envSecrets) envMap[k] = v;
-  let secretEnv: Record<string, string> = {};
-  if (Object.keys(envMap).length) {
+  // Secrets for the server: each must be allowed for this exact command, then read now and set only in the server's
+  // environment. One missing or not allowed means no start.
+  const envMap = new Map<string, string>();
+  for (const [k, v] of Object.entries(config.env ?? {})) envMap.set(k, v.secret);
+  for (const [k, v] of p.envSecrets) envMap.set(k, v);
+  let secretEnv: Map<string, string> | undefined;
+  let runCommand = command;
+  if (envMap.size) {
     try {
+      const { argv: full, fp } = commandFingerprint(command, args);
+      const bindings = new SecretBindings(dir);
+      const refused = [...new Set(envMap.values())].filter((name) => !bindings.isAllowed(name, fp));
+      if (refused.length) {
+        const dirFlag = dir !== join(homedir(), ".taintwall") ? ` --dir ${shellQuote([dir])}` : "";
+        process.stderr.write(redactText([
+          `taintwall-mcp: secret ${refused.map((n) => `"${n}"`).join(", ")} is not allowed for this server command, so the server was not started.`,
+          "If you trust this command, allow it yourself in a terminal:",
+          ...refused.map((n) => `  npx -y taintwall-mcp secret allow ${n}${dirFlag} -- ${shellQuote(full)}`),
+        ].join("\n")).text + "\n");
+        return 1;
+      }
       secretEnv = await resolveEnvSecrets(envMap, openSecretStore({ dir, ...(p.secretStore ? { kind: p.secretStore } : {}) }));
+      // Run the program that was allowed, not whatever PATH finds later.
+      runCommand = full[0]!;
     } catch (e) {
       process.stderr.write(`${redactText((e as Error).message).text}\n`);
       return 1;
     }
-    log(`gave the server ${Object.keys(secretEnv).length} secret(s): ${Object.keys(secretEnv).sort().join(", ")}`);
+    log(`gave the server ${secretEnv.size} secret(s): ${[...secretEnv.keys()].sort().join(", ")}`);
   }
   // Only for tests: a smaller message limit.
   const maxEnv = Number(process.env.TAINTWALL_MCP_MAX_LINE_BYTES);
   let proxy: McpProxy;
   try {
-    proxy = new McpProxy({ config, dir, customDir: dir !== join(homedir(), ".taintwall"), command, args, log, secretEnv, ...(Number.isSafeInteger(maxEnv) && maxEnv > 0 ? { maxLineBytes: maxEnv } : {}) });
+    proxy = new McpProxy({ config, dir, customDir: dir !== join(homedir(), ".taintwall"), command: runCommand, args, log, ...(secretEnv ? { secretEnv } : {}), ...(Number.isSafeInteger(maxEnv) && maxEnv > 0 ? { maxLineBytes: maxEnv } : {}) });
   } catch (e) {
     process.stderr.write(`taintwall-mcp: ${(e as Error).message}\n`);
     return 1;

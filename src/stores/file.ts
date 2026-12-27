@@ -79,6 +79,39 @@ export function writeFileAtomic(path: string, text: string): void {
   }
 }
 
+/** Runs `fn` while holding a lock file (`lockPath`, created with O_EXCL, 0600, holding a random token). A lock left
+ *  by a process that died is taken over after 10 seconds. Used for small read-change-write files (the secret store
+ *  and its indexes). */
+export async function withFileLock<T>(lockPath: string, fn: () => T | Promise<T>): Promise<T> {
+  const token = randomBytes(16).toString("hex");
+  const start = Date.now();
+  for (;;) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600);
+      try { writeSync(fd, token); fsyncSync(fd); } finally { closeSync(fd); }
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      try {
+        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
+          const aside = `${lockPath}.${randomBytes(6).toString("hex")}.stale`;
+          renameSync(lockPath, aside);
+          if (Date.now() - statSync(aside).mtimeMs <= LOCK_STALE_MS) { try { linkSync(aside, lockPath); } catch { /* a new lock is already there */ } }
+          unlinkSync(aside);
+          continue;
+        }
+      } catch { continue; }
+      if (Date.now() - start > LOCK_WAIT_MS) throw new Error(`taintwall: ${lockPath} is held by another process`);
+      await sleep(10 + Math.random() * 30);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    try { if (readFileSync(lockPath, "utf8") === token) unlinkSync(lockPath); } catch { /* gone */ }
+  }
+}
+
 /** Reads the secret key in `dir`, making it (32 random bytes, 0600) the first time. Used to sign approvals given from
  *  the command line and to key the call hash. */
 export function loadOrCreateKey(dir: string): string {

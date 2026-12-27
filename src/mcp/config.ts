@@ -11,7 +11,7 @@ import type { RateLimitConfig } from "../ratelimit.js";
 import { validateRateLimits } from "../ratelimit.js";
 import type { PathRules } from "../paths.js";
 import type { InjectionOptions } from "../injection.js";
-import { ENV_NAME, SECRET_NAME } from "./secrets.js";
+import { checkEnvName, checkSecretName } from "./secrets.js";
 
 export interface ProxyConfig {
   /** Name shown on approval requests. Default: taken from the server command. */
@@ -116,11 +116,11 @@ export function validateConfig(c: unknown): ProxyConfig {
   if (c.env !== undefined) {
     if (!isObj(c.env)) return fail("env", "must be an object of variable name to { \"secret\": \"name\" }");
     for (const [k, v] of Object.entries(c.env)) {
-      if (!ENV_NAME.test(k)) fail(`env.${k.slice(0, 70)}`, "is not a valid environment variable name");
+      try { checkEnvName(k); } catch (e) { fail(`env.${k.slice(0, 70)}`, (e as Error).message.replace(/^taintwall-mcp: /, "")); }
       // A plain value here would put the key back in a file next to the client's config: only secret names.
       if (!isObj(v)) return fail(`env.${k}`, "must be { \"secret\": \"name\" }; put the value in the secret store with: taintwall-mcp secret set <name>");
       checkKeys(`env.${k}`, v, new Set(["secret"]));
-      if (typeof v.secret !== "string" || !SECRET_NAME.test(v.secret) || v.secret === "__proto__") fail(`env.${k}.secret`, "must be a secret name: 1 to 64 letters, digits or _ . -");
+      try { checkSecretName(v.secret as string); } catch { fail(`env.${k}.secret`, "must be a secret name: 1 to 64 letters, digits or _ . -"); }
     }
   }
   if (c.approvals !== undefined) {

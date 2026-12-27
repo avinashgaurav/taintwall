@@ -2,18 +2,24 @@
 
 ## Unreleased
 
-- **MCP proxy: keep keys out of the AI app.** The proxy can now hold a server's API keys and pass each one only to the
-  server it starts, so the client's config (and the model) never has them. Save a key with
-  `taintwall-mcp secret set <name>` (the value is asked for, or read from stdin; never from the command line), list
-  names with `secret list`, remove one with `secret delete`. Use it with `"env": { "GITHUB_TOKEN": { "secret": "github" } }`
-  in the config or `--env-secret GITHUB_TOKEN=github`. If a key is missing, the server is not started.
-- Keys live in the macOS Keychain (written through `security -i` on stdin, so the value is never in a command line),
-  the Linux Secret Service through `secret-tool`, or an encrypted file (AES-256-GCM, scrypt passphrase) anywhere
-  else, Windows included. Pick one with `--secret-store` or `$TAINTWALL_SECRET_STORE`. No new dependencies.
-- Keys are never printed, logged or audited. Any exact copy a server sends back (result, error, notification) is
-  replaced with `[secret]` before it reaches the client.
-- The server still holds the key, and programs running as you can still ask the key store for it. See
-  docs/mcp-proxy.md.
+- **MCP proxy: keep keys out of the AI app's config.** The proxy can hold a server's API keys and pass each one only to
+  a server command you allowed, so the client's config doesn't hold them.
+  - `taintwall-mcp secret set <name>` saves a key (asked for, or read from stdin; never from the command line).
+    `secret list` shows names, `secret delete` removes one.
+  - `taintwall-mcp secret allow <name> -- <server command>` (in a terminal, after typing `yes`) lets that exact
+    program and arguments get the key. `secret allow --list` and `secret revoke` manage it. Any other command does
+    not start, and the proxy prints the `allow` command to run.
+  - Use a key with `"env": { "GITHUB_TOKEN": { "secret": "github" } }` in the config or `--env-secret GITHUB_TOKEN=github`.
+    If a key is missing or not allowed, the server does not start.
+- Keys live in the macOS Keychain (written through `security -i` on stdin; by default macOS asks each time one is
+  read, `--no-prompt` turns that off), the Linux Secret Service through `secret-tool`, or an encrypted file
+  (AES-256-GCM, scrypt) anywhere else, Windows included. The file's passphrase can come from
+  `TAINTWALL_SECRET_PASSPHRASE_FILE`. No new dependencies.
+- `TAINTWALL_SECRET_*` variables never reach a server. A server that gets a key also loses `NODE_OPTIONS`,
+  `LD_PRELOAD`, `DYLD_*` and similar variables.
+- Exact copies of a key sent back by the server (results, errors, notifications, its stderr) become `[secret]`.
+- Limits: the server holds the key; programs running as you can still get it; scrubbing only catches exact copies.
+  See docs/mcp-proxy.md.
 
 ## 0.3.1 (2026-12-23)
 
