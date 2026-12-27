@@ -22,6 +22,7 @@ import type { AuditEvent, Run, ToolCall } from "../types.js";
 import { randomId } from "../util.js";
 import { PROXY_DEFAULT_BUDGET, toPolicy, type ProxyConfig } from "./config.js";
 import { childEnv, SecretScrubber } from "./secrets.js";
+import { launchSpec } from "./launch.js";
 import { argsCard, cleanForDisplay, redactLong } from "./display.js";
 import {
   caseVariantKey, duplicateKey, hasUnsafeInteger, idFromHead, idKey, isObject, isNotification, isRequest, isResponse,
@@ -184,11 +185,16 @@ export class McpProxy {
     this.run = this.guard.startRun({ requester: `session-${randomId(6)}`, agent: c.name ? redactText(cleanForDisplay(c.name, 80)).text : serverName(opts.command, opts.args) });
     this.done = new Promise((r) => { this.finish = r; });
 
-    // No shell, on any platform: the arguments go to the program exactly as given.
+    // No shell: the arguments go to the program exactly as given. The one exception is a batch file on Windows (npx is
+    // npx.cmd there), which can only run through cmd.exe; launchSpec escapes every argument for it, see launch.ts.
     // Secrets go only into the server's environment, never into the proxy's own. TAINTWALL_SECRET_* never goes there.
     const env = childEnv(opts.env ?? process.env, opts.secretEnv);
+    const launch = launchSpec(opts.command, opts.args, { env });
     // With secrets, the server's stderr is read line by line and scrubbed (a server may log its own key).
-    this.child = spawn(opts.command, opts.args, { stdio: ["pipe", "pipe", this.scrub.active ? "pipe" : "inherit"], env });
+    this.child = spawn(launch.command, launch.args, {
+      stdio: ["pipe", "pipe", this.scrub.active ? "pipe" : "inherit"], env,
+      ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    });
     if (this.scrub.active && this.child.stderr) this.pipeStderr(this.child.stderr, opts.stderr ?? process.stderr);
     this.child.on("error", (e) => {
       this.log(`could not start the MCP server: ${(e as NodeJS.ErrnoException).code ?? e.message}`);
