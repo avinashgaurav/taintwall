@@ -1,6 +1,8 @@
 // In-memory stores. Good for tests, scripts and a single long-running process. Everything is lost on restart, and two
 // server instances do not share it: use postgresStores() for that.
-import type { ApprovalRecord, ApprovalStatus, ApprovalStore, DeviceRecord, DeviceStore, EgressStore, KillStore, RateStore, Stores } from "./types.js";
+import { AUDIT_GENESIS } from "../audit-chain.js";
+import type { AuditEvent } from "../types.js";
+import type { ApprovalRecord, ApprovalStatus, ApprovalStore, AuditStore, DeviceRecord, DeviceStore, EgressStore, KillStore, RateStore, Stores } from "./types.js";
 
 const clone = <T>(v: T): T => structuredClone(v);
 
@@ -118,6 +120,18 @@ export class MemoryDeviceStore implements DeviceStore {
   }
 }
 
+export class MemoryAuditStore implements AuditStore {
+  private entries: AuditEvent[] = [];
+  // No await between reading the end and pushing: JavaScript runs this in one step, so parallel calls never fork.
+  async append(seal: (prev: string, seq: number) => AuditEvent) {
+    const last = this.entries[this.entries.length - 1];
+    const e = clone(seal(last?.hash ?? AUDIT_GENESIS, this.entries.length));
+    this.entries.push(e);
+    return clone(e);
+  }
+  async list() { return this.entries.map(clone); }
+}
+
 export function memoryStores(): Stores {
-  return { approvals: new MemoryApprovalStore(), rate: new MemoryRateStore(), egress: new MemoryEgressStore(), kill: new MemoryKillStore(), devices: new MemoryDeviceStore() };
+  return { approvals: new MemoryApprovalStore(), rate: new MemoryRateStore(), egress: new MemoryEgressStore(), kill: new MemoryKillStore(), devices: new MemoryDeviceStore(), audit: new MemoryAuditStore() };
 }

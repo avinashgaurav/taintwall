@@ -6,6 +6,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { setMaxListeners } from "node:events";
 import { Approvals, type ApprovalAnswer, type ApprovalsOptions, type DecideResult } from "./approvals.js";
+import { sealAuditEvent, verifyAuditChain, type AuditChainResult } from "./audit-chain.js";
 import { checkBudget, DEFAULT_LIMITS, emptyLedger, mergeLimits } from "./budget.js";
 import { DeviceRegistry } from "./devices.js";
 import { EgressLog } from "./egress.js";
@@ -59,6 +60,11 @@ export interface GuardOptions {
   audit?: AuditSink;
   /** Put redacted arguments in audit events. Default false. */
   auditArgs?: boolean;
+  /** Tamper-evident audit log. Every audit event is added to one hash chain in `stores.audit` (seq, prev, hash) and
+   *  then passed to `audit` (if set) with those fields. `true` keys the chain with a key derived from
+   *  `approvals.hashKey` (which must then be set, 16 bytes or more); or pass `{ key }`. Check it with
+   *  guard.verifyAudit() or verifyAuditChain(). Default off. */
+  auditChain?: boolean | { key: string | Buffer };
   /** Time zone for the egress log's days. Default "UTC". */
   egressTimeZone?: string;
   /** Stop waiting for a tool after this long, so a hung tool cannot hold its run forever. Default 2 minutes. A tool's
@@ -103,6 +109,7 @@ export class Guard {
   /** Marks the guard's own store and audit calls, so the egress guard never holds them. */
   private readonly internal = new AsyncLocalStorage<true>();
   private killedLocal = false;
+  private chainKey: string | Buffer | null = null;
   private killCache: { at: number; value: boolean } | null = null;
 
   constructor(private opts: GuardOptions = {}) {
@@ -112,7 +119,18 @@ export class Guard {
     // Store and audit calls run in the guard's own context: a database connection opened from inside a tainted run is
     // the guard's, not the run's, and the egress guard lets it through.
     this.stores = { approvals: this.internalOnly(given.approvals), rate: this.internalOnly(given.rate), egress: this.internalOnly(given.egress), kill: this.internalOnly(given.kill), devices: this.internalOnly(given.devices) };
-    if (opts.audit) { const sink = opts.audit; this.opts = { ...opts, audit: { write: (e) => this.internal.run(true, () => sink.write(e)) } }; }
+    if (given.audit) this.stores.audit = this.internalOnly(given.audit);
+    if (opts.auditChain) {
+      if (!this.stores.audit) throw new Error("taintwall: auditChain needs stores.audit");
+      const chain = this.stores.audit, sink = opts.audit;
+      // Seal into the chain first, then hand the sealed entry to the user's sink. The key is set below, once
+      // approvals exist; no event can be written before the constructor ends.
+      this.opts = { ...opts, audit: { write: async (e) => {
+        const key = this.chainKey!;
+        const sealed = await chain.append((prev, seq) => sealAuditEvent(e, prev, seq, key));
+        if (sink) await this.internal.run(true, () => sink.write(sealed));
+      } } };
+    } else if (opts.audit) { const sink = opts.audit; this.opts = { ...opts, audit: { write: (e) => this.internal.run(true, () => sink.write(e)) } }; }
     const tools: Record<string, ToolPolicy> = { ...(opts.policy?.tools ?? {}) };
     const perTool: Record<string, Limit> = { ...(opts.rateLimits?.perTool ?? {}) };
     for (const d of opts.tools ?? []) {
@@ -124,6 +142,11 @@ export class Guard {
     this.policy = new Policy({ ...(opts.policy ?? {}), tools });
     this.rate = new RateLimiter(this.stores.rate, { ...(opts.rateLimits ?? {}), perTool }, this.now);
     this.approvals = new Approvals(this.stores.approvals, { ...(opts.approvals ?? {}), audit: this.opts.audit, now: this.now });
+    if (opts.auditChain) {
+      const given = typeof opts.auditChain === "object" ? opts.auditChain.key : this.approvals.derivedKey("audit-chain");
+      if (!given || given.length === 0) throw new Error("taintwall: auditChain needs a key. Set approvals.hashKey (16 bytes or more) or pass auditChain: { key }.");
+      this.chainKey = given;
+    }
     this.egress = new EgressLog(this.stores.egress, opts.egressTimeZone ?? "UTC", this.now);
     this.devices = new DeviceRegistry(this.stores.devices, { now: this.now });
     for (const g of [...(opts.paths?.allow ?? []), ...(opts.paths?.deny ?? [])]) globToRegExp(g);   // bad globs fail here
@@ -213,6 +236,13 @@ export class Guard {
     const out: { run: Run; idleMs: number }[] = [];
     for (const { run, seen } of this.active.values()) if (run.taint.tainted && !run.signal.aborted) out.push({ run, idleMs: now - seen });
     return out;
+  }
+
+  /** Checks the audit chain in stores.audit (needs auditChain on). Pass the `head` you saved earlier to also catch
+   *  entries cut from the end. */
+  async verifyAudit(opts: { head?: string } = {}): Promise<AuditChainResult> {
+    if (!this.chainKey || !this.stores.audit) throw new Error("taintwall: verifyAudit needs the auditChain option");
+    return verifyAuditChain(await this.stores.audit.list(), this.chainKey, opts);
   }
 
   /** @internal True inside the guard's own store and audit calls. */

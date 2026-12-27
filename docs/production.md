@@ -1,4 +1,4 @@
-# Running in production: Postgres, kill switch, encryption and device keys
+# Running in production: Postgres, kill switch, audit chain, encryption and device keys
 
 [Back to the README](../README.md)
 
@@ -22,6 +22,34 @@ guard.onKill(() => queue.pause());
 await guard.kill();   // { expiredApprovals, abortedRuns, revokedDevices, handlersFailed, storeErrors }
 await guard.revive(); // revoked devices stay revoked (re-register them with { replaceRevoked: true })
 ```
+
+## Tamper-evident audit log
+
+Turn on `auditChain` and every audit event joins one hash chain. Each entry gets `seq` (0, 1, 2, ...), `prev` (the hash of the entry before it) and `hash` (HMAC-SHA256 over the entry and `prev`). Editing, deleting, reordering or inserting an entry breaks the chain.
+
+```ts
+import { createGuard, verifyAuditChain } from "taintwall";
+
+const guard = createGuard({
+  stores: postgresStores(sql),       // the chain lives in stores.audit
+  approvals: { approver, hashKey: process.env.TAINTWALL_HASH_KEY! },
+  auditChain: true,                  // keyed from approvals.hashKey; or auditChain: { key }
+  audit: { write: (e) => log.info(e) }, // optional: gets each entry with seq, prev and hash
+});
+
+const res = await guard.verifyAudit(); // { ok: true, count, head } or { ok: false, index, reason }
+```
+
+- **Off by default.** Without `auditChain`, nothing changes.
+- **The key.** `true` derives a key from `approvals.hashKey` (HKDF, label `audit-chain`), so every server shares it. Keep it out of the database: anyone with the key and write access can rebuild a valid chain.
+- **One chain per store**, not per requester. A per-requester chain would let someone drop one person's whole history without a trace. Filter by `requester` when you read.
+- **Where it lives.** `memoryStores()` and `postgresStores()` include an audit store. For one machine, use `stores: { audit: new FileAuditStore(dir) }` (one JSON line per entry, a private folder).
+- **Many writers.** Memory appends in one synchronous step. The file store appends under a lock file. Postgres inserts at `seq + 1` with `on conflict do nothing` and retries if another server took that place first; it needs no transaction, so it works through a pool.
+- **Reasons.** `changed` (content does not match its hash), `deleted` (entries before this one are gone), `reordered`, `inserted` (forged, or a real one copied in again). A chain cannot show that entries were cut from the end: save `head` somewhere else now and then, and pass it back with `verifyAudit({ head })` to get `truncated`.
+- **Offline check.** `verifyAuditChain(entries, key)` works on any list of entries, for example an export.
+- Entries are the same redacted events as before. Arguments are only there with `auditArgs`, and redacted.
+
+**Postgres migration.** 0.5 adds a `taintwall_audit` table. Run `migrate(sql)` again (or `schema.sql`); it only adds the table and leaves the rest alone.
 
 ## Field encryption and device keys
 

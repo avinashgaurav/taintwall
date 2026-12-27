@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Tamper-evident audit log.** New `auditChain` guard option (off by default). Each audit event gets `seq`, `prev`
+  and `hash` (HMAC-SHA256, keyed from `approvals.hashKey` or `auditChain: { key }`), kept in one chain per store.
+  `guard.verifyAudit()` and `verifyAuditChain(entries, key)` return `{ ok: true }` or the first bad index with a
+  reason: changed, deleted, reordered, inserted, or truncated (with a saved `head`).
+- New `AuditStore` (optional in `Stores`): memory, `FileAuditStore` (lock file) and Postgres (unique `seq`, retry on
+  conflict). Safe with many parallel writers.
+- Postgres: new `taintwall_audit` table. Run `migrate(sql)` again; nothing else changes. No new dependencies.
+
 ## 0.4.0 (2026-12-27)
 
 No breaking changes: everything new is opt in, and `typescript` is an optional peer used only by `taintwall check`.

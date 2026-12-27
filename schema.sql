@@ -61,3 +61,12 @@ create table if not exists taintwall_seen_requests (
   at bigint not null
 );
 create index if not exists taintwall_seen_requests_at on taintwall_seen_requests (at);
+
+-- Added in 0.5: the audit chain (only written with the guard's auditChain option). Each entry is kept as the exact
+-- JSON that was hashed. seq is the primary key, so two servers can never both add the same place in the chain.
+create table if not exists taintwall_audit (
+  seq bigint primary key,
+  at bigint not null,
+  hash text not null,
+  entry text not null
+);

@@ -10,11 +10,13 @@
 //
 // Once a request is finished (executed, denied, expired, failed, unknown) its arguments, result and card text are
 // removed from the file. Only waiting and running requests keep their exact arguments, because those are what run.
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync, chmodSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import type { ApprovalAnswer } from "../approvals.js";
-import type { ApprovalRecord, ApprovalStatus, ApprovalStore } from "./types.js";
+import { AUDIT_GENESIS } from "../audit-chain.js";
+import type { AuditEvent } from "../types.js";
+import type { ApprovalRecord, ApprovalStatus, ApprovalStore, AuditStore } from "./types.js";
 
 interface FileData {
   version: 1;
@@ -321,5 +323,76 @@ export class FileApprovalStore implements ApprovalStore {
   async deleteAnswer(id: string): Promise<void> {
     if (!own(this.read().answers, id)) return;
     await this.change((d) => { delete d.answers[id]; });
+  }
+}
+
+/** An audit chain in a file: one JSON entry per line (`audit.jsonl`, 0600, in a 0700 folder). Each append takes the
+ *  folder's audit lock, reads the last line for its hash and seq, and appends one line, so processes sharing the
+ *  folder never fork the chain. Only the end of the file is read on append. */
+export class FileAuditStore implements AuditStore {
+  readonly path: string;
+  private readonly lockPath: string;
+
+  constructor(readonly dir: string) {
+    ensurePrivateDir(dir);
+    this.path = join(dir, "audit.jsonl");
+    this.lockPath = join(dir, "audit.lock");
+  }
+
+  private open(flags: string): number | null {
+    let fd: number;
+    try { fd = openSync(this.path, flags, 0o600); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; }
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) throw new Error(`taintwall: ${this.path} is not a plain file`);
+      checkPrivate(this.path, st, "file");
+      return fd;
+    } catch (e) { closeSync(fd); throw e; }
+  }
+
+  /** The last entry, read backwards from the end of the file. */
+  private last(fd: number): AuditEvent | null {
+    const size = fstatSync(fd).size;
+    if (size === 0) return null;
+    let text = "";
+    for (let end = size; end > 0;) {
+      const start = Math.max(0, end - 65536);
+      const buf = Buffer.alloc(end - start);
+      readSync(fd, buf, 0, buf.length, start);
+      text = buf.toString("utf8") + text;
+      end = start;
+      const body = text.endsWith("\n") ? text.slice(0, -1) : text;
+      if (body.includes("\n") || end === 0) {
+        if (!text.endsWith("\n")) throw new Error(`taintwall: ${this.path} ends in a half-written line; fix it before adding more`);
+        try { return JSON.parse(body.slice(body.lastIndexOf("\n") + 1)) as AuditEvent; } catch { throw new Error(`taintwall: ${this.path} is damaged; fix it before adding more`); }
+      }
+    }
+    return null;
+  }
+
+  async append(seal: (prev: string, seq: number) => AuditEvent): Promise<AuditEvent> {
+    return withFileLock(this.lockPath, () => {
+      const fd = this.open("a+")!;
+      try {
+        const last = this.last(fd);
+        const e = seal(last?.hash ?? AUDIT_GENESIS, last ? (last.seq ?? -1) + 1 : 0);
+        writeSync(fd, `${JSON.stringify(e)}\n`);
+        fsyncSync(fd);
+        return clone(e);
+      } finally {
+        closeSync(fd);
+      }
+    });
+  }
+
+  async list(): Promise<AuditEvent[]> {
+    const fd = this.open("r");
+    if (fd === null) return [];
+    let text: string;
+    try { text = readFileSync(fd, "utf8"); } finally { closeSync(fd); }
+    return text.split("\n").filter((l) => l.length > 0).map((l) => {
+      // A line that is not JSON stays in place without a hash, so verifyAuditChain points at it.
+      try { return JSON.parse(l) as AuditEvent; } catch { return { at: 0, runId: "", requester: "", agent: "", tool: "", outcome: "unknown", reason: "unreadable line" } as AuditEvent; }
+    });
   }
 }
