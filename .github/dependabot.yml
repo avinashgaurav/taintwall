@@ -21,11 +21,19 @@ updates:
       # openai 7 needs Node 22+; CI still tests Node 20.
       - dependency-name: openai
         update-types: [version-update:semver-major]
-      # Types must match the oldest supported Node (20).
+      # Stay on the Node 22 types line until the engines floor changes.
       - dependency-name: "@types/node"
         update-types: [version-update:semver-major]
-      # 0.x OpenTelemetry bumps need @opentelemetry/api 1.10, which genkit does not allow yet.
-      - dependency-name: "@opentelemetry/*"
+      # vitest 5 needs Node 22.12+; 4.x still supports Node 20.
+      - dependency-name: vitest
+        versions: [">=5"]
+      # 0.x exporter bumps need @opentelemetry/api 1.10, which genkit does not allow yet.
+      - dependency-name: "@opentelemetry/exporter-metrics-otlp-http"
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: "@opentelemetry/exporter-trace-otlp-http"
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      # pglite is 0.x, so its "minor" bumps can break; bring them in by hand.
+      - dependency-name: "@electric-sql/pglite"
         update-types: [version-update:semver-major, version-update:semver-minor]
   - package-ecosystem: github-actions
     directory: /
