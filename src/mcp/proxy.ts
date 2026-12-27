@@ -192,7 +192,7 @@ export class McpProxy {
     const launch = launchSpec(opts.command, opts.args, { env });
     // With secrets, the server's stderr is read line by line and scrubbed (a server may log its own key).
     this.child = spawn(launch.command, launch.args, {
-      stdio: ["pipe", "pipe", this.scrub.active ? "pipe" : "inherit"], env,
+      stdio: ["pipe", "pipe", this.scrub.active ? "pipe" : "inherit"], env: launch.env ? { ...env, ...launch.env } : env,
       ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
     if (this.scrub.active && this.child.stderr) this.pipeStderr(this.child.stderr, opts.stderr ?? process.stderr);
