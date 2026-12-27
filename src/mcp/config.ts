@@ -139,8 +139,10 @@ export function validateConfig(c: unknown): ProxyConfig {
 export const PRESETS: Record<string, Record<string, ToolPolicy>> = {
   // @modelcontextprotocol/server-filesystem. Reads run freely and taint the session: the files are yours, but they can
   // hold outside text (a downloaded page, an email saved to disk), and file names can too. Writes run until the session
-  // is tainted, then need approval. Moving a file always needs approval. get_file_info and list_allowed_directories
-  // return only metadata and the server's own folder list, so they don't taint.
+  // is tainted, then need approval. edit_file also taints: its answer is a diff, which shows the file's text. Moving a
+  // file always needs approval. get_file_info and list_allowed_directories return only metadata and the server's own
+  // folder list, so they don't taint. read_file is deprecated upstream in favour of read_text_file; it is listed for
+  // older versions of the server.
   filesystem: {
     read_file: { level: "read", taints: true, pathArgs: ["path"] },
     read_text_file: { level: "read", taints: true, pathArgs: ["path"] },
@@ -153,7 +155,7 @@ export const PRESETS: Record<string, Record<string, ToolPolicy>> = {
     get_file_info: { level: "read", taints: false, pathArgs: ["path"] },
     list_allowed_directories: { level: "read", taints: false },
     write_file: { level: "write", pathArgs: ["path"] },
-    edit_file: { level: "write", pathArgs: ["path"] },
+    edit_file: { level: "write", taints: true, pathArgs: ["path"] },
     create_directory: { level: "write", pathArgs: ["path"] },
     move_file: { level: "critical", pathArgs: ["source", "destination"] },
   },

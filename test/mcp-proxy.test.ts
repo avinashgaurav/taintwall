@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { approveCommand, denyCommand, pendingCommand, type CliIO } from "../src/mcp/cli.js";
 import { applyPreset, PRESETS, validateConfig, toPolicy } from "../src/mcp/config.js";
 import { Policy } from "../src/policy.js";
+import { checkPath } from "../src/paths.js";
 import { cleanForDisplay, redactToolResult } from "../src/mcp/proxy.js";
 import { showCommand } from "../src/mcp/cli.js";
 import { argsCard } from "../src/mcp/display.js";
@@ -789,7 +790,7 @@ describe("mcp proxy: presets", () => {
       ["get_file_info", "read", false, ["path"]],
       ["list_allowed_directories", "read", false, undefined],
       ["write_file", "write", false, ["path"]],
-      ["edit_file", "write", false, ["path"]],
+      ["edit_file", "write", true, ["path"]],
       ["create_directory", "write", false, ["path"]],
       ["move_file", "critical", false, ["source", "destination"]],
     ];
@@ -815,6 +816,12 @@ describe("mcp proxy: presets", () => {
     // The preset itself is not changed by a merge.
     c.policy!.tools!.move_file!.pathArgs!.push("x");
     expect(PRESETS.filesystem!.move_file!.pathArgs).toEqual(["source", "destination"]);
+  });
+
+  it("the paths.deny example in the docs blocks .git, shell startup files and editor settings", () => {
+    const r = { root: "/Users/me/notes", deny: ["**/.git/**", "**/.github/**", "**/.vscode/**", "**/.idea/**", "**/.env", "**/.bashrc", "**/.zshrc", "**/.profile", "**/.bash_profile"] };
+    for (const p of ["/Users/me/notes/.git/hooks/pre-commit", ".git/config", "/Users/me/notes/.zshrc", "sub/.vscode/tasks.json", "/Users/me/notes/.github/workflows/x.yml", "a/.env"]) expect(checkPath(p, r), p).toBeTruthy();
+    for (const p of ["/Users/me/notes/a.md", "b/c.txt", "/Users/me/notes/git/notes.md"]) expect(checkPath(p, r), p).toBeNull();
   });
 
   it("an unknown preset is refused with the list of presets", () => {

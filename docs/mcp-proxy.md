@@ -31,7 +31,7 @@ For the filesystem server you can skip the config file and use the built-in pres
 npx -y taintwall-mcp --preset filesystem -- npx -y @modelcontextprotocol/server-filesystem /Users/me/notes
 ```
 
-On Windows the same commands work as written: the proxy runs `npx.cmd` through `cmd.exe` for you (see
+Windows (experimental): the same commands work as written. The proxy runs `npx.cmd` through `cmd.exe` for you (see
 [Windows batch files](#known-limits)).
 
 ### Claude Desktop
@@ -133,12 +133,13 @@ tool, whole. Everything else in the config (budget, paths, `defaultLevel`) appli
 
 | Tool | Level | Taints | Path arguments |
 | --- | --- | --- | --- |
-| `read_file`, `read_text_file`, `read_media_file` | read | yes | `path` |
+| `read_file` (deprecated by the server; use `read_text_file`), `read_text_file`, `read_media_file` | read | yes | `path` |
 | `read_multiple_files` | read | yes | `paths` |
 | `list_directory`, `list_directory_with_sizes`, `directory_tree`, `search_files` | read | yes | `path` |
 | `get_file_info` | read | no | `path` |
 | `list_allowed_directories` | read | no | none |
-| `write_file`, `edit_file`, `create_directory` | write | no | `path` |
+| `edit_file` | write | yes | `path` |
+| `write_file`, `create_directory` | write | no | `path` |
 | `move_file` | critical | no | `source`, `destination` |
 
 What this means in use:
@@ -146,6 +147,7 @@ What this means in use:
 - Reads and listings run without asking.
 - Writes run without asking until the session reads a file or lists a folder. After that, each write waits for a
   person, because what was read could have told the agent to write it.
+- `edit_file` also taints: its answer is a diff, which shows the file's text.
 - Moving a file always waits for a person.
 - A tool the server adds later, and that the preset doesn't list, waits for a person (the safe default).
 
@@ -158,8 +160,23 @@ don't taint. If a folder holds only text you wrote yourself, you can turn taint 
 { "policy": { "tools": { "read_text_file": { "level": "read", "taints": false, "pathArgs": ["path"] } } } }
 ```
 
-The path arguments are shown first on approval cards. To limit which files the tools may touch, add `paths` in a
-config (see [path rules](path-rules.md)).
+**While the session is clean, writes don't ask.** Until the session has read something, `write_file` and `edit_file`
+can overwrite any file in the folders you gave the server, and `create_directory` can add folders. That includes
+files that change what runs later: `.git/hooks`, shell startup files such as `.bashrc` or `.zshrc`, and editor
+settings such as `.vscode/tasks.json`. Give the server only the folders it needs, and block those files with `paths`
+in a config (see [path rules](path-rules.md)). Set `root` to the folder you gave the server:
+
+```json
+{
+  "paths": {
+    "root": "/Users/me/notes",
+    "deny": ["**/.git/**", "**/.github/**", "**/.vscode/**", "**/.idea/**", "**/.env", "**/.bashrc", "**/.zshrc", "**/.profile", "**/.bash_profile"]
+  }
+}
+```
+
+Use it with the preset: `taintwall-mcp --preset filesystem --config /Users/me/taintwall.mcp.json -- ...`. Calls to a
+denied path are blocked. The path arguments are also shown first on approval cards.
 
 ## Keep keys out of the AI app
 
@@ -355,12 +372,15 @@ Logs go to stderr only (stdout is the protocol). They say what happened (allowed
 - **Not checked:** tool descriptions from `tools/list`, notifications from the server, and requests from the server to the client (sampling, roots, the server's own elicitation). They pass through as they are, and they don't taint the session.
 - **MCP tasks** aren't passed on: `tasks/*` requests are refused and the server's tasks capability is hidden from the client.
 - **Lock takeover.** When a process dies holding the approvals lock, the next one takes the lock over after 10 seconds. If three processes hit that exact moment, there is a very small window where two could both write. It needs a crashed process and three processes at once.
-- **Windows batch files.** On Windows, `npx`, `npm`, `pnpm`, `yarn` and `bunx` are batch files (`npx.cmd`), which
-  only run through `cmd.exe`. The proxy finds the command on PATH and, for a `.cmd` or `.bat`, runs it through
-  `cmd.exe` with every argument quoted and escaped, so the usual `npx -y ...` command works as is. A `.exe` runs
-  directly, with no shell. `cmd.exe` can't pass `"`, `%`, `!` or a line break through a batch file safely, so an
-  argument with one of those is refused and the server does not start. Run the server's `.exe`, or `node` with its
-  script, instead.
+- **Windows batch files (experimental).** On Windows, `npx`, `npm`, `pnpm`, `yarn` and `bunx` are batch files
+  (`npx.cmd`), which only run through `cmd.exe`. The proxy finds the command on PATH, like `cmd.exe` but never in the
+  current folder: only absolute PATH folders count, and only `.com`, `.exe`, `.bat` and `.cmd` files. A name it can't
+  find is refused with `cannot find "<name>" on PATH`. A `.exe` runs directly, with no shell. A `.cmd` or `.bat` runs
+  through `cmd.exe` (by its full path) with every argument quoted and escaped, so the usual `npx -y ...` command works
+  as is. The batch file gets `NoDefaultCurrentDirectoryInExePath=1`, so programs it starts are not looked up in the
+  current folder either. `cmd.exe` can't pass `"`, `%`, `!`, a line break, another control character or a fullwidth
+  quote through a batch file safely, so an argument with one of those is refused and the server does not start. Run
+  the server's `.exe`, or `node` with its script, instead.
 - **Taint is per server.** If the agent reads an email through one server and sends it through another, each proxy only sees its own side. Put both sets of tools behind one server, or make the sending tools `critical`.
 - **The proxy can't see what the user typed**, so every `urlArgs` web address needs approval.
 - **JSON-RPC batches** (from older MCP versions) are split, and their answers come back one by one.
