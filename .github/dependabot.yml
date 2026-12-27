@@ -6,8 +6,27 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
+      # Only small updates are grouped. Major dev updates arrive as separate PRs
+      # so each can be tested on its own.
       dev-dependencies:
         dependency-type: development
+        update-types: [minor, patch]
+    ignore:
+      # undici 8 needs Node 22.19+; taintwall supports Node 20.
+      - dependency-name: undici
+        update-types: [version-update:semver-major]
+      # TypeScript 7 drops the compiler API that `taintwall check` uses.
+      - dependency-name: typescript
+        update-types: [version-update:semver-major]
+      # openai 7 needs Node 22+; CI still tests Node 20.
+      - dependency-name: openai
+        update-types: [version-update:semver-major]
+      # Types must match the oldest supported Node (20).
+      - dependency-name: "@types/node"
+        update-types: [version-update:semver-major]
+      # 0.x OpenTelemetry bumps need @opentelemetry/api 1.10, which genkit does not allow yet.
+      - dependency-name: "@opentelemetry/*"
+        update-types: [version-update:semver-major, version-update:semver-minor]
   - package-ecosystem: github-actions
     directory: /
     schedule:
