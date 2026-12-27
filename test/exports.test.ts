@@ -4,6 +4,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import * as main from "../src/index.js";
 import * as postgres from "../src/stores/postgres.js";
 import * as fetchMod from "../src/netguard.js";
+import * as egressGuard from "../src/egress-guard.js";
 import * as vercel from "../src/adapters/vercel-ai.js";
 import * as claude from "../src/adapters/claude.js";
 import * as gemini from "../src/adapters/gemini.js";
@@ -14,7 +15,7 @@ import * as adk from "../src/adapters/adk.js";
 import * as openai from "../src/adapters/openai.js";
 
 const modules: Record<string, Record<string, unknown>> = {
-  taintwall: main, "taintwall/postgres": postgres, "taintwall/fetch": fetchMod,
+  taintwall: main, "taintwall/postgres": postgres, "taintwall/fetch": fetchMod, "taintwall/egress-guard": egressGuard,
   "taintwall/adapters/vercel-ai": vercel, "taintwall/adapters/claude": claude, "taintwall/adapters/gemini": gemini, "taintwall/adapters/strands": strands, "taintwall/adapters/langchain": langchain,
   "taintwall/adapters/genkit": genkitAdapter,
   "taintwall/adapters/adk": adk,

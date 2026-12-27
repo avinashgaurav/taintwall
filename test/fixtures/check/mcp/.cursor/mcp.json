@@ -1,0 +1,6 @@
+{
+  // Cursor allows comments
+  "mcpServers": {
+    "fs": { "command": "node", "args": ["./fs-server.js", "Q7xK2mP9vR4tY8wZ1nB5cD3f"], },
+  },
+}
