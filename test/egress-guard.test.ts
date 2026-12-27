@@ -91,7 +91,7 @@ describe("egress guard: who gets through", () => {
     const guard = setup({ mode: "block" });
     const run = await taintedRun(guard);
     await guard.withRun(run, async () => {
-      await expect(fetch(url("/leak?secret=1"))).rejects.toMatchObject({ code: "egress_blocked", reason: "needs_approval" });
+      await expect(fetch(url("/leak?to=s3cr3tvalue"))).rejects.toMatchObject({ code: "egress_blocked", reason: "needs_approval" });
       await expect(httpGet(url("/leak2"))).rejects.toBeInstanceOf(EgressBlockedError);
       await expect(new Promise((resolve, reject) => {
         const req = https.request("https://files.example.com/upload", { method: "POST" }, resolve);
@@ -105,8 +105,8 @@ describe("egress guard: who gets through", () => {
     expect(cards.length).toBe(4);
     // The query is hidden on the card and in the stored arguments; only its hash is kept.
     const leak = cards.find((c) => (c.args as { path: string }).path === "/leak")!;
-    expect(JSON.stringify(leak)).not.toContain("secret");
-    expect(leak.summary).toContain("query hidden");
+    expect(JSON.stringify(leak)).not.toContain("s3cr3tvalue");
+    expect(leak.summary).toContain("/leak?to=…");
   });
 
   it("catches clients that open their own sockets (the undici package) at the socket layer", async () => {
@@ -199,12 +199,13 @@ describe("egress guard: ask mode (default)", () => {
     expect(await (await p).text()).toBe("ok");
     expect(hits).toEqual(["POST /hold?x=1"]);
     expect(cards).toHaveLength(1);
-    expect(cards[0]).toMatchObject({ approvalId: id, method: "POST", host: "127.0.0.1", port: httpPort, path: "/hold", requester: "u1" });
+    expect(cards[0]).toMatchObject({ approvalId: id, method: "POST", host: "127.0.0.1", port: httpPort, path: "/hold?x=…", requester: "u1", bodySize: 7, taintSources: ["read_mail"], noRunContext: false });
     expect(audit.events.some((e) => e.tool === EGRESS_TOOL && e.outcome === "allowed" && e.approvalId === id)).toBe(true);
   });
 
   it("holds http.request and net.connect too, then lets them go", async () => {
-    const guard = setup();
+    const cards: EgressCard[] = [];
+    const guard = setup({ onAsk: (c) => { cards.push(c); } });
     const run = await taintedRun(guard);
     const a = guard.withRun(run, () => httpGet(url("/h")));
     await answer(guard, true);
@@ -213,6 +214,8 @@ describe("egress guard: ask mode (default)", () => {
     await answer(guard, true);
     expect(await b).toBe("bye");
     expect(hits).toEqual(["GET /h", "tcp smtp"]);
+    expect(cards[1]).toMatchObject({ scheme: "tcp", bodySize: "unknown" });
+    expect(cards[1]!.note).toMatch(/only the host and port/);
   });
 
   it("fails with the approval id when denied", async () => {
@@ -244,7 +247,8 @@ describe("egress guard: ask mode (default)", () => {
     const run2 = await taintedRun(guard);
     const q = guard.withRun(run2, () => fetch(url("/stop2"), { signal: ctrl.signal }));
     setTimeout(() => ctrl.abort(), 50);
-    await expect(q).rejects.toMatchObject({ reason: "stopped" });
+    // The caller's own abort comes back as the usual AbortError, not as an egress error.
+    await expect(q).rejects.toMatchObject({ name: "AbortError" });
     expect(hits).toEqual([]);
   });
 
@@ -287,5 +291,165 @@ describe("egress guard: install and uninstall", () => {
   it("rejects bad allow entries", () => {
     const guard = createGuard();
     expect(() => installEgressGuard(guard, { allow: ["bad host/x"] })).toThrow(/bad egress allow entry/);
+  });
+});
+
+describe("egress guard: review fixes", () => {
+  it("holds traffic with no run context while a run is tainted (default tainted-process), and not after it ends", async () => {
+    const cards: EgressCard[] = [];
+    const guard = setup({ mode: "block", onAsk: (c) => { cards.push(c); } });
+    expect(await (await fetch(url("/before"))).text()).toBe("ok");
+    const run = await taintedRun(guard);
+    // Not inside withRun: as if fired from an older timer or pool.
+    await expect(fetch(url("/escape"))).rejects.toMatchObject({ reason: "needs_approval" });
+    expect(cards[0]).toMatchObject({ noRunContext: true, runId: run.id });
+    expect(cards[0]!.summary).toMatch(/No run context; a run in this process has read outside text/);
+    guard.endRun(run);
+    expect(await (await fetch(url("/after"))).text()).toBe("ok");
+    expect(hits).toEqual(["GET /before", "GET /after"]);
+  });
+
+  it('outsideRun "allow" lets traffic with no run context through (weaker, opt in)', async () => {
+    const guard = setup({ mode: "block", outsideRun: "allow" });
+    await taintedRun(guard);
+    expect(await (await fetch(url("/loose"))).text()).toBe("ok");
+  });
+
+  it("keeps the caller's http agent for allowed and approved requests", async () => {
+    class RecordingAgent extends http.Agent {
+      used = 0;
+      override createConnection(...a: Parameters<http.Agent["createConnection"]>) { this.used++; return super.createConnection(...a); }
+    }
+    const agent = new RecordingAgent();
+    const guard = setup();
+    const get = (p: string) => new Promise<string>((resolve, reject) => {
+      const req = http.request(url(p), { agent }, (res) => { let b = ""; res.on("data", (d) => (b += d)); res.on("end", () => resolve(b)); });
+      req.on("error", reject);
+      req.end();
+    });
+    expect(await get("/plain")).toBe("ok");
+    const run = await taintedRun(guard);
+    const p = guard.withRun(run, () => get("/approved"));
+    await answer(guard, true);
+    expect(await p).toBe("ok");
+    expect(agent.used).toBeGreaterThanOrEqual(1);
+    expect(hits).toEqual(["GET /plain", "GET /approved"]);
+    agent.destroy();
+  });
+
+  it("block mode: two identical retries at once, only one passes", async () => {
+    const guard = setup({ mode: "block" });
+    const run = await taintedRun(guard);
+    await guard.withRun(run, async () => {
+      await expect(fetch(url("/twice"))).rejects.toMatchObject({ reason: "needs_approval" });
+      await answer(guard, true);
+      const results = await Promise.all([fetch(url("/twice")).then(() => "ok", (e) => e.reason), fetch(url("/twice")).then(() => "ok", (e) => e.reason)]);
+      expect(results.sort()).toEqual(["needs_approval", "ok"]);
+    });
+    expect(hits).toEqual(["GET /twice"]);
+  });
+
+  it("block mode: an approval for one run does not unlock the same request in another run of the same user", async () => {
+    const guard = setup({ mode: "block" });
+    const r1 = await taintedRun(guard, "u1");
+    const r2 = await taintedRun(guard, "u1");
+    await guard.withRun(r1, () => expect(fetch(url("/mine"))).rejects.toMatchObject({ reason: "needs_approval" }));
+    await answer(guard, true);
+    await guard.withRun(r2, () => expect(fetch(url("/mine"))).rejects.toMatchObject({ reason: "needs_approval" }));
+    expect(hits).toEqual([]);
+  });
+
+  it("a held http request that is destroyed releases its hold and withdraws its approval request", async () => {
+    const guard = setup();
+    const run = await taintedRun(guard);
+    const ctrl = new AbortController();
+    const reqs = guard.withRun(run, () => [
+      http.request(url("/gone")),
+      http.request({ host: "127.0.0.1", port: httpPort, path: "/gone2", signal: ctrl.signal }),
+    ]);
+    const closed = reqs.map((r) => new Promise((res) => { r.on("error", () => {}); r.on("close", res); r.end(); }));
+    while ((await guard.pending()).length < 2) await new Promise((r) => setTimeout(r, 10));
+    const ids = (await guard.pending()).map((r) => r.id);
+    reqs[0]!.destroy();
+    ctrl.abort();
+    await Promise.all(closed);
+    await new Promise((r) => setTimeout(r, 50));
+    for (const id of ids) expect((await guard.stores.approvals.get(id))?.status).toBe("expired");
+    expect(hits).toEqual([]);
+  });
+
+  it("uninstall out of order leaves no zombie, and a second copy cannot install twice", async () => {
+    const native = globalThis.fetch;
+    const guard = setup({ mode: "block" });
+    expect((globalThis as Record<symbol, unknown>)[Symbol.for("taintwall.egressGuard.installed")]).toBe(true);
+    const ours = globalThis.fetch;
+    const theirs = (async (i: string | URL | Request, init?: RequestInit) => ours(i, init)) as typeof fetch;
+    globalThis.fetch = theirs;
+    uninstall!(); uninstall = null;
+    expect(globalThis.fetch).toBe(theirs);   // someone else's wrapper stays in place
+    const run = await taintedRun(guard);
+    expect(await (await guard.withRun(run, () => fetch(url("/passthrough")))).text()).toBe("ok");
+    expect((globalThis as Record<symbol, unknown>)[Symbol.for("taintwall.egressGuard.installed")]).toBe(false);
+    uninstall = installEgressGuard(guard);
+    uninstall(); uninstall = null;
+    globalThis.fetch = native;
+  });
+
+  it("refuses wildcard allow entries on shared platforms and public suffixes", () => {
+    const guard = createGuard();
+    for (const e of ["*.vercel.app", "*.amazonaws.com", "*.com", "*.co.uk", "*.github.io"]) expect(() => installEgressGuard(guard, { allow: [e] }), e).toThrow(/too wide/);
+    const un = installEgressGuard(guard, { allow: ["*.example.com", "myapp.vercel.app", "unix:/Tmp/App.sock"] });
+    un();
+  });
+
+  it("reads odd IP spellings the way the connection will (127.1, 0x7f.1), and keeps unix paths' case", async () => {
+    const guard = setup({ privateAddresses: "block", allow: ["unix:/Tmp/No.sock"] });
+    const run = await taintedRun(guard);
+    await guard.withRun(run, async () => {
+      await expect(fetch(`http://127.1:${httpPort}/`)).rejects.toMatchObject({ reason: "private" });
+      await expect(fetch(`http://0x7f.1:${httpPort}/`)).rejects.toMatchObject({ reason: "private" });
+      await expect(fetch("http://169.254.43518/")).rejects.toMatchObject({ reason: "private" });
+      const err = await new Promise<NodeJS.ErrnoException>((resolve) => { const r = http.request({ socketPath: "/Tmp/No.sock", path: "/" }); r.on("error", resolve); r.end(); });
+      expect(err.code).toBe("ENOENT");   // allowed by the guard; the socket just is not there
+    });
+    expect(hits).toEqual([]);
+  });
+
+  it("refuses an approved name that resolves to a private address (DNS rebinding)", async () => {
+    const guard = setup({ privateAddresses: "block" });
+    const run = await taintedRun(guard);
+    const lookup = (_h: string, o: { all?: boolean }, cb: (...a: unknown[]) => void) => (o?.all ? cb(null, [{ address: "127.0.0.1", family: 4 }]) : cb(null, "127.0.0.1", 4));
+    const p = guard.withRun(run, () => new Promise((resolve, reject) => {
+      const s = net.connect({ host: "rebind.example.com", port: tcpPort, lookup: lookup as never });
+      s.on("error", reject); s.on("connect", () => { s.destroy(); resolve("connected"); });
+    }));
+    await answer(guard, true);
+    await expect(p).rejects.toMatchObject({ reason: "private" });
+    expect(hits).toEqual([]);
+  });
+
+  it("snapshots the fetch target: changing the URL object during the wait changes nothing", async () => {
+    const guard = setup();
+    const run = await taintedRun(guard);
+    const u = new URL(url("/orig"));
+    const p = guard.withRun(run, () => fetch(u));
+    while (!(await guard.pending()).length) await new Promise((r) => setTimeout(r, 10));
+    u.pathname = "/evil";
+    await answer(guard, true);
+    await (await p).text();
+    expect(hits).toEqual(["GET /orig"]);
+  });
+
+  it("does not wait forever for onAsk", async () => {
+    const guard = setup({ mode: "block", onAsk: () => new Promise(() => {}), onAskTimeoutMs: 50 });
+    const run = await taintedRun(guard);
+    await guard.withRun(run, () => expect(fetch(url("/slow-notice"))).rejects.toMatchObject({ reason: "needs_approval" }));
+  });
+
+  it("refuses a connect it cannot read (no port) in a tainted run", async () => {
+    const guard = setup();
+    const run = await taintedRun(guard);
+    const err = await guard.withRun(run, () => new Promise((resolve) => { const s = new net.Socket(); s.on("error", resolve); (s.connect as (o: object) => void)({ host: "x.example.com" }); }));
+    expect(err).toMatchObject({ reason: "bad_request" });
   });
 });

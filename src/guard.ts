@@ -197,6 +197,13 @@ export class Guard {
     return this.runCtx.getStore() ?? null;
   }
 
+  /** @internal A run of this guard that has read outside text and has not ended, or null. For taintwall's own
+   *  modules (the egress guard uses it for traffic that has lost its run context). */
+  activeTaintedRun(): Run | null {
+    for (const { run } of this.active.values()) if (run.taint.tainted && !run.signal.aborted) return run;
+    return null;
+  }
+
   private readonly extraExecutors = new Map<string, Executor>();
 
   /** @internal Adds an executor that decide() uses for a tool with no other executor. For taintwall's own modules.
