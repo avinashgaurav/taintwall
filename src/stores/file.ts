@@ -10,11 +10,13 @@
 //
 // Once a request is finished (executed, denied, expired, failed, unknown) its arguments, result and card text are
 // removed from the file. Only waiting and running requests keep their exact arguments, because those are what run.
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync, chmodSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, existsSync, fstatSync, ftruncateSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeSync, chmodSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import type { ApprovalAnswer } from "../approvals.js";
-import type { ApprovalRecord, ApprovalStatus, ApprovalStore } from "./types.js";
+import { parseAuditLine } from "../audit-chain.js";
+import type { AuditEvent } from "../types.js";
+import type { ApprovalRecord, ApprovalStatus, ApprovalStore, AuditStore } from "./types.js";
 
 interface FileData {
   version: 1;
@@ -321,5 +323,94 @@ export class FileApprovalStore implements ApprovalStore {
   async deleteAnswer(id: string): Promise<void> {
     if (!own(this.read().answers, id)) return;
     await this.change((d) => { delete d.answers[id]; });
+  }
+}
+
+/** @internal File calls the audit store makes, so tests can fail a write part way through. */
+export const fsOps = { writeSync: (fd: number, buf: Buffer, off: number, len: number): number => writeSync(fd, buf, off, len) };
+
+/** An audit chain in a file: one JSON entry per line (`audit.jsonl`, 0600, in a 0700 folder). Each append takes the
+ *  folder's audit lock, reads the last line for its hash and seq, and appends one line, so processes sharing the
+ *  folder never fork the chain. Only the end of the file is read on append. */
+export class FileAuditStore implements AuditStore {
+  readonly path: string;
+  readonly chainId: string;
+  private readonly lockPath: string;
+
+  constructor(readonly dir: string) {
+    ensurePrivateDir(dir);
+    this.path = join(dir, "audit.jsonl");
+    this.lockPath = join(dir, "audit.lock");
+    this.chainId = `file:${resolve(this.path)}`;
+  }
+
+  private open(flags: string): number | null {
+    let fd: number;
+    try { fd = openSync(this.path, flags, 0o600); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; }
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) throw new Error(`taintwall: ${this.path} is not a plain file`);
+      checkPrivate(this.path, st, "file");
+      return fd;
+    } catch (e) { closeSync(fd); throw e; }
+  }
+
+  /** The last entry, read backwards from the end of the file in chunks (decoded once, so no character is split). */
+  private last(fd: number): AuditEvent | null {
+    const size = fstatSync(fd).size;
+    if (size === 0) return null;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (let end = size; end > 0;) {
+      const start = Math.max(0, end - 65536);
+      const buf = Buffer.alloc(end - start);
+      readSync(fd, buf, 0, buf.length, start);
+      chunks.unshift(buf);
+      total += buf.length;
+      end = start;
+      // 0x0a never appears inside a UTF-8 multi-byte character, so searching the bytes is safe.
+      const nl = buf.indexOf(0x0a);
+      const onlyTrailing = nl === buf.length - 1 && total === buf.length;
+      if ((nl !== -1 && !onlyTrailing) || end === 0) {
+        const all = Buffer.concat(chunks);
+        if (all[all.length - 1] !== 0x0a) throw new Error(`taintwall: ${this.path} ends in a half-written line; fix it before adding more`);
+        const body = all.subarray(0, all.length - 1);
+        const e = parseAuditLine(body.subarray(body.lastIndexOf(0x0a) + 1).toString("utf8"));
+        if (!e || typeof e.hash !== "string" || !Number.isSafeInteger(e.seq)) throw new Error(`taintwall: ${this.path} is damaged; fix it before adding more`);
+        return e;
+      }
+    }
+    return null;
+  }
+
+  async append(seal: (prev: string | null, seq: number) => AuditEvent): Promise<AuditEvent> {
+    return withFileLock(this.lockPath, () => {
+      const fd = this.open("a+")!;
+      try {
+        const last = this.last(fd);
+        const e = seal(last ? last.hash! : null, last ? last.seq! + 1 : 0);
+        const bytes = Buffer.from(`${JSON.stringify(e)}\n`, "utf8");
+        const before = fstatSync(fd).size;
+        try {
+          for (let off = 0; off < bytes.length;) off += fsOps.writeSync(fd, bytes, off, bytes.length - off);
+          fsyncSync(fd);
+        } catch (err) {
+          // A disk-full error part way through would leave half a line and wedge the log: cut back to where it was.
+          try { ftruncateSync(fd, before); } catch { /* the next append will report the damage */ }
+          throw err;
+        }
+        return clone(e);
+      } finally {
+        closeSync(fd);
+      }
+    });
+  }
+
+  async list(): Promise<(AuditEvent | null)[]> {
+    const fd = this.open("r");
+    if (fd === null) return [];
+    let text: string;
+    try { text = readFileSync(fd, "utf8"); } finally { closeSync(fd); }
+    return text.split("\n").filter((l) => l.length > 0).map(parseAuditLine);
   }
 }

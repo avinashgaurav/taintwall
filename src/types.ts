@@ -17,7 +17,7 @@ export interface InjectionScore {
   reasons: string[];
 }
 
-export type BlockCode = "killed" | "budget" | "path" | "url" | "rate_limit" | "approvals_full" | "policy";
+export type BlockCode = "killed" | "budget" | "path" | "url" | "rate_limit" | "approvals_full" | "policy" | "audit_failed";
 
 /** What the guard decided for one tool call. */
 export type Decision =
@@ -90,6 +90,12 @@ export interface AuditEvent {
   approvalId?: string;
   /** Only when audit.includeArgs is on, and redacted first. */
   args?: unknown;
+  /** Only with auditChain on: this entry's place in the chain (0, 1, 2, ...). */
+  seq?: number;
+  /** Only with auditChain on: the hash of the entry before this one (AUDIT_GENESIS for the first). */
+  prev?: string;
+  /** Only with auditChain on: HMAC-SHA256 over this entry and prev. */
+  hash?: string;
 }
 
 export interface AuditSink {
