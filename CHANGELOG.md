@@ -2,7 +2,7 @@
 
 ## 0.5.0 (2026-12-27)
 
-No breaking API changes; both new features are opt in. Three things can show up without opting in: `BlockCode`
+No breaking API changes; the new library features are opt in. Three things can show up without opting in: `BlockCode`
 gains `audit_failed` and `AuditEvent.outcome` gains `"alert"` (a `switch` that must cover every case needs a branch
 for each), and a failed audit write is now reported with `console.error` once per distinct error instead of staying
 silent. In the MCP proxy, alerts are on by default; in the library they are off until you pass `alerts`.
@@ -34,6 +34,25 @@ silent. In the MCP proxy, alerts are on by default; in the library they are off 
   per process, unique `seq` and retry across servers). Safe with many parallel writers.
 - Postgres: new `taintwall_audit` table, used only with `auditChain`. If you turn it on, run `migrate(sql)` again;
   nothing else changes. No new dependencies.
+- **MCP proxy: `--preset filesystem`.** Built-in tool levels for `@modelcontextprotocol/server-filesystem`, so a setup
+  that can't ship a config file (a shared template) no longer makes every read wait for a person. Reads and listings
+  run and taint the session (your files can hold outside text); `get_file_info` and `list_allowed_directories` don't
+  taint; `write_file`, `edit_file` and `create_directory` are writes (they ask once the session is tainted), and
+  `edit_file` also taints because its diff shows the file's text;
+  `move_file` always asks; any tool the preset doesn't list stays critical. A tool listed in `--config` replaces the
+  preset's settings for that tool. An unknown preset name is refused with the list of presets. While the session is
+  clean, writes can overwrite any file in the server's folders: docs/mcp-proxy.md shows a `paths.deny` list for
+  `.git`, shell startup files and editor settings.
+- The stderr hint printed when no config is given now reads "no --config or --preset given", and start-up errors no
+  longer repeat the "taintwall-mcp:" prefix.
+- **MCP proxy: Windows batch files start (experimental).** On Windows, `npx` is `npx.cmd`, which can't run without
+  `cmd.exe`, so `taintwall-mcp -- npx -y some-server` never started the server. The proxy now finds the command on
+  PATH (absolute folders only, never the current folder, and only `.com`, `.exe`, `.bat` or `.cmd`; a name it can't
+  find is refused) and runs a `.cmd` or `.bat` through `cmd.exe /d /s /v:off /c` by its full path, with every argument
+  quoted and every `cmd.exe` special character escaped (the cross-spawn approach, no new dependency), and with
+  `NoDefaultCurrentDirectoryInExePath=1`. An argument with `"`, `%`, `!`, a control character or a fullwidth quote is
+  refused, because `cmd.exe` can't pass it through a batch file safely. A `.exe` still runs directly, with no shell,
+  and nothing changes on macOS or Linux. Windows support is experimental: the escaping is tested with Windows simulated, not yet on a real Windows machine.
 
 ## 0.4.0 (2026-12-27)
 
