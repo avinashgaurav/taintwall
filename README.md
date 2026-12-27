@@ -105,7 +105,7 @@ A tool that isn't in your policy is treated as **critical**. You can change that
 | [MCP proxy](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md) | `taintwall-mcp`: guard any stdio MCP server from Claude Desktop, Claude Code or Cursor, with approvals in a terminal or in the client |
 | [Egress guard](https://github.com/avinashgaurav/taintwall/blob/main/docs/egress-guard.md) | Opt in: checks fetch, http/https and TCP connections made in this Node process, tied to taint |
 | [taintwall check](https://github.com/avinashgaurav/taintwall/blob/main/docs/check.md) | Find tools and MCP servers in a project that do not go through taintwall |
-| [Running in production](https://github.com/avinashgaurav/taintwall/blob/main/docs/production.md) | Postgres store, kill switch, field encryption, device keys |
+| [Running in production](https://github.com/avinashgaurav/taintwall/blob/main/docs/production.md) | Postgres store, kill switch, tamper-evident audit log, field encryption, device keys |
 
 ## Adapters
 

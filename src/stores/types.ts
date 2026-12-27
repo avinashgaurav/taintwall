@@ -1,6 +1,6 @@
 // What taintwall needs to keep between calls. Use memoryStores() for tests and single-process apps, postgresStores()
 // for anything that runs on more than one server, or write your own against these interfaces.
-import type { InjectionScore, Level } from "../types.js";
+import type { AuditEvent, InjectionScore, Level } from "../types.js";
 
 export type ApprovalStatus = "pending" | "running" | "executed" | "denied" | "expired" | "failed" | "unknown";
 
@@ -88,10 +88,25 @@ export interface DeviceStore {
   forgetBefore(before: number): Promise<void>;
 }
 
+/** Holds the audit chain (only used with the guard's `auditChain` option). One chain per store. */
+export interface AuditStore {
+  /** Default chain id for this store (hashed into the first entry's prev), e.g. its file path or table name. */
+  readonly chainId?: string;
+  /** Appends one entry at the end of the chain. `seal` gets the last entry's hash (null when the chain is empty) and
+   *  the next seq, and returns the entry to keep. Reading the end and writing the new entry must be one step, even
+   *  with many writers, or the chain forks. Throws if it cannot add the entry. */
+  append(seal: (prev: string | null, seq: number) => AuditEvent): Promise<AuditEvent>;
+  /** Every entry, oldest first. An entry that cannot be read back (a line that is not JSON) is null, so
+   *  verifyAuditChain points at it. */
+  list(): Promise<(AuditEvent | null)[]>;
+}
+
 export interface Stores {
   approvals: ApprovalStore;
   rate: RateStore;
   egress: EgressStore;
   kill: KillStore;
   devices: DeviceStore;
+  /** Optional, so stores written before 0.5 still fit. */
+  audit?: AuditStore;
 }
