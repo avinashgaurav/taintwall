@@ -1,4 +1,9 @@
-# taintwall
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/avinashgaurav/taintwall/main/docs/assets/logo-dark.png">
+    <img alt="taintwall" src="https://raw.githubusercontent.com/avinashgaurav/taintwall/main/docs/assets/logo-light.png" height="56">
+  </picture>
+</h1>
 
 [![CI](https://github.com/avinashgaurav/taintwall/actions/workflows/ci.yml/badge.svg)](https://github.com/avinashgaurav/taintwall/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/taintwall)](https://www.npmjs.com/package/taintwall)
