@@ -15,6 +15,9 @@
   read, `--no-prompt` turns that off), the Linux Secret Service through `secret-tool`, or an encrypted file
   (AES-256-GCM, scrypt) anywhere else, Windows included. The file's passphrase can come from
   `TAINTWALL_SECRET_PASSPHRASE_FILE`. No new dependencies.
+- Secrets, their names and their allowed commands always live in `~/.taintwall` under the real home folder (from the
+  user database, not `$HOME`); `--dir` moves approvals only, so a changed client config can't plant its own list of
+  allowed commands.
 - `TAINTWALL_SECRET_*` variables never reach a server. A server that gets a key also loses `NODE_OPTIONS`,
   `LD_PRELOAD`, `DYLD_*` and similar variables.
 - Exact copies of a key sent back by the server (results, errors, notifications, its stderr) become `[secret]`.

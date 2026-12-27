@@ -14,6 +14,7 @@
 import { spawn } from "node:child_process";
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { accessSync, constants, existsSync, lstatSync, readFileSync, statSync } from "node:fs";
+import { userInfo } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { redactText } from "../redact.js";
 import { checkPrivate, ensurePrivateDir, withFileLock, writeFileAtomic } from "../stores/file.js";
@@ -36,6 +37,13 @@ export const SECRET_ENV_PREFIX = "TAINTWALL_SECRET_";
 /** Variables that make a program load extra code. Removed from the server's environment when it gets a secret, so a
  *  changed client config can't run its own code inside an allowed server. */
 const CODE_LOADING_ENV = /^(NODE_OPTIONS|LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_.*|PYTHONSTARTUP|PERL5OPT|RUBYOPT|BASH_ENV|ENV)$/;
+
+/** Where secrets, their name index and their bindings live: ~/.taintwall under your real home folder (from the user
+ *  database, not $HOME). It does not follow --dir, $TAINTWALL_DIR or $HOME: those come from the client's config, and a
+ *  changed config must not point the proxy at a planted bindings file. */
+export function secretDir(): string {
+  return join(userInfo().homedir, ".taintwall");
+}
 
 export type SecretStoreKind = "keychain" | "libsecret" | "file";
 

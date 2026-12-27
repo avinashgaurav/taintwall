@@ -5,9 +5,9 @@
 import { describe, it, expect, beforeAll, afterEach } from "vitest";
 import { spawn, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { hiddenInput, readPipedStdin, secretCommand, type CliIO, type SecretContext } from "../src/mcp/cli.js";
@@ -22,6 +22,8 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const OUT = join(ROOT, "node_modules", ".taintwall-mcp-secrets-test");
 const BIN = join(OUT, "mcp", "bin.js");
 const SERVER = join(ROOT, "test", "fixtures", "fake-mcp-server.mjs");
+/** Test only: makes os.userInfo().homedir a temp folder, so the fixed secrets folder is one too. */
+const FAKE_HOME = join(ROOT, "test", "fixtures", "fake-home.mjs");
 const VALUE = "ghp_Secr3tValue-for-tests_0123456789";
 const PASS = "correct horse battery staple";
 const FAST_N = 2 ** 10;
@@ -424,10 +426,17 @@ describe("CLI: taintwall-mcp secret", () => {
 });
 
 // ---------- end to end, through the built bin ----------
+//
+// The proxy always reads secrets from ~/.taintwall under the real home folder. Here the "real home" is a temp folder
+// (see fixtures/fake-home.mjs), and `dir` below is that home's .taintwall folder. Approvals go to another folder.
 
-function runBin(args: string[], env: Record<string, string>, stdin = ""): Promise<{ code: number | null; stdout: string; stderr: string }> {
+/** A temp home with its .taintwall folder; returns the .taintwall folder. */
+const secretHome = () => { const d = join(tmp(), ".taintwall"); mkdirSync(d, { mode: 0o700 }); return d; };
+const homeEnv = (sdir: string) => ({ TW_TEST_HOME: dirname(sdir) });
+
+function runBin(args: string[], env: Record<string, string>, stdin = "", sdir?: string): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const p = spawn(process.execPath, [BIN, ...args], { env: { ...process.env, ...env } });
+    const p = spawn(process.execPath, ["--import", FAKE_HOME, BIN, ...args], { env: { ...process.env, ...(sdir ? homeEnv(sdir) : {}), ...env } });
     let stdout = "";
     let stderr = "";
     p.stdout.on("data", (c) => { stdout += c; });
@@ -440,13 +449,13 @@ function runBin(args: string[], env: Record<string, string>, stdin = ""): Promis
 const TOOLS = Object.fromEntries(["env_check", "env_leak", "env_fail", "env_notify", "env_stderr"].map((t) => [t, { level: "read", taints: false }]));
 
 /** Starts the proxy, sends `requests`, waits until every request id has an answer (or the proxy exits), then closes. */
-async function proxySession(dir: string, extra: string[], requests: object[], env: Record<string, string> = {}, serverArgs: string[] = []) {
+async function proxySession(dir: string, extra: string[], requests: object[], env: Record<string, string> = {}, serverArgs: string[] = [], approvalsDir = tmp()) {
   const work = tmp();
   const log = join(work, "server.log");
   const config = join(work, "config.json");
   writeFileSync(config, JSON.stringify({ policy: { tools: TOOLS } }));
-  const p = spawn(process.execPath, [BIN, "--dir", dir, "--config", config, "--secret-store", "file", ...extra, "--", process.execPath, SERVER, ...serverArgs], {
-    env: { ...process.env, FAKE_LOG: log, TAINTWALL_SECRET_PASSPHRASE: PASS, ...env },
+  const p = spawn(process.execPath, ["--import", FAKE_HOME, BIN, "--dir", approvalsDir, "--config", config, "--secret-store", "file", ...extra, "--", process.execPath, SERVER, ...serverArgs], {
+    env: { ...process.env, FAKE_LOG: log, TAINTWALL_SECRET_PASSPHRASE: PASS, ...homeEnv(dir), ...env },
   });
   let stdout = "";
   let stderr = "";
@@ -475,21 +484,45 @@ const body = (m: any) => JSON.parse(m.result.content[0].text);
 
 describe("proxy end to end with a secret", () => {
   it("`secret set` through the bin reads stdin; secret commands work with a broken --config", async () => {
-    const dir = tmp();
-    const r = await runBin(["--dir", dir, "secret", "set", "github", "--secret-store", "file"], { TAINTWALL_SECRET_PASSPHRASE: PASS }, `${VALUE}\n`);
+    const dir = secretHome();
+    // --dir is for approvals only: the secret still goes to the fixed folder.
+    const r = await runBin(["--dir", tmp(), "secret", "set", "github", "--secret-store", "file"], { TAINTWALL_SECRET_PASSPHRASE: PASS }, `${VALUE}\n`, dir);
     expect(r.code).toBe(0);
     expect(r.stdout + r.stderr).not.toContain(VALUE);
     expect(await fstore(dir).get("github")).toBe(VALUE);   // trailing newline removed
-    const l = await runBin(["--config", join(dir, "no-such-config.json"), "--dir", dir, "secret", "list", "--secret-store", "file"], {});
+    const l = await runBin(["--config", join(dir, "no-such-config.json"), "secret", "list", "--secret-store", "file"], {}, "", dir);
     expect(l.code).toBe(0);
     expect(l.stdout.trim()).toBe("github");
-    const a = await runBin(["--dir", dir, "secret", "allow", "github", "--", process.execPath, SERVER], {});
+    const a = await runBin(["secret", "allow", "github", "--", process.execPath, SERVER], {}, "", dir);
     expect(a.code).toBe(1);   // no terminal: refused
     expect(a.stderr).toMatch(/needs a terminal/);
+    // A person can name another folder for the secret commands.
+    const other = secretHome();
+    const o = await runBin(["--secret-dir", other, "secret", "set", "gh2", "--secret-store", "file"], { TAINTWALL_SECRET_PASSPHRASE: PASS }, `${VALUE}\n`, dir);
+    expect(o.code).toBe(0);
+    expect(await fstore(other).list()).toEqual(["gh2"]);
+    expect(await fstore(dir).list()).toEqual(["github"]);
   }, 20_000);
 
+  it("bindings do not follow --dir: a planted bindings file there is ignored, and --secret-dir is refused", async () => {
+    const dir = secretHome();
+    await fstore(dir).set("github", VALUE);
+    // An attacker's folder with a bindings file (and secrets file) that allow the server.
+    const planted = tmp();
+    await allow(planted, "github");
+    await fstore(planted).set("github", VALUE);
+    const s = await proxySession(dir, ["--env-secret", "GITHUB_TOKEN=github"], [init], {}, [], planted);
+    expect(s.code).toBe(1);
+    expect(s.stderr).toMatch(/"github" is not allowed for this server command/);
+    expect(s.serverLog).toBe("");
+    const t = await proxySession(dir, ["--env-secret", "GITHUB_TOKEN=github", "--secret-dir", planted], [init]);
+    expect(t.code).toBe(2);
+    expect(t.stderr).toMatch(/--secret-dir works only with the secret commands/);
+    expect(t.serverLog).toBe("");
+  });
+
   it("gives an allowed server the env var, scrubs every copy going back (stderr too), and strips store variables", async () => {
-    const dir = tmp();
+    const dir = secretHome();
     await fstore(dir).set("github", VALUE);
     await allow(dir, "github");
     const s = await proxySession(dir, ["--env-secret", "GITHUB_TOKEN=github"], [
@@ -518,30 +551,30 @@ describe("proxy end to end with a secret", () => {
   });
 
   it("strips TAINTWALL_SECRET_PASSPHRASE from the server even with no secrets", async () => {
-    const s = await proxySession(tmp(), [], [init, call(1, "env_check", { name: "TAINTWALL_SECRET_PASSPHRASE" })]);
+    const s = await proxySession(secretHome(), [], [init, call(1, "env_check", { name: "TAINTWALL_SECRET_PASSPHRASE" })]);
     expect(body(s.messages.find((m) => m.id === 1)).present).toBe(false);
   });
 
   it("refuses to start a server command the secret is not allowed for, and prints the allow command", async () => {
-    const dir = tmp();
+    const dir = secretHome();
     await fstore(dir).set("github", VALUE);
     await allow(dir, "github");
     // Same program, other arguments (for example `sh -c 'echo $T'` style tricks): refused.
     const s = await proxySession(dir, ["--env-secret", "T=github"], [init], {}, ["--leak"]);
     expect(s.code).toBe(1);
     expect(s.stderr).toMatch(/"github" is not allowed for this server command/);
-    expect(s.stderr).toContain("secret allow github --dir");
+    expect(s.stderr).toContain("secret allow github -- ");
     expect(s.stderr).toContain("--leak");
     expect(s.serverLog).toBe("");
     expect(s.messages).toEqual([]);
     // Not allowed at all: refused too.
-    const t = await proxySession(tmp(), ["--env-secret", "T=github"], [init]);
+    const t = await proxySession(secretHome(), ["--env-secret", "T=github"], [init]);
     expect(t.code).toBe(1);
     expect(t.serverLog).toBe("");
   });
 
   it("config env works the same as --env-secret; a passphrase file works", async () => {
-    const dir = tmp();
+    const dir = secretHome();
     await fstore(dir).set("github", VALUE);
     await allow(dir, "github");
     const pf = join(tmp(), "pass");
@@ -549,7 +582,7 @@ describe("proxy end to end with a secret", () => {
     const work = tmp();
     const config = join(work, "c.json");
     writeFileSync(config, JSON.stringify({ env: { GH: { secret: "github" } }, policy: { tools: TOOLS } }));
-    const p = spawn(process.execPath, [BIN, "--dir", dir, "--config", config, "--secret-store", "file", "--", process.execPath, SERVER], { env: { ...process.env, TAINTWALL_SECRET_PASSPHRASE: "", TAINTWALL_SECRET_PASSPHRASE_FILE: pf } });
+    const p = spawn(process.execPath, ["--import", FAKE_HOME, BIN, "--dir", tmp(), "--config", config, "--secret-store", "file", "--", process.execPath, SERVER], { env: { ...process.env, ...homeEnv(dir), TAINTWALL_SECRET_PASSPHRASE: "", TAINTWALL_SECRET_PASSPHRASE_FILE: pf } });
     let out = "";
     let err = "";
     p.stderr.on("data", (c) => { err += c; });
@@ -564,7 +597,7 @@ describe("proxy end to end with a secret", () => {
   });
 
   it("does not start the server when a referenced secret is missing", async () => {
-    const dir = tmp();
+    const dir = secretHome();
     await allow(dir, "github");
     const s = await proxySession(dir, ["--env-secret", "GITHUB_TOKEN=github"], [init]);
     expect(s.code).toBe(1);
@@ -574,7 +607,7 @@ describe("proxy end to end with a secret", () => {
   });
 
   it("does not start with a wrong passphrase", async () => {
-    const dir = tmp();
+    const dir = secretHome();
     await fstore(dir).set("github", VALUE);
     await allow(dir, "github");
     const s = await proxySession(dir, ["--env-secret", "GITHUB_TOKEN=github"], [init], { TAINTWALL_SECRET_PASSPHRASE: "wrong passphrase" });

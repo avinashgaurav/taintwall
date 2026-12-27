@@ -166,7 +166,14 @@ What the proxy does with them:
 | --- | --- | --- |
 | `keychain` | macOS Keychain (default on macOS) | Sent on stdin to `/usr/bin/security -i`, never as a command line argument |
 | `libsecret` | GNOME Keyring or KWallet, through `secret-tool` (default on Linux when it is installed) | On stdin to `secret-tool store` |
-| `file` | `secrets.enc.json` in the taintwall folder (default anywhere else, Windows included) | Encrypted with AES-256-GCM, with a key made from your passphrase (scrypt) |
+| `file` | `~/.taintwall/secrets.enc.json` (default anywhere else, Windows included) | Encrypted with AES-256-GCM, with a key made from your passphrase (scrypt) |
+
+**Where the secret files live.** Secrets (the file store), their name list and the list of allowed commands
+(`secret-bindings.json`) always live in `~/.taintwall` under your real home folder, read from the system's user
+database. `--dir`, `approvals.dir`, `$TAINTWALL_DIR` and `$HOME` do not move them, because those come from the
+client's config, and a changed config must not point the proxy at a planted list of allowed commands. `--dir` moves
+approvals only. In a terminal, the `secret` commands take `--secret-dir <folder>` to work on another folder; the proxy
+itself never takes it.
 
 **macOS asks each time.** By default a Keychain item trusts no app, so macOS shows a dialog each time the proxy reads
 it (each time your client starts the server). Choose **Allow**, not **Always Allow**: Always Allow lets any program
@@ -187,7 +194,7 @@ accounts with access to your profile folder may read the files. The encryption s
 - **The server holds the key.** It needs it to work. This keeps the key out of the AI app's config and out of what
   the proxy sends to the client. It does not keep it from the server, or from what the server does with it.
 - **Programs running as you can still get it.** They can ask the Keychain (without the dialog) or the Secret Service,
-  read the passphrase file, or edit `secret-bindings.json` in the taintwall folder to allow their own command. An AI
+  read the passphrase file, or edit `~/.taintwall/secret-bindings.json` to allow their own command. An AI
   app with a shell tool is such a program. Guard that shell tool with taintwall, or don't give the app one.
 - **Scrubbing catches exact copies only.** A server that sends the key back in base64, URL-encoded, split across two
   values, or in another case is not caught.
