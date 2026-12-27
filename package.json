@@ -31,7 +31,7 @@
     "prepublishOnly": "npm run typecheck && npm test && npm run build"
   },
   "dependencies": {
-    "undici": "^7.0.0"
+    "undici": "^8.14.1"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.3.0",
