@@ -3,9 +3,10 @@
 ## 0.5.2 (2026-12-28)
 
 - README: badges for every place taintwall is listed (MCP Registry, Glama, mcpservers.org, awesome-mcp-servers,
-  awesome-ai-security-tools), plus CI, CodeQL and npm badges. This release puts them on the npm page.
+  awesome-ai-security-tools), plus a CodeQL badge and an npm badge for taintwall-mcp. This release puts them on the
+  npm page.
 - Repository: vitest 4 for the test suite, Dependabot set to skip updates that would break Node 20 or the build, and
-  newer GitHub Actions. No library code changes.
+  actions/checkout and actions/setup-node 7. No library code changes.
 
 ## 0.5.1 (2026-12-27)
 
