@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.3 (2026-12-28)
+
+- README: one logo everywhere, on a white tile, so it shows on npm's dark theme. No library code changes.
+
 ## 0.5.2 (2026-12-28)
 
 - README: badges for every place taintwall is listed (MCP Registry, Glama, mcpservers.org, awesome-mcp-servers,
