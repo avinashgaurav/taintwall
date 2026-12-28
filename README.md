@@ -14,6 +14,7 @@
 **Listed on:**
 [![Listed on the MCP Registry](https://img.shields.io/badge/MCP_Registry-listed-1C3FAA)](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.avinashgaurav/taintwall-mcp)
 [![Glama score](https://glama.ai/mcp/servers/avinashgaurav/taintwall/badges/score.svg)](https://glama.ai/mcp/servers/avinashgaurav/taintwall)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/avinashgaurav/taintwall)
 [![awesome-mcp-servers](https://img.shields.io/badge/awesome--mcp--servers-security-1C3FAA)](https://github.com/TensorBlock/awesome-mcp-servers/blob/main/docs/security.md)
 [![awesome-ai-security-tools](https://img.shields.io/badge/awesome--ai--security--tools-watchlist-1C3FAA)](https://github.com/scadastrangelove/awesome-ai-security-tools/blob/main/WATCHLIST.md)
 
