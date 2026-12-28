@@ -1,7 +1,7 @@
 <h1>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/avinashgaurav/taintwall/main/docs/assets/logo-dark.png">
-    <img alt="taintwall" src="https://raw.githubusercontent.com/avinashgaurav/taintwall/main/docs/assets/logo-light.png" height="56">
+    <img alt="taintwall" src="https://raw.githubusercontent.com/avinashgaurav/taintwall/main/docs/assets/logo-light-bg.png" height="56">
   </picture>
 </h1>
 
