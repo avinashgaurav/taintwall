@@ -1,8 +1,5 @@
 <h1>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/avinashgaurav/taintwall/main/docs/assets/logo-dark.png">
-    <img alt="taintwall" src="https://raw.githubusercontent.com/avinashgaurav/taintwall/main/docs/assets/logo-light-bg.png" height="56">
-  </picture>
+  <img alt="taintwall" src="https://raw.githubusercontent.com/avinashgaurav/taintwall/main/docs/assets/logo-light-bg.png" height="56">
 </h1>
 
 [![CI](https://github.com/avinashgaurav/taintwall/actions/workflows/ci.yml/badge.svg)](https://github.com/avinashgaurav/taintwall/actions/workflows/ci.yml)
