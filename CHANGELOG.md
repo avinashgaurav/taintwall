@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-12-29)
+
+No breaking changes; the new adapter is opt in.
 
 - **New adapter: your own MCP server.** `mcpServerGuard` from `taintwall/adapters/mcp-server` is a `tools/call`
   middleware for servers built on the official MCP TypeScript SDK v2 (`@modelcontextprotocol/server` 2.6 or later):
