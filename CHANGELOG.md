@@ -7,8 +7,12 @@
   `filesystem-guarded` (the filesystem server for the workspace behind `taintwall-mcp --preset filesystem`), a
   context file (`TAINTWALL.md`) that tells the model a held call needs a person and to retry the exact call after
   approval, and two commands: `/taintwall:check` and `/taintwall:approvals` (lists waiting requests; never approves).
-  Approvals happen in a terminal, since Gemini CLI does not offer MCP elicitation yet. Gemini CLI's built-in tools are
-  not guarded. The extension files are not in the npm package. See docs/mcp-proxy.md.
+  Every package it runs is pinned (`taintwall-mcp@0.6.0`, `taintwall@0.6.0`,
+  `@modelcontextprotocol/server-filesystem@2.6.0`); a test fails if the pins or the manifest version drift from
+  package.json. Approvals happen in a terminal, since Gemini CLI does not offer MCP elicitation yet. Gemini CLI's
+  built-in tools are not guarded; the docs show a Gemini policy file that denies its own `write_file` and `replace`
+  tools and shell commands that answer an approval. The extension files are not in the npm package. See
+  docs/mcp-proxy.md.
 
 ## 0.6.0 (2026-12-29)
 

@@ -1,20 +1,20 @@
 {
   "name": "taintwall",
   "version": "0.6.0",
-  "description": "Puts taintwall's guard in front of the filesystem MCP server: after the session reads outside text, risky writes wait for a person's approval, bound to the exact call.",
+  "description": "Adds a filesystem MCP server behind taintwall's guard: after the session reads a file, writes through that server wait for a person's approval of the exact call. Gemini's built-in tools are not covered.",
   "contextFileName": "TAINTWALL.md",
   "mcpServers": {
     "filesystem-guarded": {
       "command": "npx",
       "args": [
         "-y",
-        "taintwall-mcp",
+        "taintwall-mcp@0.6.0",
         "--preset",
         "filesystem",
         "--",
         "npx",
         "-y",
-        "@modelcontextprotocol/server-filesystem",
+        "@modelcontextprotocol/server-filesystem@2.6.0",
         "${workspacePath}"
       ]
     }
