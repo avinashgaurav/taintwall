@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Examples: `examples/adk-quickstart.ts`, a Google ADK agent with three tools behind the ADK plugin. It runs
+  without an API key (a scripted model) and uses Gemini when `GEMINI_API_KEY` or `GOOGLE_API_KEY` is set. See
+  docs/adapters.md. No library code changes.
+
 ## 0.5.3 (2026-12-28)
 
 - README: one logo everywhere, on a white tile, so it shows on npm's dark theme. No library code changes.
