@@ -1,3 +1,9 @@
+<!--
+Draft notes (remove this comment before submitting to google/adk-docs):
+- The adk-docs PR must also add docs/integrations/assets/taintwall.png: a square
+  icon, copied from taintwall's docs/assets/icon-512.png.
+- Do not add a mkdocs.yml entry; integration pages are picked up automatically.
+-->
 ---
 catalog_title: taintwall
 catalog_description: Gate tool calls after untrusted reads and require human approval
@@ -21,18 +27,22 @@ prompts or responses. Checks run in-process with no model call and no network.
 
 ## Use cases
 
-- **Stop actions driven by injected text**: After a tool reads an email or web
-  page, a `save_note` or `send_email` call waits for approval instead of
+- **Hold actions that follow an untrusted read**: After a tool reads an email
+  or web page, a `save_note` or `send_email` call waits for approval instead of
   running.
 - **Approvals bound to the exact call**: A person approves or denies one stored
-  call with its exact arguments. An approval cannot be reused for a different
-  call.
+  call with its exact arguments. An answer signed for different arguments is
+  refused and runs nothing
+  ([check](https://github.com/avinashgaurav/taintwall/blob/main/src/approvals.ts#L259),
+  [test](https://github.com/avinashgaurav/taintwall/blob/main/test/guard.test.ts#L93)).
 - **Redact tool results**: Card numbers, PAN, Aadhaar, OTPs and secrets in tool
   results are redacted by key and by text before the model sees them.
 
 ## Prerequisites
 
-- Node.js 20 or later
+- Node.js 20 or later for the library. To run the TypeScript snippets below
+  directly, use Node.js 23.6 or later (which runs `.ts` files) or
+  [tsx](https://tsx.is).
 - ADK TypeScript (`@google/adk`) 2.7.0 or later
 - Model credentials configured for ADK, such as a Gemini API key in
   `GEMINI_API_KEY`. The example in the repository also runs without a key (see
@@ -46,19 +56,17 @@ npm install taintwall @google/adk zod
 
 ## Use with agent
 
-Give each tool a level in the policy, then pass the plugin first in the
-Runner's `plugins`. ADK stops at the first plugin that returns a value, so the
-plugin must be first to see every tool call and result.
+Give each tool a level in the policy. This file only builds the agent and the
+guard; it runs nothing on import.
 
-```typescript
-import { FunctionTool, InMemoryRunner, LlmAgent } from "@google/adk";
+```typescript title="agent.ts"
+import { FunctionTool, LlmAgent } from "@google/adk";
 import { z } from "zod";
-import { createGuard, hmacApprover, signAnswerHmac } from "taintwall";
-import { adkGuard } from "taintwall/adapters/adk";
+import { createGuard, hmacApprover } from "taintwall";
 
-const SECRET = "replace-with-a-long-random-secret";
+export const APPROVER_SECRET = "replace-with-a-long-random-secret";
 
-const guard = createGuard({
+export const guard = createGuard({
   policy: {
     tools: {
       read_inbox: { level: "read" }, // outside text: reading it taints the run
@@ -66,7 +74,7 @@ const guard = createGuard({
       send_email: { level: "critical" },
     },
   },
-  approvals: { approver: hmacApprover({ "user-1": SECRET }) },
+  approvals: { approver: hmacApprover({ "user-1": APPROVER_SECRET }) },
 });
 
 const rootAgent = new LlmAgent({
@@ -97,6 +105,25 @@ const rootAgent = new LlmAgent({
   ],
 });
 
+export { rootAgent };
+```
+
+The plugin is attached to the Runner (or to an `App`'s `plugins`), not to the
+agent. Put it first in `plugins`: ADK stops at the first plugin that returns a
+value, so the plugin must be first to see every tool call and result.
+
+## Try it
+
+This script runs the agent through a Runner with the plugin, then has a person
+deny each call that is waiting. For a version that runs without an API key, see
+the [example in the repository](https://github.com/avinashgaurav/taintwall/blob/main/examples/adk-quickstart.ts).
+
+```typescript title="main.ts"
+import { InMemoryRunner } from "@google/adk";
+import { signAnswerHmac } from "taintwall";
+import { adkGuard } from "taintwall/adapters/adk";
+import { APPROVER_SECRET, guard, rootAgent } from "./agent.ts";
+
 const run = guard.startRun({ requester: "user-1", agent: "assistant" });
 const runner = new InMemoryRunner({
   agent: rootAgent,
@@ -117,11 +144,9 @@ for await (const event of runner.runAsync({ userId: "user-1", sessionId: session
 for (const card of await guard.pending()) {
   console.log("waiting for approval:", card.summary);
   const answer = { approvalId: card.id, callHash: card.callHash, approve: false, approver: "user-1", at: Date.now() };
-  console.log(await guard.decide({ ...answer, proof: signAnswerHmac(answer, SECRET) }));
+  console.log(await guard.decide({ ...answer, proof: signAnswerHmac(answer, APPROVER_SECRET) }));
 }
 guard.endRun(run);
-
-export { rootAgent };
 ```
 
 The `read_inbox` result reaches the model with the card number redacted. Any
