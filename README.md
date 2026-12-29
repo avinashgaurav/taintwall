@@ -7,6 +7,8 @@
 [![npm taintwall](https://img.shields.io/npm/v/taintwall?label=npm%20taintwall)](https://www.npmjs.com/package/taintwall)
 [![npm taintwall-mcp](https://img.shields.io/npm/v/taintwall-mcp?label=npm%20taintwall-mcp)](https://www.npmjs.com/package/taintwall-mcp)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/avinashgaurav/taintwall/blob/main/LICENSE)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-avinashgaurav-taintwall-cd2c13ab/badge.svg)](https://www.tensorblock.co/mcp/servers/github-avinashgaurav-taintwall-cd2c13ab)
+
 
 **Listed on:**
 [![Listed on the MCP Registry](https://img.shields.io/badge/MCP_Registry-listed-1C3FAA)](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.avinashgaurav/taintwall-mcp)
