@@ -1,8 +1,9 @@
 // `taintwall check`: finds AI tools and MCP servers that do not go through taintwall. Fixture projects live under
-// test/fixtures/check/.
-import { describe, it, expect, beforeAll } from "vitest";
+// test/fixtures/check/. MCP client configs there are stored with a `.fixture` suffix so repository scanners do not
+// read the deliberately bad ones as real configs; the tree is copied to a temp folder with the suffix stripped.
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +13,21 @@ import { blank } from "../src/check/facts.js";
 import { runCli } from "../src/cli/main.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const FX = join(ROOT, "test", "fixtures", "check");
+const FIXTURE_SRC = join(ROOT, "test", "fixtures", "check");
+
+/** Copies the fixture tree to `to`, dropping the `.fixture` suffix from file names. */
+function materialize(from: string, to: string): void {
+  mkdirSync(to, { recursive: true });
+  for (const e of readdirSync(from, { withFileTypes: true })) {
+    if (e.isDirectory()) materialize(join(from, e.name), join(to, e.name));
+    else if (e.isFile()) copyFileSync(join(from, e.name), join(to, e.name.replace(/\.fixture$/, "")));
+  }
+}
+
+const FX_ROOT = realpathSync(mkdtempSync(join(tmpdir(), "taintwall-check-fx-")));
+const FX = join(FX_ROOT, "check");
+materialize(FIXTURE_SRC, FX);
+afterAll(() => rmSync(FX_ROOT, { recursive: true, force: true }));
 const fw = (name: string, variant: string) => join(FX, "frameworks", name, variant);
 
 /** A throwaway project from a map of relative path to content. */
