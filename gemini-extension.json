@@ -1,0 +1,22 @@
+{
+  "name": "taintwall",
+  "version": "0.6.0",
+  "description": "Puts taintwall's guard in front of the filesystem MCP server: after the session reads outside text, risky writes wait for a person's approval, bound to the exact call.",
+  "contextFileName": "TAINTWALL.md",
+  "mcpServers": {
+    "filesystem-guarded": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "taintwall-mcp",
+        "--preset",
+        "filesystem",
+        "--",
+        "npx",
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "${workspacePath}"
+      ]
+    }
+  }
+}

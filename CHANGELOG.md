@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Gemini CLI extension.** The repository is now a Gemini CLI extension:
+  `gemini extensions install https://github.com/avinashgaurav/taintwall`. It adds one MCP server,
+  `filesystem-guarded` (the filesystem server for the workspace behind `taintwall-mcp --preset filesystem`), a
+  context file (`TAINTWALL.md`) that tells the model a held call needs a person and to retry the exact call after
+  approval, and two commands: `/taintwall:check` and `/taintwall:approvals` (lists waiting requests; never approves).
+  Approvals happen in a terminal, since Gemini CLI does not offer MCP elicitation yet. Gemini CLI's built-in tools are
+  not guarded. The extension files are not in the npm package. See docs/mcp-proxy.md.
+
 ## 0.6.0 (2026-12-29)
 
 No breaking changes; the new adapter is opt in.
