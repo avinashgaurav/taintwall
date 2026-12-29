@@ -49,7 +49,7 @@ Plain TypeScript, MIT, one runtime dependency (`undici`, for safe fetch). Works 
 | **Field encryption** | AES-256-GCM sealing for database columns, key rotation and blind indexes. You bring the keys. |
 | **Device keys** | Only signed, registered devices can send requests or approvals. Stops replays. |
 | **Stores** | In memory (default) or Postgres (`taintwall/postgres`). Or write your own. |
-| **Adapters** | Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini, Strands Agents, LangChain.js and LangGraph.js, Firebase Genkit, Google ADK, OpenAI (Responses API, Chat Completions, Agents SDK function and MCP tools). |
+| **Adapters** | Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini, Strands Agents, LangChain.js and LangGraph.js, Firebase Genkit, Google ADK, OpenAI (Responses API, Chat Completions, Agents SDK function and MCP tools), your own MCP server on the MCP TypeScript SDK v2 (tools/call middleware). |
 
 ## Install
 
@@ -113,7 +113,7 @@ A tool that isn't in your policy is treated as **critical**. You can change that
 | [Budgets, time limits and rate limits](https://github.com/avinashgaurav/taintwall/blob/main/docs/limits.md) | Run budgets, per-tool time limits, rate limits per requester |
 | [Path rules](https://github.com/avinashgaurav/taintwall/blob/main/docs/path-rules.md) | Keeping coding agents out of protected files |
 | [Redaction and safe fetch](https://github.com/avinashgaurav/taintwall/blob/main/docs/redaction-and-fetch.md) | What gets hidden, and fetching without reaching private networks |
-| [Adapters](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md) | Vercel AI SDK, Claude, Gemini, Strands Agents, LangChain.js, Firebase Genkit, Google ADK, OpenAI |
+| [Adapters](https://github.com/avinashgaurav/taintwall/blob/main/docs/adapters.md) | Vercel AI SDK, Claude, Gemini, Strands Agents, LangChain.js, Firebase Genkit, Google ADK, OpenAI, MCP servers (TypeScript SDK v2) |
 | [MCP proxy](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md) | `taintwall-mcp`: guard any stdio MCP server from Claude Desktop, Claude Code or Cursor, with approvals in a terminal or in the client |
 | [Egress guard](https://github.com/avinashgaurav/taintwall/blob/main/docs/egress-guard.md) | Opt in: checks fetch, http/https and TCP connections made in this Node process, tied to taint |
 | [taintwall check](https://github.com/avinashgaurav/taintwall/blob/main/docs/check.md) | Find tools and MCP servers in a project that do not go through taintwall |
@@ -121,7 +121,7 @@ A tool that isn't in your policy is treated as **critical**. You can change that
 
 ## Adapters
 
-Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini, Strands Agents, LangChain.js and LangGraph.js, Firebase Genkit, Google ADK (TypeScript), and OpenAI (Responses API, Chat Completions, and Agents SDK function and MCP tools; hosted tools cannot be guarded). For example, with the Vercel AI SDK:
+Vercel AI SDK, Claude (Tool Runner and your own loop), Gemini, Strands Agents, LangChain.js and LangGraph.js, Firebase Genkit, Google ADK (TypeScript), and OpenAI (Responses API, Chat Completions, and Agents SDK function and MCP tools; hosted tools cannot be guarded), plus a `tools/call` middleware for your own MCP server on the MCP TypeScript SDK v2 (experimental upstream). For example, with the Vercel AI SDK:
 
 ```ts
 import { guardVercelTools } from "taintwall/adapters/vercel-ai";

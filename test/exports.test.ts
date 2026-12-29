@@ -13,6 +13,7 @@ import * as langchain from "../src/adapters/langchain.js";
 import * as genkitAdapter from "../src/adapters/genkit.js";
 import * as adk from "../src/adapters/adk.js";
 import * as openai from "../src/adapters/openai.js";
+import * as mcpServer from "../src/adapters/mcp-server.js";
 
 const modules: Record<string, Record<string, unknown>> = {
   taintwall: main, "taintwall/postgres": postgres, "taintwall/fetch": fetchMod, "taintwall/egress-guard": egressGuard,
@@ -20,6 +21,7 @@ const modules: Record<string, Record<string, unknown>> = {
   "taintwall/adapters/genkit": genkitAdapter,
   "taintwall/adapters/adk": adk,
   "taintwall/adapters/openai": openai,
+  "taintwall/adapters/mcp-server": mcpServer,
 };
 
 describe("README and docs imports", () => {
