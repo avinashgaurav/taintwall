@@ -579,9 +579,17 @@ export class Guard {
     if (tainted) await this.audit(run, { tool: call.tool, outcome: "tainted", reason: "the result is outside text" });
     if (tainted && this.alertTracker) { try { await this.injectionAlert(run, call.tool, output); } catch { /* an alert must not break a call */ } }
     const redactions: RedactionCounts = {};
-    const out = this.opts.redactOutputs === false ? output : redactDeep(output, redactions);
-    if (Object.keys(redactions).length) await this.egress.recordRedactions(redactions);
+    const out = await this.redactOutput(output, redactions);
     return { output: out, tainted, redactions };
+  }
+
+  /** @internal Redacts a result for the model the way observe does: honours redactOutputs and counts redactions in
+   *  the egress log. For taintwall's own adapters. */
+  async redactOutput<R>(output: R, redactions: RedactionCounts = {}): Promise<R> {
+    if (this.opts.redactOutputs === false) return output;
+    const out = redactDeep(output, redactions);
+    if (Object.keys(redactions).length) await this.egress.recordRedactions(redactions);
+    return out;
   }
 
   private readonly locks = new Map<string, Promise<void>>();

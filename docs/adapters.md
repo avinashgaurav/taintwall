@@ -414,7 +414,9 @@ in a minor release. This adapter is tested against 2.6.0. (To guard an MCP serve
 **Only `tools/call` is covered.** `resources/read` and `prompts/get` do not go through `mcpServerGuard`: a poisoned
 resource or prompt would come back unredacted and would not taint the run. Add `mcpServerReadGuard` on those methods,
 with the same run or run getter. It does not ask for approval or block; it redacts the result (resource text, prompt
-messages and description; blobs and media pass through) and taints the run, so the session's later writes wait:
+messages and description, unless the guard has `redactOutputs: false`; blobs and media pass through) and taints the
+run, so the session's later writes wait. The taint is set when the read returns: a tool call that is already running
+in parallel with the read is not ordered against it (calls checked after the read returns are).
 
 ```ts
 import { mcpServerReadGuard } from "taintwall/adapters/mcp-server";
@@ -453,8 +455,10 @@ await mcp.connect(new StdioServerTransport());
 
 - **Blocked and waiting calls.** They do not run. The client gets a tool result with `isError: true` whose text is the
   same JSON the other adapters hand the model (`waiting_for_approval` with an `approval_id`, or `blocked` with the
-  reason), not a protocol error, so the model reads it and tells the user. The SDK's own protocol errors (a tool the
-  server does not have) are passed on with their code, and the message redacted.
+  reason), not a protocol error, so the model reads it and tells the user. Protocol errors from the SDK are passed on
+  with their code, and the message redacted. A tool the server does not have only gets the SDK's "not found" error
+  when the policy lets the call run (a `defaultLevel` other than critical); with the default it waits for approval
+  (see "Unknown tools" below).
 - **Approvals.** A person answers through `guard.pending()` and a signed answer, as in [approvals.md](approvals.md).
   With `answers`, the model calls the tool again with the same arguments once the person has answered, and the
   approved call runs once and its result goes back to the client:

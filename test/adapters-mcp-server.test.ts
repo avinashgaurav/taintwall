@@ -336,3 +336,14 @@ describe("mcpServerReadGuard with the real SDK", () => {
     expect(t.audit.events.some((e) => e.tool === "resources/read" && e.outcome === "tainted")).toBe(true);
   });
 });
+
+describe("mcpServerReadGuard redaction option", () => {
+  it("honours redactOutputs: false, and still taints", async () => {
+    const guard = createGuard({ policy, redactOutputs: false });
+    const run = guard.startRun({ requester: "u1", agent: "srv" });
+    const ctx = { mcpReq: { id: 1, method: "resources/read", signal: new AbortController().signal } };
+    const out: any = await mcpServerReadGuard(guard, run)({ method: "resources/read", params: { uri: "x://1" } }, ctx, async () => ({ contents: [{ uri: "x://1", text: `card ${CARD}` }] }));
+    expect(out.contents[0].text).toContain(CARD);
+    expect(run.taint.tainted).toBe(true);
+  });
+});

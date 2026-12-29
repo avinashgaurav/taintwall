@@ -272,7 +272,8 @@ export function mcpServerGuard(guard: Guard, runOrGet: Run | ((ctx: McpServerCal
 
 /** Builds a middleware for resources/read and prompts/get (install it on each). It does not gate: the read runs, then
  *  its result taints the run (when it carries any content) and is redacted: resource text, prompt messages and the
- *  prompt description. Media and blobs pass through as they are. Use the same run getter as mcpServerGuard, so taint
+ *  prompt description (unless the guard has redactOutputs off). Media and blobs pass through as they are. The taint is
+ *  set when the read returns, so a tool call already running in parallel with it is not ordered against it. Use the same run getter as mcpServerGuard, so taint
  *  from a read gates the session's later tool calls. A read with no run is still redacted. Other methods pass
  *  through unchanged. */
 export function mcpServerReadGuard(guard: Guard, runOrGet: Run | ((ctx: McpServerCallContext) => Run | undefined)): McpServerMiddleware {
@@ -291,7 +292,7 @@ export function mcpServerReadGuard(guard: Guard, runOrGet: Run | ((ctx: McpServe
     const tainting = Array.isArray(items) && items.length > 0;
     if (run && tainting && reads.observe(run, method, m.view)) await guard.recordEvent(run, { tool: method, outcome: "tainted", reason: "the result is outside text" });
     try {
-      const clean = m.restore(redactDeep(m.view)) as Record<string, unknown>;
+      const clean = m.restore(await guard.redactOutput(m.view)) as Record<string, unknown>;
       const out: Record<string, unknown> = { ...raw };
       for (const k of Object.keys(part)) if (raw[k] !== undefined) out[k] = clean[k];
       return out;
