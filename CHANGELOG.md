@@ -16,6 +16,7 @@ No breaking changes; the new adapter is opt in.
 - Examples: `examples/adk-quickstart.ts`, a Google ADK agent with three tools behind the ADK plugin. It runs
   without an API key (a scripted model) and uses Gemini when `GEMINI_API_KEY` or `GOOGLE_API_KEY` is set. See
   docs/adapters.md.
+- README: a listing badge for Sagargupta16/awesome-mcp-servers.
 
 ## 0.5.3 (2026-12-28)
 
