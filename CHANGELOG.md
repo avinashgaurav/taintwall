@@ -2,9 +2,17 @@
 
 ## Unreleased
 
+- **New adapter: your own MCP server.** `mcpServerGuard` from `taintwall/adapters/mcp-server` is a `tools/call`
+  middleware for servers built on the official MCP TypeScript SDK v2 (`@modelcontextprotocol/server` 2.6 or later):
+  `mcp.server.use("tools/call", mcpServerGuard(guard, run))`. Every tool call is checked against the policy; a
+  blocked or waiting call does not run and comes back as an `isError` tool result with the usual
+  `waiting_for_approval` or `blocked` JSON; results taint and are redacted (image and audio data and blobs pass
+  through). With `answers`, the model calls the tool again after the person answers and the approved exact call runs
+  once. `mcpSessionRuns` keeps one run per session, so taint carries across a session's calls. The SDK marks its
+  middleware as experimental. `@modelcontextprotocol/server` is a new optional peer dependency. See docs/adapters.md.
 - Examples: `examples/adk-quickstart.ts`, a Google ADK agent with three tools behind the ADK plugin. It runs
   without an API key (a scripted model) and uses Gemini when `GEMINI_API_KEY` or `GOOGLE_API_KEY` is set. See
-  docs/adapters.md. No library code changes.
+  docs/adapters.md.
 
 ## 0.5.3 (2026-12-28)
 
