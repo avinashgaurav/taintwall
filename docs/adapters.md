@@ -319,6 +319,20 @@ the stored call outside the agent, so send its result back as a new message if t
   with two copies of `@google/adk`. Pass your own import with `{ sdk: await import("@google/adk") }` to skip the
   plugin's own import.
 
+### Run the ADK example
+
+`examples/adk-quickstart.ts` runs the same flow without an API key: a scripted model (a subclass of ADK's `BaseLlm`)
+calls `read_inbox`, `save_note` and `send_email` in order. The read result comes back redacted, the write and the send
+wait for approval, and a person denies both through the approver. From a clone of this repo, on Node 23.6 or later:
+
+```sh
+npm install
+npm run build && node examples/adk-quickstart.ts
+```
+
+Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) to use `gemini-flash-latest` instead of the scripted model. A real model
+decides for itself which tools to call, so the output can differ.
+
 ## OpenAI
 
 The Responses API and Chat Completions helpers run each function call through `guard.call`, one after another, so a
