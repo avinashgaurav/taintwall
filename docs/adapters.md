@@ -411,7 +411,19 @@ back to the client. Everything is audited as usual. The SDK marks request middle
 in a minor release. This adapter is tested against 2.6.0. (To guard an MCP server you did not write, use the
 [MCP proxy](mcp-proxy.md) instead.)
 
-A full example you can run (it needs `@modelcontextprotocol/server` and `zod`):
+**Only `tools/call` is covered.** `resources/read` and `prompts/get` do not go through `mcpServerGuard`: a poisoned
+resource or prompt would come back unredacted and would not taint the run. Add `mcpServerReadGuard` on those methods,
+with the same run or run getter. It does not ask for approval or block; it redacts the result (resource text, prompt
+messages and description; blobs and media pass through) and taints the run, so the session's later writes wait:
+
+```ts
+import { mcpServerReadGuard } from "taintwall/adapters/mcp-server";
+mcp.server.use("resources/read", mcpServerReadGuard(guard, run));
+mcp.server.use("prompts/get", mcpServerReadGuard(guard, run));
+```
+
+A full example you can run as an ES module (top-level `await`: a `.mjs` file, or `"type": "module"`). It needs
+`@modelcontextprotocol/server` and `zod`:
 
 ```ts
 import { McpServer } from "@modelcontextprotocol/server";
@@ -463,12 +475,23 @@ await mcp.connect(new StdioServerTransport());
   gets no run and is blocked: pass `{ key }` to key runs on something else. Sessions are capped (`maxSessions`,
   default 10,000); past the cap a new session is blocked, and an old one is never dropped by itself, since its taint
   would be lost. The run's budget (by default 50 tool calls and 30 minutes) covers the whole session: raise it with
-  `limits` for long sessions.
+  `limits` for long sessions. There is no idle expiry: a session that never closes holds its slot until you call
+  `runs.end`, so a client opening many sessions can fill the cap (new sessions are then blocked, which fails closed).
+  Call `runs.end(sessionId)` from your transport's session-close hook. After `end`, a call that reuses the same id
+  starts a fresh, clean run; Streamable HTTP transports normally refuse a closed session id, so this does not happen
+  there, but keep it in mind for a custom `key`.
 - **Unknown tools.** A tool the policy does not list gets the policy's `defaultLevel`, which is critical unless you
-  change it: it waits for approval.
-- **Install it last.** The SDK runs middleware in the order you install it, the first outermost. Last, nothing sits
-  between the check and the tool: a middleware after it could change the call or see the raw result. The tool gets a
-  frozen copy of the checked arguments.
+  change it: it waits for approval. That includes a name the server has no tool for: the middleware cannot see which
+  tools are registered (the SDK keeps that private), so such a call creates an approval request instead of the SDK's
+  "not found" error. Any client can do this, so the approval caps bound it: `maxPending` per requester (default 10),
+  `maxPendingTotal` (default 50) and the approvals rate limit (default 10 per hour per requester). Use authenticated
+  requester ids, and turn on `alerts` to hear about floods. Listing every tool in the policy is the best fix.
+- **Install it last among your `use()` middleware.** The SDK runs middleware in the order you install it, the first
+  outermost. Last, nothing sits between the check and the tool: a middleware after it could change the call or see the
+  raw result. Extension middleware (`ctx.use` in a server extension) always runs outside it, whatever the order. The
+  tool gets a frozen copy of the checked arguments; arguments nested more than 64 levels deep are blocked.
+- **Do not enable the Tasks extension.** A task's result is fetched later with `tasks/result`, outside this middleware,
+  so it would skip redaction and taint.
 - **Results.** Text and structured content are redacted. Image and audio data and resource blobs pass through as they
   are, but a read that returns them still taints. A result with no content, or only blank text, does not taint. A tool
   that throws gives the SDK's usual `isError` result, redacted, and taints like a result when the tool reads outside
@@ -476,8 +499,8 @@ await mcp.connect(new StdioServerTransport());
 - **What it checks.** The arguments as the client sent them. The tool's input schema runs after the check; a schema
   that transforms values (`z.coerce`, `.transform`) runs on checked input, so keep path and web address arguments
   plain strings. A task request (`params.task`) is dropped and the call runs normally, so its result comes back through
-  the guard. An `input_required` round is passed on unchanged and taints when the tool reads outside text; each retry
-  is a new call and is checked again. The client's `inputResponses` reach the tool unchecked.
+  the guard. An `input_required` round has its input requests redacted (they taint when the tool reads outside text)
+  and its `requestState` passed on unchanged; each retry is a new call and is checked again. The client's `inputResponses` reach the tool unchecked.
 
 ## Any other framework
 

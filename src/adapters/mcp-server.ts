@@ -21,12 +21,21 @@
 // data and resource blobs are passed through as they are, but still taint. A result with nothing in it (no content, or
 // only blank text) does not taint.
 //
-// Order: the SDK runs middleware in the order it was installed, the first outermost. Install this one last, so no
-// middleware sits between the check and the tool: one after it could change the call or see the raw result.
+// Only tools/call is covered. resources/read and prompts/get are not checked by mcpServerGuard: a poisoned resource or
+// prompt would come back unredacted and not taint the run. Add mcpServerReadGuard on those methods: it redacts their
+// results and taints the run (it does not ask for approval or block).
+//   mcp.server.use("resources/read", mcpServerReadGuard(guard, runs.get));
+//   mcp.server.use("prompts/get", mcpServerReadGuard(guard, runs.get));
+//
+// Order: the SDK runs middleware in the order it was installed, the first outermost. Install this one last among your
+// `use()` middleware, so no middleware sits between the check and the tool: one after it could change the call or see
+// the raw result. Extension middleware (`ctx.use` in a server extension) always runs outside it. Do not enable the
+// Tasks extension with this adapter: a task's result is fetched with tasks/result, outside this middleware.
 //
 // Nothing is imported from @modelcontextprotocol/server, not even types, so the package stays an optional peer.
 import type { Guard } from "../guard.js";
 import { toModel } from "../guard.js";
+import { Policy } from "../policy.js";
 import { redactDeep, redactText } from "../redact.js";
 import type { BudgetLimits, Run, TaintState, ToolCall } from "../types.js";
 import { anySignal } from "../util.js";
@@ -44,7 +53,7 @@ export interface McpServerRequest { method: string; params?: { [key: string]: un
 /** A tool result as MCP sends it. What the adapter returns for a call that did not run. */
 export interface McpToolResult { content: Array<{ type: "text"; text: string }>; isError: true; [key: string]: unknown }
 
-/** What mcpServerGuard returns: pass it to `server.server.use("tools/call", ...)`. Generic, so it fits the SDK's
+/** What mcpServerGuard returns: pass it to `mcp.server.use("tools/call", ...)`. Generic, so it fits the SDK's
  *  `RequestMiddleware<ServerContext>` without importing it. */
 export type McpServerMiddleware = <Req extends McpServerRequest, Ctx extends McpServerCallContext, Res>(
   request: Req, ctx: Ctx, next: (request: Req, ctx: Ctx) => Promise<Res>,
@@ -70,50 +79,83 @@ const text = (v: unknown): McpToolResult => ({ content: [{ type: "text", text: J
 const blocked = (reason: string) => text(toModel({ status: "blocked", code: "policy", reason }));
 const failed = { status: "blocked", message: "The safety check failed, so this action did not run." };
 
-// Freezes plain objects and arrays all the way down. The copy handed on is frozen, so a middleware or handler after
-// this one cannot change the input the check saw.
-function deepFreeze<T>(v: T, depth = 0): T {
-  if (depth > 64 || v === null || typeof v !== "object" || Object.isFrozen(v)) return v;
-  for (const x of Object.values(v)) deepFreeze(x, depth + 1);
+const MAX_DEPTH = 64;
+/** True when a value nests deeper than MAX_DEPTH. Such arguments are blocked, so the frozen copy is frozen all the way. */
+function tooDeep(v: unknown, depth = 0): boolean {
+  if (v === null || typeof v !== "object") return false;
+  if (depth >= MAX_DEPTH) return true;
+  for (const x of Object.values(v)) if (tooDeep(x, depth + 1)) return true;
+  return false;
+}
+
+// Freezes plain objects and arrays all the way down (arguments deeper than MAX_DEPTH never get here). The copy handed
+// on is frozen, so a middleware or handler after this one cannot change the input the check saw.
+function deepFreeze<T>(v: T): T {
+  if (v === null || typeof v !== "object" || Object.isFrozen(v)) return v;
+  for (const x of Object.values(v)) deepFreeze(x);
   return Object.freeze(v);
 }
+
+type Path = (string | number)[];
+/** Swaps media for a marker, anywhere in a result: `data` of an image or audio block and any string `blob` (base64
+ *  can look like a card number, and redacting it would break it). Returns where they were, to put them back. */
+function maskMedia(v: unknown, path: Path = [], found: { path: Path; value: unknown }[] = [], depth = 0): unknown {
+  if (depth > MAX_DEPTH || v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) return v.map((x, i) => maskMedia(x, [...path, i], found, depth + 1));
+  const out: Record<string, unknown> = {};
+  const media = (v as Record<string, unknown>).type === "image" || (v as Record<string, unknown>).type === "audio";
+  for (const [k, x] of Object.entries(v)) {
+    if (typeof x === "string" && (k === "blob" || (k === "data" && media))) { found.push({ path: [...path, k], value: x }); out[k] = NON_TEXT; }
+    else out[k] = maskMedia(x, [...path, k], found, depth + 1);
+  }
+  return out;
+}
+
+/** Puts masked media back into a (redacted) copy. Throws if the shape changed, so the raw result is never guessed. */
+function unmaskMedia(out: unknown, found: { path: Path; value: unknown }[]): unknown {
+  if (!found.length) return out;
+  const root = { v: structuredClone(out) };
+  for (const f of found) {
+    let at: any = root;
+    const keys: Path = ["v", ...f.path];
+    for (const k of keys.slice(0, -1)) at = at?.[k];
+    const last = keys[keys.length - 1]!;
+    if (!at || typeof at !== "object" || at[last] !== NON_TEXT) throw new Error("result shape changed");
+    at[last] = f.value;
+  }
+  return root.v;
+}
+
+/** A view of a result with its media masked, and how to put the media back. */
+function masked(raw: unknown): { view: unknown; restore: (out: unknown) => unknown } {
+  const found: { path: Path; value: unknown }[] = [];
+  const view = maskMedia(raw, [], found);
+  return found.length ? { view, restore: (out) => unmaskMedia(out, found) } : { view: raw, restore: (out) => out };
+}
+
+const BLANK_KEYS = new Set(["content", "isError", "resultType"]);
 
 /** How the guard sees a tool result, and how to put the real one back after redaction. */
 interface View { view: unknown; restore: (out: unknown) => unknown; withheld?: boolean }
 
-/** Swaps image and audio data and resource blobs for a marker (base64 can look like a card number, and redacting it
- *  would break it), and puts them back after. A result with no content is seen as empty, so it does not taint. A
- *  result that is not a finished tool result (an `input_required` round, or a task) is seen as a marker only: it taints
- *  a tool that reads outside text, and it is passed on unchanged (input_required) or withheld (anything else). */
+/** How the guard sees a result, and how to put the real one back. Media is masked (see maskMedia). A result with only
+ *  blank text (and nothing else but isError) is seen as empty, so it does not taint. An `input_required` round is seen
+ *  as its input requests: they are redacted and taint a tool that reads outside text, and the rest (requestState) is
+ *  passed on as it was. Any other kind of result (a task) is withheld. */
 function viewOf(raw: unknown): View {
   if (!isObject(raw)) return { view: raw, restore: (out) => out };
   const kind = raw.resultType;
-  if (kind === "input_required") return { view: NON_TEXT, restore: () => raw };
+  if (kind === "input_required") {
+    if (raw.inputRequests === undefined) return { view: "", restore: () => raw };
+    const m = masked(raw.inputRequests);
+    return { view: m.view, restore: (out) => ({ ...raw, inputRequests: m.restore(out) }) };
+  }
   if (kind !== undefined && kind !== "complete") return { view: NON_TEXT, restore: () => raw, withheld: true };
   const content = Array.isArray(raw.content) ? raw.content : [];
-  const blank = content.every((c) => isObject(c) && c.type === "text" && typeof c.text === "string" && c.text.trim() === "");
-  if (blank && raw.structuredContent === undefined) return { view: "", restore: () => raw };
-  const found: { i: number; key: "data" | "blob" }[] = [];
-  const masked = content.map((c, i) => {
-    if (!isObject(c)) return c;
-    if ((c.type === "image" || c.type === "audio") && typeof c.data === "string") { found.push({ i, key: "data" }); return { ...c, data: NON_TEXT }; }
-    if (c.type === "resource" && isObject(c.resource) && typeof c.resource.blob === "string") { found.push({ i, key: "blob" }); return { ...c, resource: { ...c.resource, blob: NON_TEXT } }; }
-    return c;
-  });
-  if (!found.length) return { view: raw, restore: (out) => out };
-  return {
-    view: { ...raw, content: masked },
-    restore: (out) => {
-      if (!isObject(out) || !Array.isArray(out.content) || out.content.length !== content.length) throw new Error("result shape changed");
-      const back = [...out.content];
-      for (const { i, key } of found) {
-        const orig = content[i] as Record<string, any>;
-        const at = back[i] as Record<string, any>;
-        back[i] = key === "data" ? { ...at, data: orig.data } : { ...at, resource: { ...at.resource, blob: orig.resource.blob } };
-      }
-      return { ...out, content: back };
-    },
-  };
+  const blank = Object.keys(raw).every((k) => BLANK_KEYS.has(k))
+    && content.every((c) => isObject(c) && c.type === "text" && typeof c.text === "string" && c.text.trim() === "");
+  if (blank) return { view: "", restore: () => raw };
+  return masked(raw);
 }
 
 /** A protocol error from the SDK (tool not found, bad input, a URL elicitation), passed on with its code and with the
@@ -152,6 +194,10 @@ export function mcpServerGuard(guard: Guard, runOrGet: Run | ((ctx: McpServerCal
     if (typeof params.name !== "string" || params.name === "") {
       await guard.recordRefusal(run, call, "the tool name is not text");
       return blocked("the tool name must be text");
+    }
+    if (tooDeep(args)) {
+      await guard.recordRefusal(run, call, "the arguments nest too deep");
+      return blocked(`the arguments nest more than ${MAX_DEPTH} levels deep`);
     }
     // A task request would hand back the result later, outside this middleware: it is dropped, so the call runs
     // normally and its result comes back through the guard.
@@ -200,7 +246,8 @@ export function mcpServerGuard(guard: Guard, runOrGet: Run | ((ctx: McpServerCal
           if (!o.answers) return waiting;
           let answer: Answer | null | undefined;
           try { answer = await o.answers(r.approvalId); } catch { answer = null; }
-          if (!answer) return waiting;
+          // Only an answer for this exact request can run it.
+          if (!answer || answer.approvalId !== r.approvalId) return waiting;
           let ran: View = { view: undefined, restore: (out) => out };
           let d: Awaited<ReturnType<Guard["decide"]>>;
           try {
@@ -219,6 +266,39 @@ export function mcpServerGuard(guard: Guard, runOrGet: Run | ((ctx: McpServerCal
         }
       }
     });
+  };
+  return middleware as unknown as McpServerMiddleware;
+}
+
+/** Builds a middleware for resources/read and prompts/get (install it on each). It does not gate: the read runs, then
+ *  its result taints the run (when it carries any content) and is redacted: resource text, prompt messages and the
+ *  prompt description. Media and blobs pass through as they are. Use the same run getter as mcpServerGuard, so taint
+ *  from a read gates the session's later tool calls. A read with no run is still redacted. Other methods pass
+ *  through unchanged. */
+export function mcpServerReadGuard(guard: Guard, runOrGet: Run | ((ctx: McpServerCallContext) => Run | undefined)): McpServerMiddleware {
+  const current = typeof runOrGet === "function" ? runOrGet : () => runOrGet;
+  // Every read counts as outside text, whatever the guard's policy says about tools.
+  const reads = new Policy({ isTaintSource: () => true, ...(guard.policy.config.maxOutsidePieces !== undefined ? { maxOutsidePieces: guard.policy.config.maxOutsidePieces } : {}) });
+  const middleware = async (request: McpServerRequest, ctx: McpServerCallContext, next: (request: McpServerRequest, ctx: McpServerCallContext) => Promise<unknown>): Promise<unknown> => {
+    const method = request.method;
+    const raw = await next(request, ctx);
+    if ((method !== "resources/read" && method !== "prompts/get") || !isObject(raw)) return raw;
+    const part = method === "resources/read" ? { contents: raw.contents } : { messages: raw.messages, description: raw.description };
+    const m = masked(part);
+    let run: Run | undefined;
+    try { run = current(ctx); } catch { run = undefined; }
+    const items = method === "resources/read" ? raw.contents : raw.messages;
+    const tainting = Array.isArray(items) && items.length > 0;
+    if (run && tainting && reads.observe(run, method, m.view)) await guard.recordEvent(run, { tool: method, outcome: "tainted", reason: "the result is outside text" });
+    try {
+      const clean = m.restore(redactDeep(m.view)) as Record<string, unknown>;
+      const out: Record<string, unknown> = { ...raw };
+      for (const k of Object.keys(part)) if (raw[k] !== undefined) out[k] = clean[k];
+      return out;
+    } catch {
+      if (run) { run.taint.tainted = true; run.taint.sources.push(method); }
+      throw Object.assign(new Error(WITHHELD), { code: -32603 });
+    }
   };
   return middleware as unknown as McpServerMiddleware;
 }
