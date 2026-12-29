@@ -33,8 +33,8 @@ prompts or responses. Checks run in-process with no model call and no network.
 - **Approvals bound to the exact call**: A person approves or denies one stored
   call with its exact arguments. An answer signed for different arguments is
   refused and runs nothing
-  ([check](https://github.com/avinashgaurav/taintwall/blob/main/src/approvals.ts#L259),
-  [test](https://github.com/avinashgaurav/taintwall/blob/main/test/guard.test.ts#L93)).
+  ([check](https://github.com/avinashgaurav/taintwall/blob/0917be205d9b0d6b7f7316efb0d3786ac186736c/src/approvals.ts#L259),
+  [test](https://github.com/avinashgaurav/taintwall/blob/0917be205d9b0d6b7f7316efb0d3786ac186736c/test/guard.test.ts#L93)).
 - **Redact tool results**: Card numbers, PAN, Aadhaar, OTPs and secrets in tool
   results are redacted by key and by text before the model sees them.
 
