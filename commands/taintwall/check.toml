@@ -1,0 +1,20 @@
+description = "Run taintwall check on the current folder and summarize the tools and MCP servers that seem to skip the guard."
+prompt = """
+The user ran `taintwall check` on the current folder. It lists tools and MCP servers that seem to skip taintwall.
+Its output and exit status are below.
+
+!{npx -y -p taintwall@0.6.0 taintwall check}
+
+Summarize the result for the user:
+
+- Exit code 0: no gaps found. Exit code 1: gaps found. Exit code 2: usage error, or the check could not run.
+  Exit code 3: the scan is incomplete (some files or configs were not read); it can still list gaps, so report
+  them too. A run with no status line exited 0.
+- For each gap, name the file, the tool or server, and the fix the report suggests, in one line each.
+- Say plainly that the check is a heuristic: it reads names and imports, so it can miss tools and can flag tools that
+  are guarded. "No gaps found" does not prove every tool is guarded.
+- It only reads Claude, Cursor, VS Code, Gemini and Codex client configs in this folder. For the user's own configs,
+  suggest they run `npx -y -p taintwall@0.6.0 taintwall check --user-configs` themselves.
+
+Do not change any file to fix a gap unless the user asks you to.
+"""

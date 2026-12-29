@@ -1,0 +1,22 @@
+{
+  "name": "taintwall",
+  "version": "0.6.0",
+  "description": "Adds a filesystem MCP server behind taintwall's guard: after the session reads a file, writes through that server wait for a person's approval of the exact call. Gemini's built-in tools are not covered.",
+  "contextFileName": "TAINTWALL.md",
+  "mcpServers": {
+    "filesystem-guarded": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "taintwall-mcp@0.6.0",
+        "--preset",
+        "filesystem",
+        "--",
+        "npx",
+        "-y",
+        "@modelcontextprotocol/server-filesystem@2.6.0",
+        "${workspacePath}"
+      ]
+    }
+  }
+}

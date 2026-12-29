@@ -64,6 +64,68 @@ claude mcp add notes -- npx -y taintwall-mcp --config /Users/me/taintwall.mcp.js
 
 Cursor and other clients work the same way: put `taintwall-mcp ... --` in front of the server command.
 
+### Gemini CLI
+
+This repository is also a Gemini CLI extension. Install it in a terminal (not inside Gemini CLI):
+
+```bash
+gemini extensions install https://github.com/avinashgaurav/taintwall
+```
+
+Gemini CLI shows what the extension adds and asks you to confirm. Then restart Gemini CLI. What it adds:
+
+- **An MCP server, `filesystem-guarded`:** the filesystem server for the folder you start Gemini CLI in
+  (`${workspacePath}`), behind the proxy with the [filesystem preset](#presets). It runs
+  `npx -y taintwall-mcp@0.6.0 --preset filesystem -- npx -y @modelcontextprotocol/server-filesystem@2.6.0 ${workspacePath}`.
+  Both packages are pinned, so an update to either one reaches you only through an update of the extension.
+- **A context file, `TAINTWALL.md`:** tells the model that a held call needs a person, that it must never approve a
+  call itself or fake a terminal, and that it retries the exact same call after you approve.
+- **Two commands:** `/taintwall:check` runs `taintwall check` on the current folder and summarizes it (see
+  [check](check.md)). `/taintwall:approvals` lists waiting requests and gives you the `approve` and `deny` commands to
+  run yourself; it never runs them. Gemini CLI asks you before either command runs its shell line.
+
+When a call is held, approve it in another terminal, then tell the agent to try again:
+
+```bash
+npx -y -p taintwall@0.6.0 taintwall-mcp pending
+npx -y -p taintwall@0.6.0 taintwall-mcp show <id>
+npx -y -p taintwall@0.6.0 taintwall-mcp approve <id>   # or deny <id>
+```
+
+Limits:
+
+- **Approvals happen in a terminal.** Gemini CLI does not offer MCP elicitation yet, so the proxy can't ask inside it.
+- **Only `filesystem-guarded` is checked.** Gemini CLI's built-in tools (shell, file reads and edits, web fetch) and
+  your other MCP servers don't go through taintwall. To guard another stdio server, put `taintwall-mcp ... --` in
+  front of its command in `~/.gemini/settings.json`, as for the other clients.
+- **The preset only, no config file.** For `paths` rules or your own tool levels, add a server in
+  `~/.gemini/settings.json` with `--config` instead. A server there with the same name replaces the extension's.
+
+**Send all file writes through the guard (optional).** Gemini CLI's own `write_file` and `replace` tools write files
+without taintwall. To take them away from the model, deny them in a user policy file, for example
+`~/.gemini/policies/taintwall.toml` (see Gemini CLI's
+[policy engine](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/policy-engine.md); policies in a
+workspace's `.gemini/policies` folder don't take effect yet). The same file can refuse shell commands that answer an
+approval, as defence in depth:
+
+```toml
+[[rule]]
+toolName = ["write_file", "replace"]
+decision = "deny"
+priority = 100
+
+[[rule]]
+toolName = "run_shell_command"
+commandRegex = ".*taintwall-mcp.*\\s(approve|deny)\\b.*"
+decision = "deny"
+priority = 100
+```
+
+MCP tools have their own names in Gemini CLI (`mcp_filesystem-guarded_write_file`), so the first rule leaves the
+guarded server's tools alone. Denying `run_shell_command` as a whole also stops the extension's two commands, which
+run their shell lines through the same policy check. The older `tools.exclude` setting does the same as the first
+rule but is deprecated.
+
 ## Config
 
 The config is the library's own options, written as JSON. There is no second policy language. Every setting is optional; with no config at all, the defaults below apply.
