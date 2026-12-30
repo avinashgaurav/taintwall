@@ -42,6 +42,8 @@ describe("taintwall init", () => {
     expect(hookCommand("codex", { PATH: bin, PATHEXT: ".CMD" }, "0.8.0", () => null).note).toMatch(/did not answer/);
     expect(olderThan("0.9.0", "0.10.0")).toBe(true);
     expect(olderThan("1.0.0", "0.10.0")).toBe(false);
+    expect(olderThan("0.8.0-beta.1", "0.8.0")).toBe(true);
+    expect(olderThan("0.8.0", "0.8.0")).toBe(false);
   });
 
   it("matches the docs' matchers for every Claude Code event", () => {
@@ -72,6 +74,12 @@ describe("taintwall init", () => {
     expect(s.hooks.postToolUseFailure![0]!.bash).toBe("taintwall hook copilot --event failure");
     expect(settingsPath("copilot", { project: true, cwd: "/repo" })).toBe(join("/repo", ".github", "hooks", "taintwall.json"));
     expect(settingsPath("codex", { home: "/h", env: { CODEX_HOME: "/c" } })).toBe(join("/c", "hooks.json"));
+  });
+
+  it("taintwall --version prints the package version", async () => {
+    let out = "";
+    expect(await runCli(["--version"], { out: (t) => { out += t; }, err: () => {} })).toBe(0);
+    expect(out).toMatch(/^\d+\.\d+\.\d+/);
   });
 
   it("--json prints only valid JSON, and bad input is refused", async () => {

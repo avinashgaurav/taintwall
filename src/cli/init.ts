@@ -32,18 +32,22 @@ export function findInstalled(env: NodeJS.ProcessEnv = process.env): string | nu
   return null;
 }
 
-/** "1.2.3" is older than "1.10.0". Anything that is not a plain version counts as older. */
+/** "1.2.3" is older than "1.10.0", and a prerelease ("0.8.0-beta.1") is older than its release. Anything that is
+ *  not a version counts as older. */
 export function olderThan(a: string, b: string): boolean {
-  const pa = a.match(/^(\d+)\.(\d+)\.(\d+)/), pb = b.match(/^(\d+)\.(\d+)\.(\d+)/);
+  const pa = a.match(/^(\d+)\.(\d+)\.(\d+)(-.+)?/), pb = b.match(/^(\d+)\.(\d+)\.(\d+)(-.+)?/);
   if (!pa || !pb) return true;
   for (let i = 1; i <= 3; i++) { const x = Number(pa[i]), y = Number(pb[i]); if (x !== y) return x < y; }
-  return false;
+  return Boolean(pa[4]) && !pb[4];
 }
 
 /** The installed copy's version (`taintwall --version`), or null if it cannot be run. */
 function installedVersion(path: string): string | null {
   try {
-    return execFileSync(path, ["--version"], { timeout: 5000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], shell: process.platform === "win32" }).trim().split(/\s+/).pop() ?? null;
+    // Windows runs .cmd files through the shell, so a path with spaces is quoted.
+    const win = process.platform === "win32";
+    const out = execFileSync(win ? `"${path}"` : path, ["--version"], { timeout: 5000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], shell: win });
+    return out.match(/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/)?.[0] ?? null;
   } catch { return null; }
 }
 
