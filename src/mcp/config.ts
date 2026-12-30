@@ -187,13 +187,13 @@ export const PRESETS: Record<string, Record<string, ToolPolicy>> = {
   // github/github-mcp-server v2.4.2, its default toolsets (context, repos, issues, pull_requests, users), plus the
   // archived @modelcontextprotocol/server-github 2025.4.8 (get_issue, create_issue, update_issue, the get_pull_request_*
   // tools, create_pull_request_review); names both share mean the same thing. Every read taints: issues, pull
-  // requests, comments, code, commit messages and user names are written by other people. get_me returns only your
-  // own profile. Opening, editing and commenting run until the session is tainted, then need approval, because a
+  // requests, comments, code, commit messages and user names are written by other people. get_me taints too: it is
+  // your own profile, but its bio and status are free text. Opening, editing and commenting run until the session is tainted, then need approval, because a
   // comment or a new public repo can carry private text out. Changing code directly (push_files,
   // create_or_update_file, delete_file), merging, deleting a repository and approving a pull request always need
   // approval: they change what ships and what CI runs, and approval can satisfy branch protection.
   github: {
-    get_me: { level: "read", taints: false },
+    get_me: { level: "read", taints: true },
     get_teams: { level: "read", taints: true },
     get_team_members: { level: "read", taints: true },
     ui_get: { level: "read", taints: true },
@@ -268,34 +268,62 @@ export const PRESETS: Record<string, Record<string, ToolPolicy>> = {
   // @modelcontextprotocol/server-postgres 0.6.2 (archived). Its one tool, query, wraps the SQL in a read-only
   // transaction, but it sends the text as is, so "COMMIT; DROP TABLE ..." ends that transaction and writes (reported
   // by Datadog Security Labs in 2025; the archived package is not fixed). So query runs freely only for a single
-  // statement that starts as a read; anything else always needs approval. Rows can hold text other people wrote,
-  // so results taint.
+  // read statement that writes nothing and calls only a few known-safe functions (see sqlLevel); anything else
+  // always needs approval. Rows can hold text other people wrote, so results taint.
   postgres: {
     query: { level: sqlLevel, taints: true },
   },
 };
 
 /** Approving a pull request always needs a person: it can satisfy branch protection. Other review actions are
- *  writes. An `event` that is not plain text is treated as an approval. */
-function reviewLevel(args: unknown): Level {
-  const ev = (args as Record<string, unknown> | null)?.event;
-  if (ev === undefined || ev === null) return "write";
-  return typeof ev === "string" && ev.trim().toUpperCase() !== "APPROVE" ? "write" : "critical";
+ *  writes. github-mcp-server decodes arguments with mapstructure, which matches key names in any case, so every key
+ *  that is "event" or "method" in any case is checked. Held: an event that mentions approve or is not text, and
+ *  method submit_pending (it submits a review that was created earlier, possibly as an approval) or a method that is
+ *  not text. */
+export function reviewLevel(args: unknown): Level {
+  if (args === null || typeof args !== "object" || Array.isArray(args)) return "critical";
+  for (const [k, v] of Object.entries(args)) {
+    if (/^event$/i.test(k) && v !== undefined && v !== null && (typeof v !== "string" || /approve/i.test(v))) return "critical";
+    if (/^method$/i.test(k) && v !== undefined && v !== null && (typeof v !== "string" || /submit/i.test(v))) return "critical";
+  }
+  return "write";
 }
 
 const READ_START = /^(select|with|explain|show|table|values)\b/i;
-// Functions that act outside the read-only transaction or the database: another connection, server files, other
-// sessions, settings. A backstop only; the real fix is a database role that can only read.
-const SQL_SIDE_EFFECTS = /\b(dblink\w*|lo_import|lo_export|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_file_write|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_promote|set_config)\b/i;
+// Words that write, run other code or change the session. Held wherever they appear outside a string literal, even
+// inside a CTE or after EXPLAIN (EXPLAIN ANALYZE runs the statement).
+const SQL_WRITE_WORDS = /\b(insert|update|delete|merge|truncate|into|analyze|analyse|copy|grant|revoke|alter|create|drop|call|do|lock|vacuum|refresh|notify|listen|set|reset|discard|commit|rollback|begin|savepoint|prepare|execute)\b/i;
+// A few built-in functions that only compute a value. Any other call needs a person: many functions act outside the
+// read-only transaction (dblink, large objects, server files, locks, WAL, replication slots, sleeping) or run SQL
+// held in a string (query_to_xml).
+const SQL_SAFE_FUNCTIONS = new Set(["count", "sum", "avg", "min", "max", "lower", "upper", "length", "coalesce", "nullif", "greatest", "least", "now", "date_trunc", "round", "abs"]);
+// Words that can come before "(" without being a function call: subqueries, lists, casts, window clauses.
+const SQL_PAREN_KEYWORDS = new Set(["select", "with", "as", "from", "join", "lateral", "on", "using", "where", "and", "or", "not", "in", "exists",
+  "any", "all", "some", "values", "over", "filter", "group", "cast", "case", "when", "then", "else", "is", "between", "like", "ilike", "distinct",
+  "union", "except", "intersect", "having", "by", "array", "explain", "limit", "offset"]);
 
-/** "read" for one statement that starts as a read and calls nothing on the side-effect list; "critical" otherwise.
- *  A ; anywhere but at the end, a leading comment, or a value that is not text also count as "critical": the check
- *  fails closed rather than parse SQL. */
+/** "read" for one statement that passes every rule below; "critical" otherwise. It fails closed rather than parse
+ *  SQL, so some harmless queries are held.
+ *  - It starts with SELECT, WITH, EXPLAIN, SHOW, TABLE or VALUES, and has no ; except one at the end.
+ *  - No double quote (quoted names), U& (escaped names), $ (dollar quoting), backslash, or comment (-- or slash-star):
+ *    those can spell a name the checks below cannot see. Single-quoted strings must be balanced.
+ *  - Outside single-quoted strings: no word from SQL_WRITE_WORDS, and every "name(" is a keyword from
+ *    SQL_PAREN_KEYWORDS or a function from SQL_SAFE_FUNCTIONS, not schema-qualified. */
 export function sqlLevel(args: unknown): Level {
   const sql = (args as Record<string, unknown> | null)?.sql;
   if (typeof sql !== "string") return "critical";
   const s = sql.trim().replace(/;\s*$/, "");
-  if (s === "" || s.includes(";") || !READ_START.test(s) || SQL_SIDE_EFFECTS.test(s)) return "critical";
+  if (s === "" || s.includes(";") || !READ_START.test(s)) return "critical";
+  if (/["$\\]|u&|--|\/\*/i.test(s)) return "critical";
+  // Blank out string literals ('it''s' included). A quote left over means the text is not what it seems.
+  const code = s.replace(/'(?:[^']|'')*'/g, " ");
+  if (code.includes("'")) return "critical";
+  if (SQL_WRITE_WORDS.test(code)) return "critical";
+  for (const m of code.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
+    if (code[(m.index ?? 0) - 1] === ".") return "critical";
+    const name = m[1]!.toLowerCase();
+    if (!SQL_SAFE_FUNCTIONS.has(name) && !SQL_PAREN_KEYWORDS.has(name)) return "critical";
+  }
   return "read";
 }
 

@@ -881,8 +881,7 @@ describe("mcp proxy: github, slack and postgres presets", () => {
 
   it("github: reads run and taint, edits and comments are held once tainted, pushes, merges and approvals always ask", () => {
     check("github", [
-      ...R(["get_me"], "read", "read", false),
-      ...R(["get_teams", "get_team_members", "ui_get", "get_file_contents", "get_commit", "get_file_blame", "get_latest_release", "get_release_by_tag",
+      ...R(["get_me", "get_teams", "get_team_members", "ui_get", "get_file_contents", "get_commit", "get_file_blame", "get_latest_release", "get_release_by_tag",
         "get_tag", "list_branches", "list_commits", "list_releases", "list_repository_collaborators", "list_tags", "search_code", "search_commits",
         "search_repositories", "get_label", "issue_read", "list_issue_fields", "list_issue_types", "list_issues", "search_issues", "get_issue",
         "list_pull_requests", "pull_request_read", "search_pull_requests", "get_pull_request", "get_pull_request_files", "get_pull_request_status",
@@ -894,6 +893,16 @@ describe("mcp proxy: github, slack and postgres presets", () => {
       ...R(["pull_request_review_write", "create_pull_request_review"], "critical", "critical", false, { method: "create", event: "approve" }),
       ...R(["pull_request_review_write"], "write", "critical", false, { method: "resolve_thread", threadId: "PRRT_1" }),
       ...R(["pull_request_review_write"], "critical", "critical", false, { method: "create", event: ["APPROVE"] }),
+      // mapstructure matches keys in any case, so every spelling of event and method is checked.
+      ...R(["pull_request_review_write"], "critical", "critical", false, { method: "create", Event: "APPROVE" }),
+      ...R(["pull_request_review_write"], "critical", "critical", false, { method: "create", EVENT: "Approve" }),
+      ...R(["pull_request_review_write"], "critical", "critical", false, { method: "create", event: "COMMENT", eVeNt: "APPROVE" }),
+      ...R(["pull_request_review_write"], "critical", "critical", false, { method: "create", event: 1 }),
+      // submit_pending submits a review created earlier, possibly as an approval: always held, with or without event.
+      ...R(["pull_request_review_write"], "critical", "critical", false, { method: "submit_pending" }),
+      ...R(["pull_request_review_write"], "critical", "critical", false, { Method: "SUBMIT_PENDING", event: "COMMENT" }),
+      ...R(["pull_request_review_write"], "critical", "critical", false, { method: ["create"] }),
+      ...R(["pull_request_review_write"], "write", "critical", false, { method: "delete_pending" }),
       ...R(["create_or_update_file", "push_files", "delete_file", "merge_pull_request", "delete_repository"], "critical", "critical", false),
     ], true);
   });
@@ -912,10 +921,28 @@ describe("mcp proxy: github, slack and postgres presets", () => {
       ...R(["query"], "critical", "critical", true, { sql: "COMMIT; DROP TABLE orders" }),
     ], true);
     for (const sql of ["select 1", "  WITH t AS (SELECT 1) SELECT * FROM t  ;  ", "EXPLAIN SELECT * FROM a", "show search_path", "TABLE orders", "VALUES (1)",
-      "SELECT CASE WHEN a THEN 1 ELSE 0 END FROM t", "SELECT copy_count, ended_at FROM t"]) expect(sqlLevel({ sql }), sql).toBe("read");
-    for (const sql of ["SELECT 1; DELETE FROM t", "COMMIT; DROP SCHEMA public CASCADE", "SELECT ';'", "DELETE FROM t", "UPDATE t SET a = 1", "INSERT INTO t VALUES (1)",
-      "DROP TABLE t", "COPY t TO PROGRAM 'x'", "-- hi\nSELECT 1", "/* x */ SELECT 1", "SELECT dblink_exec('dbname=x', 'DROP TABLE t')",
-      "SELECT pg_terminate_backend(42)", "SELECT lo_export(1, '/tmp/x')", "SELECT set_config('a', 'b', false)", "", "   ;", "CALL p()", "DO $$ BEGIN END $$"]) expect(sqlLevel({ sql }), sql).toBe("critical");
+      "SELECT CASE WHEN a THEN 1 ELSE 0 END FROM t", "SELECT copy_count, ended_at FROM t", "SELECT count(*), max(a), lower(b) FROM t WHERE c IN (SELECT 1)",
+      "SELECT 'drop table t, pg_sleep(1)' AS s", "SELECT 'it''s' FROM t", "SELECT * FROM t WHERE note = 'insert into x'",
+      "SELECT cast(a AS int), coalesce(b, 0) FROM t", "SELECT date_trunc('day', now())"]) expect(sqlLevel({ sql }), sql).toBe("read");
+    for (const sql of [
+      // More than one statement, or not a read.
+      "SELECT 1; DELETE FROM t", "COMMIT; DROP SCHEMA public CASCADE", "SELECT ';'", "DELETE FROM t", "UPDATE t SET a = 1", "INSERT INTO t VALUES (1)",
+      "DROP TABLE t", "COPY t TO PROGRAM 'x'", "", "   ;", "CALL p()", "DO $$ BEGIN END $$",
+      // Comments, quoted or escaped names, dollar quoting, backslashes, unbalanced quotes.
+      "-- hi\nSELECT 1", "/* x */ SELECT 1", "SELECT 1 -- x", "SELECT dblink_exec/**/('x')", `SELECT U&"dblink_exe\\0063"('dbname=x','DROP TABLE t')`,
+      "SELECT u&'\\0041'", `SELECT "dblink_exec"('dbname=x', 'DROP TABLE t')`, `SELECT * FROM "t"`, "SELECT $$x$$", "SELECT E'\\x41'", "SELECT 'abc",
+      // Writes hidden in a CTE, EXPLAIN ANALYZE, SELECT INTO, locking reads, session changes.
+      "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", "WITH d AS (INSERT INTO t VALUES (1) RETURNING id) SELECT id FROM d",
+      "EXPLAIN ANALYZE DELETE FROM t", "EXPLAIN ANALYZE SELECT 1", "EXPLAIN (ANALYZE) SELECT 1", "SELECT * INTO new_t FROM t", "SELECT * FROM t FOR UPDATE",
+      "SELECT 'a;b'",
+      // Function calls that are not on the short safe list.
+      "SELECT dblink_exec('dbname=x', 'DROP TABLE t')", "SELECT DBLINK('x', 'y')", "SELECT pg_terminate_backend(42)", "SELECT lo_export(1, '/tmp/x')",
+      "SELECT set_config('a', 'b', false)", "SELECT pg_stat_file('postgresql.conf')", "SELECT query_to_xml('select ' || 'secret from t', true, false, '')",
+      "SELECT query_to_xml_and_xmlschema('select 1', true, false, '')", "SELECT pg_advisory_lock(1)", "SELECT pg_advisory_xact_lock(1)", "SELECT pg_sleep(10)",
+      "SELECT pg_sleep_for('1 hour')", "SELECT pg_switch_wal()", "SELECT pg_create_restore_point('x')", "SELECT pg_logical_emit_message(true, 'x', 'y')",
+      "SELECT pg_drop_replication_slot('s')", "SELECT lo_get(1)", "SELECT lo_from_bytea(0, 'x')", "SELECT lo_creat(-1)", "SELECT nextval ('s')",
+      "SELECT pg_catalog.count(*) FROM t", "SELECT public.lower(a) FROM t", "SELECT myschema.max(a) FROM t",
+    ]) expect(sqlLevel({ sql }), sql).toBe("critical");
     for (const args of [undefined, null, {}, { sql: 1 }, { sql: ["SELECT 1"] }, { query: "SELECT 1" }]) expect(sqlLevel(args)).toBe("critical");
   });
 
@@ -935,6 +962,11 @@ describe("mcp proxy: github, slack and postgres presets", () => {
       if (preset !== "postgres") {
         // While clean, the write is passed on (the fake server answers that it doesn't know the tool).
         expect((await s.call(held, heldArgs)).error?.message).toContain(`unknown tool ${held}`);
+      } else {
+        // While clean, a query that is not a plain read is held and never reaches the server.
+        const w = await s.call("query", { sql: "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d" });
+        expect(text(w)).toContain("needs a person's approval");
+        expect(s.executed("query")).toHaveLength(0);
       }
       const al = await s.call(always, alwaysArgs);
       expect(text(al)).toContain("needs a person's approval");

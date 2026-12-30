@@ -256,7 +256,7 @@ npx -y taintwall-mcp --preset github --env-secret GITHUB_PERSONAL_ACCESS_TOKEN=g
 
 | Tool | Level | Taints |
 | --- | --- | --- |
-| `get_me` | read | no |
+| `get_me` | read | yes |
 | `get_file_contents`, `get_commit`, `get_file_blame`, `get_latest_release`, `get_release_by_tag`, `get_tag`, `list_branches`, `list_commits`, `list_releases`, `list_repository_collaborators`, `list_tags`, `search_code`, `search_commits`, `search_repositories` | read | yes |
 | `issue_read`, `list_issues`, `search_issues`, `get_label`, `list_issue_fields`, `list_issue_types`, `get_issue` (archived server) | read | yes |
 | `pull_request_read`, `list_pull_requests`, `search_pull_requests`; archived server: `get_pull_request`, `get_pull_request_files`, `get_pull_request_status`, `get_pull_request_comments`, `get_pull_request_reviews` | read | yes |
@@ -264,23 +264,26 @@ npx -y taintwall-mcp --preset github --env-secret GITHUB_PERSONAL_ACCESS_TOKEN=g
 | `create_branch`, `fork_repository`, `create_repository` | write | no |
 | `issue_write`, `sub_issue_write`, `update_issue_status`, `add_issue_comment`, `update_issue_comment`; archived server: `create_issue`, `update_issue` | write | no |
 | `create_pull_request`, `update_pull_request`, `update_pull_request_branch`, `add_comment_to_pending_review`, `add_reply_to_pull_request_comment` | write | no |
-| `pull_request_review_write`, `create_pull_request_review` (archived server) | write; critical when `event` is `APPROVE` | no |
+| `pull_request_review_write`, `create_pull_request_review` (archived server) | write; critical when `event` mentions approve or `method` is `submit_pending` | no |
 | `create_or_update_file`, `push_files`, `delete_file`, `merge_pull_request`, `delete_repository` | critical | no |
 
-Reads run and taint: issues, pull requests, comments, code and commit messages are written by other people. Once the
+Reads run and taint: issues, pull requests, comments, code and commit messages are written by other people. `get_me`
+taints too: it is your own profile, but its bio and status are free text. Once the
 session has read any of them, opening an issue or pull request, commenting and branching wait for a person, because
 a comment or a new repository can carry private text out. Pushing or changing files, merging, deleting and approving
-a pull request always wait: they change what ships and what CI runs.
+a pull request always wait: they change what ships and what CI runs. The server matches argument names in any case,
+so `event` and `method` are checked in any case too; a `submit_pending` review always waits, because the review it
+submits may be an approval.
 
 **`slack`**, for the archived [`@modelcontextprotocol/server-slack`](https://www.npmjs.com/package/@modelcontextprotocol/server-slack)
 2025.4.25 and its maintained fork [`@zencoderai/slack-mcp-server`](https://www.npmjs.com/package/@zencoderai/slack-mcp-server)
-0.0.1, which have the same eight tools. The server also needs `SLACK_TEAM_ID` in the AI app's environment; `--env`
-on `secret allow` lets it through. The commands below save and allow the key first (see
+0.0.1, which have the same eight tools. The server also needs `SLACK_TEAM_ID`, and takes an optional
+`SLACK_CHANNEL_IDS`, from the AI app's environment; `--env` on `secret allow` lets them through. The commands below save and allow the key first (see
 [Keep keys out of the AI app](#keep-keys-out-of-the-ai-app)).
 
 ```bash
 npx -y taintwall-mcp secret set slack
-npx -y taintwall-mcp secret allow slack --env SLACK_TEAM_ID -- npx -y @zencoderai/slack-mcp-server
+npx -y taintwall-mcp secret allow slack --env SLACK_TEAM_ID --env SLACK_CHANNEL_IDS -- npx -y @zencoderai/slack-mcp-server
 npx -y taintwall-mcp --preset slack --env-secret SLACK_BOT_TOKEN=slack -- \
   npx -y @zencoderai/slack-mcp-server
 ```
@@ -298,21 +301,42 @@ reaction runs until the session is tainted, then waits: others see it, so it can
 0.6.2, whose one tool is `query` (argument `sql`).
 
 ```bash
-npx -y taintwall-mcp --preset postgres -- npx -y @modelcontextprotocol/server-postgres postgresql://readonly@localhost/mydb
+npx -y taintwall-mcp secret set postgres
+npx -y taintwall-mcp secret allow postgres -- npx -y @modelcontextprotocol/server-postgres postgresql://readonly@localhost/mydb
+npx -y taintwall-mcp --preset postgres --env-secret PGPASSWORD=postgres -- \
+  npx -y @modelcontextprotocol/server-postgres postgresql://readonly@localhost/mydb
 ```
+
+The connection string is a command argument, so it sits in the AI app's config. Leave the password out of it: the
+server's Postgres driver (`pg`) reads `PGPASSWORD` when the string has none, so the proxy can hold the password as a
+secret, as above. Connect as a database role that can only read.
 
 | Tool | Level | Taints |
 | --- | --- | --- |
-| `query`, one statement starting with `SELECT`, `WITH`, `EXPLAIN`, `SHOW`, `TABLE` or `VALUES` | read | yes |
+| `query`, one read statement that passes the rules below | read | yes |
 | `query`, anything else | critical | yes |
 
 The server wraps each query in a read-only transaction, but it sends the text as is, so `COMMIT; DROP TABLE ...` ends
 that transaction and writes ([Datadog Security Labs](https://securitylabs.datadoghq.com/articles/mcp-vulnerability-case-study-SQL-injection-in-the-postgresql-mcp-server/);
-the archived package is not fixed). So the preset lets `query` run freely only for a single read statement: a `;`
-anywhere but at the end, a leading comment, any other first word, or a call to a function that acts outside the
-transaction (`dblink*`, `lo_import`, `lo_export`, `pg_read_file`, `pg_terminate_backend`, `set_config` and a few more)
-waits for a person. This check is a backstop and fails closed rather than parse SQL. The real fix is to connect as a
-database role that can only read. Rows can hold text other people wrote, so results taint.
+the archived package is not fixed). So `query` runs freely only when every rule holds; otherwise it waits for a
+person:
+
+- It starts with `SELECT`, `WITH`, `EXPLAIN`, `SHOW`, `TABLE` or `VALUES`, and has no `;` except one at the end.
+- It has no double quote, `U&`, `$`, backslash or comment (`--`, `/*`), since those can spell a name the other rules
+  cannot see. Single-quoted strings must be balanced.
+- Outside single-quoted strings, it has none of these words: `insert`, `update`, `delete`, `merge`, `truncate`,
+  `into`, `analyze`, `copy`, `grant`, `revoke`, `alter`, `create`, `drop`, `call`, `do`, `lock`, `vacuum`, `refresh`,
+  `notify`, `listen`, `set`, `reset`, `discard`, `commit`, `rollback`, `begin`, `savepoint`, `prepare`, `execute`.
+  That holds writes in a CTE, `EXPLAIN ANALYZE`, `SELECT ... INTO` and `FOR UPDATE`.
+- Every function it calls is one of `count`, `sum`, `avg`, `min`, `max`, `lower`, `upper`, `length`, `coalesce`,
+  `nullif`, `greatest`, `least`, `now`, `date_trunc`, `round`, `abs`, without a schema name. Any other call waits,
+  because many functions act outside the transaction or run SQL from a string (`dblink`, `lo_*`, `pg_sleep`,
+  `pg_advisory_lock`, `query_to_xml` and more). SQL words such as `IN (`, `EXISTS (`, `AS (`, `CAST (` and `OVER (`
+  are not calls.
+
+The check fails closed rather than parse SQL, so some harmless queries wait too. It assumes nobody has added
+functions with those names to the database; a read-only role is still the real fix. Rows can hold text other people
+wrote, so results taint.
 
 There is no email preset yet: the most used stdio Gmail server (`@gongrzhe/server-gmail-autoauth-mcp`) is archived,
 and no other stdio email server is widely used. Write a config for yours.
