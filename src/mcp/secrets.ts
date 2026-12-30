@@ -51,7 +51,18 @@ export const SECRET_DIR_ENV = "TAINTWALL_SECRET_DIR";
  *  is $TAINTWALL_SECRET_DIR, which forces the file store (see SECRET_DIR_ENV). */
 export function secretDir(): string {
   const o = process.env[SECRET_DIR_ENV];
-  return o ? resolve(o) : join(userInfo().homedir, ".taintwall");
+  if (!o) return join(userInfo().homedir, ".taintwall");
+  const dir = resolve(o);
+  // It must already be a private folder of yours: not a link, not someone else's, not open to other users.
+  let st;
+  try { st = lstatSync(dir); } catch { throw new Error(`taintwall-mcp: ${SECRET_DIR_ENV} names ${dir}, which does not exist. Make it with: mkdir -m 700 <folder>`); }
+  if (!st.isDirectory()) throw new Error(`taintwall-mcp: ${SECRET_DIR_ENV} must name a folder (not a file or a link): ${dir}`);
+  if (process.platform !== "win32") {
+    const uid = process.getuid?.();
+    if (uid !== undefined && st.uid !== uid) throw new Error(`taintwall-mcp: ${SECRET_DIR_ENV} names a folder that belongs to another user: ${dir}`);
+    if ((st.mode & 0o077) !== 0) throw new Error(`taintwall-mcp: ${SECRET_DIR_ENV} names a folder other users can open; run chmod 700 on ${dir}`);
+  }
+  return dir;
 }
 
 export type SecretStoreKind = "keychain" | "libsecret" | "file";

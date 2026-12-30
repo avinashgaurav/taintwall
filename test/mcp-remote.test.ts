@@ -2,7 +2,7 @@
 // 127.0.0.1 (node:http), so nothing leaves the machine.
 import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
 import { createServer, type IncomingHttpHeaders, type Server, type ServerResponse } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -430,6 +430,14 @@ describe("--remote and --header checks", () => {
     const before = process.env.TAINTWALL_SECRET_DIR;
     process.env.TAINTWALL_SECRET_DIR = dir;
     try {
+      if (process.platform !== "win32") {
+        chmodSync(dir, 0o755);
+        expect(() => secretDir()).toThrow(/other users can open/);
+        chmodSync(dir, 0o700);
+        process.env.TAINTWALL_SECRET_DIR = join(dir, "missing");
+        expect(() => secretDir()).toThrow(/does not exist/);
+        process.env.TAINTWALL_SECRET_DIR = dir;
+      }
       expect(secretDir()).toBe(dir);
       expect(openSecretStore({ dir: secretDir(), kind: undefined }).kind).toBe("file");
       expect(() => openSecretStore({ dir: secretDir(), kind: "keychain" })).toThrow(/only the file store/);

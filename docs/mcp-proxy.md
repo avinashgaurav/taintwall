@@ -431,7 +431,8 @@ approvals only. In a terminal, the `secret` commands take `--secret-dir <folder>
 itself never takes it.
 
 For tests and trial runs, `TAINTWALL_SECRET_DIR=<folder>` moves the secrets, the name list and the allowed commands to
-that folder, for the proxy and the `secret` commands alike. While it is set, only the encrypted file store is used
+that folder, for the proxy and the `secret` commands alike. The folder must exist, belong to you and be private
+(`chmod 700`), or nothing starts. While it is set, only the encrypted file store is used
 (never the Keychain or libsecret), so a config that sets it can reach only secrets saved in that folder, never your
 real ones.
 
@@ -513,8 +514,8 @@ The allow binds the secret to the server's origin (scheme, host and port), not t
   private address is caught when it connects; a connection that stays open keeps the address it was checked with.
   For a server on your LAN or VPN, add `--remote-private`.
 - **Time limit.** Every request (initialize and tools/list too, not only tool calls) must be fully answered within 120
-  seconds, whatever the server streams meanwhile; keep-alive pings or notifications don't extend it
-  (`--remote-timeout <seconds>` to change it). Tool calls also have the guard's own time limit. Each SSE stream also
+  seconds, whatever the server streams meanwhile; keep-alive pings or notifications don't extend it. That is one
+  overall deadline per POST answer, so a tool that runs longer needs a larger `--remote-timeout <seconds>`. Tool calls also have the guard's own time limit. Each SSE stream also
   has a byte budget (the message size limit, 64 MB), at most 10,000 events (keep-alive comments included) and at most
   8 MB per event; past any of them it is closed and its pending requests get an error. One connection of the GET
   stream lasts at most 10 minutes, then it reconnects.

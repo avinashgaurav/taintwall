@@ -361,6 +361,9 @@ export async function secretCommand(argv: string[], ctx: SecretContext, io: CliI
   if (value === null) { io.err("taintwall-mcp: no value: run this in a terminal, or pipe the value on stdin"); return 1; }
   await store.set(name, value, flags.has("--no-prompt") ? { promptOnRead: false } : {});
   io.out(`Saved secret ${name} in the ${store.kind} store.${store.kind === "keychain" && !flags.has("--no-prompt") ? " macOS will ask you each time it is read: choose Allow, not Always Allow." : ""}`);
-  io.out(`Next, allow the server that may get it: taintwall-mcp secret allow ${name} -- <server command>`);
+  io.out([
+    `Next, allow the server that may get it: taintwall-mcp secret allow ${name} -- <server command>`,
+    `For a remote server: taintwall-mcp secret allow ${name} --remote <url>, then run the proxy with --remote <url> --header "Authorization: Bearer @secret:${name}"`,
+  ].join("\n"));
   return 0;
 }
