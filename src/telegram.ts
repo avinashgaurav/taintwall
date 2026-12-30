@@ -22,10 +22,15 @@ export interface TelegramTokenEntry {
   messageId: number;
   /** False when the card was cut short: only Deny is offered, approve in a terminal after seeing the whole call. */
   canApprove: boolean;
+  /** What this button does. Each button has its own token, so the action never comes from its label or a flag. */
+  action: "approve" | "deny";
+  /** The other button's token on the same card: used up together. */
+  sibling?: string;
   expiresAt: number;
   /** SHA-256 of the card text as Telegram stored it. A press on a card whose text changed since (someone with the
-   *  bot token can edit it) is ignored. */
-  textHash?: string;
+   *  bot token can edit it) is ignored. Covers the text and the buttons (labels and data), so swapped labels are
+   *  caught too. */
+  cardHash: string;
 }
 
 /** Where button tokens live until pressed. In memory by default; the MCP proxy keeps them in a private file so any
@@ -117,7 +122,7 @@ const MAX_MESSAGE = 3500;
 const TOKEN_RE = /^[ad]:[A-Za-z0-9_-]{22}$/;
 /** Characters that can break a line, hide text or reorder it on screen. Shown as visible escapes, so no value can
  *  start a line of its own on the card. */
-const UNSAFE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029\u0085]/gu;
+const UNSAFE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029\u0085]|(?! )\p{Zs}/gu;
 const oneLine = (s: unknown, max: number) => {
   const t = String(s ?? "").replace(UNSAFE, (c) => (c === "\n" ? "\\n" : c === "\r" ? "\\r" : `\\u{${c.codePointAt(0)!.toString(16)}}`));
   return t.length <= max ? t : `${t.slice(0, max)} [+${t.length - max} more characters]`;
@@ -172,7 +177,18 @@ export function telegramCard(n: TelegramNotice, terminal?: string, scrub: (t: st
   return { text: scrub(text), truncated };
 }
 
-const textHash = (t: string) => createHash("sha256").update(t.trim()).digest("hex");
+type Keyboard = { text: string; callback_data: string }[][];
+/** Only the label and data of each button, in order: what the person sees and what the press sends. */
+const normKeyboard = (k: unknown): Keyboard | null => {
+  if (!Array.isArray(k)) return null;
+  const out: Keyboard = [];
+  for (const row of k) {
+    if (!Array.isArray(row)) return null;
+    out.push(row.map((b) => ({ text: String((b as any)?.text ?? ""), callback_data: String((b as any)?.callback_data ?? "") })));
+  }
+  return out;
+};
+const cardHash = (text: string, keyboard: Keyboard) => createHash("sha256").update(JSON.stringify([text.trim(), keyboard])).digest("hex");
 
 export function telegramApprover(o: TelegramApproverOptions): TelegramApprover {
   const token = o.token;
@@ -234,16 +250,19 @@ export function telegramApprover(o: TelegramApproverOptions): TelegramApprover {
     const r = n.request;
     try {
       await tokens.prune?.(now());
-      const nonce = randomId(16);
+      const yes = randomId(16);
+      const no = randomId(16);
       // Decided before the buttons are made: anything cut short offers only Deny.
       const card = telegramCard(n, n.footer ? undefined : hint(r.id), cardScrub);
-      const keyboard = card.truncated ? [[{ text: "Deny", callback_data: `d:${nonce}` }]] : [[{ text: "Approve", callback_data: `a:${nonce}` }, { text: "Deny", callback_data: `d:${nonce}` }]];
+      const keyboard: Keyboard = card.truncated ? [[{ text: "Deny", callback_data: `d:${no}` }]] : [[{ text: "Approve", callback_data: `a:${yes}` }, { text: "Deny", callback_data: `d:${no}` }]];
       // A short wait: the agent's reply waits on this.
       const msg = await api("sendMessage", { chat_id: chatId, text: card.text, reply_markup: { inline_keyboard: keyboard }, link_preview_options: { is_disabled: true } }, { timeoutMs: 5000 }) as { message_id?: unknown; text?: unknown } | null;
       const messageId = msg && typeof msg.message_id === "number" ? msg.message_id : null;
       if (messageId === null) throw new Error("sendMessage: no message id in the answer");
       const createdAt = Number.isFinite(r.createdAt) ? r.createdAt : now();
-      await tokens.put(nonce, { approvalId: r.id, callHash: r.callHash, chatId, messageId, canApprove: !card.truncated, expiresAt: Math.min(createdAt + ttl, now() + ttl), textHash: textHash(typeof msg!.text === "string" ? msg!.text : card.text) });
+      const common = { approvalId: r.id, callHash: r.callHash, chatId, messageId, canApprove: !card.truncated, expiresAt: Math.min(createdAt + ttl, now() + ttl), cardHash: cardHash(typeof msg!.text === "string" ? msg!.text : card.text, keyboard) };
+      await tokens.put(no, { ...common, action: "deny", ...(card.truncated ? {} : { sibling: yes }) });
+      if (!card.truncated) await tokens.put(yes, { ...common, action: "approve", sibling: no });
       if (notified.size >= 10_000) notified.clear();
       notified.add(r.id);
       return true;
@@ -284,11 +303,15 @@ export function telegramApprover(o: TelegramApproverOptions): TelegramApprover {
     if (!queryId || !from || !chat || messageId === null || !data) return;
     if (chat !== chatId || !users.has(from)) return;   // another chat or person: ignored, nothing consumed
     if (!TOKEN_RE.test(data)) return;   // not one of our buttons
-    const approve = data[0] === "a";
     const nonce = data.slice(2);
     const peek = await tokens.get(nonce);
     if (!peek || peek.chatId !== chatId || peek.messageId !== messageId) { await finish(queryId, "This button no longer works."); return; }
-    if (peek.textHash && (typeof q.message?.text !== "string" || !safeEqual(textHash(q.message.text), peek.textHash))) {
+    // The action comes from the token's own record; the prefix must agree with it.
+    const approve = peek.action === "approve";
+    if ((data[0] === "a") !== approve || (peek.action !== "approve" && peek.action !== "deny")) { await finish(queryId, "This button no longer works."); return; }
+    // No hash, a different text, or different buttons (swapped labels): never act on it.
+    const shown = normKeyboard(q.message?.reply_markup?.inline_keyboard);
+    if (typeof peek.cardHash !== "string" || typeof q.message?.text !== "string" || !shown || !safeEqual(cardHash(q.message.text, shown), peek.cardHash)) {
       // Someone with the bot token edited the card after it was sent: never act on what it now says.
       log(`telegram: the card for approval ${oneLine(peek.approvalId, 64)} was changed after taintwall sent it; the press was ignored. Revoke the bot token in BotFather if you did not do this.`);
       await finish(queryId, "This card was changed after taintwall sent it. Nothing was done.");
@@ -297,6 +320,7 @@ export function telegramApprover(o: TelegramApproverOptions): TelegramApprover {
     if (approve && !peek.canApprove) { await finish(queryId, "This one must be approved in a terminal."); return; }
     const entry = await tokens.take(nonce);   // one press only, even if two arrive at once
     if (!entry) { await finish(queryId, "This button was already used."); return; }
+    if (entry.sibling) await tokens.take(entry.sibling);   // the card's other button is used up too
     if (entry.expiresAt < now()) { await finish(queryId, "This request expired. Nothing was run.", messageId); return; }
     const a = { approvalId: entry.approvalId, callHash: entry.callHash, approve, approver: `telegram:${from}`, at: now() };
     let res: TelegramAnswerResult;
