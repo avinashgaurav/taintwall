@@ -19,6 +19,7 @@ import { injectionLabel, scoreInjection } from "../injection.js";
 import { cleanForDisplay } from "../mcp/display.js";
 import { relativeInside } from "../paths.js";
 import { redactText } from "../redact.js";
+import { commandSecretUse, findSecrets, isSecretPath, loadSecretValues, secretFileLabel, stringsOf, usesSecrets, type SecretPathOptions } from "../secrets.js";
 import { checkPrivate, ensurePrivateDir, FileAuditStore, loadOrCreateKey, withFileLock, writeFileAtomic } from "../stores/file.js";
 import type { AuditEvent, AuditOutcome } from "../types.js";
 import { headTail, sha256Hex, stableStringify, toText } from "../util.js";
@@ -52,7 +53,21 @@ export interface ClaudeCodeHookConfig {
   taintAllBash: boolean;
   /** Where taint records and the audit log live. Default <taintwall dir>/claude-code. */
   stateDir?: string;
+  /** Reading a secret file (.env, SSH keys, cloud credentials) or printing secrets in Bash: "ask" (default), "allow"
+   *  or "deny". */
+  secretReads: SecretMode;
+  /** A call that would send a secret out, or put one in a file: "ask" (default), "deny" or "off". Also covers a
+   *  network call in a session that has read secrets. */
+  secretsOut: "ask" | "deny" | "off";
+  /** Extra regular expressions (tested on the path with "/" separators) that count as secret files. */
+  secretPaths: string[];
+  /** Regular expressions for paths that never count as secret files. */
+  allowSecretPaths: string[];
+  /** Tools whose input is checked for secrets before they run. */
+  secretScanTools: string[];
 }
+
+export type SecretMode = "ask" | "allow" | "deny";
 
 /** Bash commands whose output is outside text: network clients, GitHub CLI reads, git network commands, package
  *  runners and downloads, remote shells. Conservative (it taints too often rather than too rarely); it can still miss
@@ -81,9 +96,14 @@ export const DEFAULT_CONFIG: ClaudeCodeHookConfig = {
   askOnDataUrls: true,
   taintBashPatterns: DEFAULT_BASH_NETWORK,
   taintAllBash: false,
+  secretReads: "ask",
+  secretsOut: "ask",
+  secretPaths: [],
+  allowSecretPaths: [],
+  secretScanTools: ["Bash", "PowerShell", "WebFetch", "WebSearch", "mcp__*", "Write", "Edit", "MultiEdit", "NotebookEdit"],
 };
 
-const KEYS = new Set(["taintTools", "trustedTools", "taintReadsOutsideProject", "riskyTools", "hardBlocks", "askOnDataUrls", "taintBashPatterns", "taintAllBash", "stateDir"]);
+const KEYS = new Set(["taintTools", "trustedTools", "taintReadsOutsideProject", "riskyTools", "hardBlocks", "askOnDataUrls", "taintBashPatterns", "taintAllBash", "stateDir", "secretReads", "secretsOut", "secretPaths", "allowSecretPaths", "secretScanTools"]);
 const strings = (v: unknown, key: string): string[] => {
   if (!Array.isArray(v) || !v.every((s) => typeof s === "string" && s.length > 0 && s.length <= 200)) throw new Error(`"${key}" must be a list of tool name patterns`);
   return v as string[];
@@ -124,6 +144,21 @@ export function parseConfig(raw: unknown, baseDir: string): ClaudeCodeHookConfig
       throw new Error(`each hard block is a tool pattern or { "tool": ..., "inputMatches": ... }`);
     });
   }
+  if (o.secretReads !== undefined) {
+    if (!["ask", "allow", "deny"].includes(o.secretReads as string)) throw new Error(`"secretReads" must be "ask", "allow" or "deny"`);
+    c.secretReads = o.secretReads as SecretMode;
+  }
+  if (o.secretsOut !== undefined) {
+    if (!["ask", "deny", "off"].includes(o.secretsOut as string)) throw new Error(`"secretsOut" must be "ask", "deny" or "off"`);
+    c.secretsOut = o.secretsOut as ClaudeCodeHookConfig["secretsOut"];
+  }
+  for (const k of ["secretPaths", "allowSecretPaths"] as const) {
+    if (o[k] === undefined) continue;
+    if (!Array.isArray(o[k]) || !(o[k] as unknown[]).every((x) => typeof x === "string" && x.length > 0 && x.length <= 500)) throw new Error(`"${k}" must be a list of regular expression strings`);
+    for (const x of o[k] as string[]) new RegExp(x);   // throws on a bad pattern
+    c[k] = o[k] as string[];
+  }
+  if (o.secretScanTools !== undefined) c.secretScanTools = strings(o.secretScanTools, "secretScanTools");
   if (o.stateDir !== undefined) {
     if (typeof o.stateDir !== "string" || !o.stateDir) throw new Error(`"stateDir" must be a folder path`);
     c.stateDir = expandHome(o.stateDir, baseDir);
@@ -215,6 +250,68 @@ export function listTaint(dir: string): { sessionId: string; sources: TaintSourc
   for (const f of readdirSync(dir).filter((n) => /^[0-9a-f]{40}\.json$/.test(n)).sort()) {
     try {
       const s = JSON.parse(readFileSync(join(dir, f), "utf8")) as SessionState;
+      out.push({ sessionId: String(s.sessionId), sources: Array.isArray(s.sources) ? s.sources : [] });
+    } catch { out.push({ sessionId: `(damaged record ${f})`, sources: [] }); }
+  }
+  return out;
+}
+
+// ---------- secret-read records ----------
+//
+// Separate from taint: a session that has read secrets (a .env file, a key, a tool result holding a known secret
+// value) gets a prompt before any call that can send data out. One small file per session, like the taint record.
+
+export interface SecretSource { tool: string; detail: string; at: number }
+interface SecretState { version: 1; sessionId: string; secretsRead: true; sources: SecretSource[] }
+export type SecretView = { read: false } | { read: true; sources: SecretSource[]; problem?: string };
+
+const secretFile = (dir: string, sessionId: string) => join(dir, `secrets-${sha256Hex(`claude-code:${sessionId}`).slice(0, 40)}.json`);
+const SECRET_RECORD = /^secrets-[0-9a-f]{40}\.json$/;
+
+/** The session's secret-read record. Missing: not read. Anything else that goes wrong: read, with the problem named. */
+export function readSecretMark(dir: string, sessionId: string): SecretView {
+  const path = secretFile(dir, sessionId);
+  try {
+    const st = lstatSync(path);
+    if (!st.isFile()) throw new Error(`${path} is not a plain file`);
+    checkPrivate(path, st, "file");
+    const s = JSON.parse(readFileSync(path, "utf8")) as SecretState;
+    if (s?.version !== 1 || s.sessionId !== sessionId || s.secretsRead !== true || !Array.isArray(s.sources)) throw new Error("the record is damaged");
+    return { read: true, sources: s.sources.filter((x) => x && typeof x.tool === "string") };
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { read: false };
+    return { read: true, sources: [], problem: `the secret-read record could not be read (${(e as Error).message})` };
+  }
+}
+
+export async function addSecretMark(dir: string, sessionId: string, source: SecretSource): Promise<void> {
+  ensurePrivateDir(dir);
+  const path = secretFile(dir, sessionId);
+  await withFileLock(`${path}.lock`, () => {
+    let sources: SecretSource[] = [];
+    try {
+      const old = JSON.parse(readFileSync(path, "utf8")) as SecretState;
+      if (old?.sessionId === sessionId && Array.isArray(old.sources)) sources = old.sources;
+    } catch { /* missing or damaged: start again */ }
+    const state: SecretState = { version: 1, sessionId, secretsRead: true, sources: [...sources, source].slice(-MAX_SOURCES) };
+    writeFileAtomic(path, `${JSON.stringify(state, null, 2)}\n`);
+  });
+}
+
+async function clearSecretMark(dir: string, sessionId: string): Promise<boolean> {
+  const path = secretFile(dir, sessionId);
+  if (!existsSync(dir)) return false;
+  return withFileLock(`${path}.lock`, () => {
+    try { unlinkSync(path); return true; } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return false; throw e; }
+  });
+}
+
+function listSecretMarks(dir: string): { sessionId: string; sources: SecretSource[] }[] {
+  if (!existsSync(dir)) return [];
+  const out: { sessionId: string; sources: SecretSource[] }[] = [];
+  for (const f of readdirSync(dir).filter((n) => SECRET_RECORD.test(n)).sort()) {
+    try {
+      const s = JSON.parse(readFileSync(join(dir, f), "utf8")) as SecretState;
       out.push({ sessionId: String(s.sessionId), sources: Array.isArray(s.sources) ? s.sources : [] });
     } catch { out.push({ sessionId: `(damaged record ${f})`, sources: [] }); }
   }
@@ -357,6 +454,120 @@ function askReason(tool: string, view: Extract<TaintView, { tainted: true }>, ex
 
 const DENY_REASON = "taintwall blocked this call: it is on the hard-block list and this session has read outside text. Tell the user why. Do not try to do it another way.";
 
+// ---------- secrets ----------
+
+const READ_TOOLS = new Set(["Read", "NotebookRead"]);
+const WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
+
+export interface SecretCheck {
+  decision: "ask" | "deny";
+  /** For the person (and, in a -p run or on deny, Claude): file names, variable names and kinds only. */
+  reason: string;
+  /** For the audit log. */
+  audit: string;
+}
+
+const secretPathOpts = (cfg: ClaudeCodeHookConfig): SecretPathOptions => ({ extra: cfg.secretPaths, allow: cfg.allowSecretPaths });
+const safeName = (s: string) => s.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 60);
+const listOf = (xs: string[], n = 3) => xs.slice(0, n).join(", ") + (xs.length > n ? ` and ${xs.length - n} more` : "");
+
+/** The secret files a Read, NotebookRead or Grep call opens. */
+function secretPathsRead(tool: string, ti: Record<string, unknown>, cfg: ClaudeCodeHookConfig): string[] {
+  const o = secretPathOpts(cfg);
+  if (READ_TOOLS.has(tool)) {
+    const p = ti.file_path ?? ti.notebook_path;
+    return isSecretPath(p, o) ? [p as string] : [];
+  }
+  if (tool === "Grep") return [ti.path, ti.glob].filter((p): p is string => isSecretPath(p, o));
+  return [];
+}
+
+/** True when a call can send data off this machine: a network command in Bash, a web fetch or search, an MCP tool. */
+function canSendOut(tool: string, ti: Record<string, unknown>, cfg: ClaudeCodeHookConfig): boolean {
+  if (tool === "WebFetch" || tool === "WebSearch" || tool.startsWith("mcp__")) return true;
+  if (tool === "Bash" || tool === "PowerShell") return typeof ti.command !== "string" || cfg.taintBashPatterns.some((p) => new RegExp(p, "i").test(ti.command as string));
+  return false;
+}
+
+const OUT_DENY = "taintwall blocked this call: it would send a secret out or put one in a file, and secretsOut is set to deny. Tell the user which secret and why. Do not try to do it another way.";
+const READ_DENY = "taintwall blocked this call: reading secrets is switched off (secretReads is deny). Tell the user. Do not try to read it another way.";
+
+/** What the secret guard says about a PreToolUse call, or null. A deny beats an ask. */
+export function secretCheck(tool: string, toolInput: unknown, cfg: ClaudeCodeHookConfig, mark: SecretView | null, projectDir?: string, env?: NodeJS.ProcessEnv): SecretCheck | null {
+  const ti = (toolInput && typeof toolInput === "object" ? toolInput : {}) as Record<string, unknown>;
+  const o = secretPathOpts(cfg);
+  const reads: string[] = [], readAudit: string[] = [];
+  const outs: string[] = [], outAudit: string[] = [];
+
+  // 1. Reading a secret file, or printing secrets in a shell.
+  const files = secretPathsRead(tool, ti, cfg);
+  let shell = (tool === "Bash" || tool === "PowerShell") ? commandSecretUse(ti.command, o) : null;
+  if (shell && !usesSecrets(shell)) shell = null;
+  // The secret paths themselves are left out of the network test: "~/.aws/credentials" is not the aws command.
+  const shellSends = shell !== null && canSendOut(tool, { command: shell.files.reduce((c, f) => c.split(f).join(" "), String(ti.command)) }, cfg);
+  if (files.length) {
+    reads.push(`Claude wants to read ${listOf(files.map(secretFileLabel))}, which holds secrets.`);
+    readAudit.push(`reads secret file ${listOf(files.map((f) => f.slice(0, 200)))}`);
+  }
+  if (shell) {
+    const what = [...shell.files.map(secretFileLabel), ...shell.vars.map((v) => `$${safeName(v)}`), ...(shell.dumpsEnv ? ["every environment variable"] : [])];
+    if (shellSends) {
+      outs.push(`This ${safeTool(tool)} command uses ${listOf(what)} and can reach the network, so the secret may leave your computer.`);
+      outAudit.push(`network command uses ${listOf(what)}`);
+    } else {
+      reads.push(`This ${safeTool(tool)} command reads ${listOf(what)}, so Claude would see secrets.`);
+      readAudit.push(`command reads ${listOf(what)}`);
+    }
+  }
+
+  // 2. A secret value or secret shape in what the call sends or writes. Writing to a secret file (.env) is its job.
+  const writesSecretFile = WRITE_TOOLS.has(tool) && isSecretPath(ti.file_path ?? ti.notebook_path, o);
+  if (cfg.secretsOut !== "off" && anyMatch(cfg.secretScanTools, tool) && !writesSecretFile) {
+    const found = findSecrets(stringsOf(toolInput), loadSecretValues({ ...(projectDir ? { projectDir } : {}), ...(env ? { env } : {}), paths: o }));
+    if (found.what.length) {
+      const where = WRITE_TOOLS.has(tool) ? "would write it into a file, where it could be committed or shared" : "could send it off your computer";
+      outs.push(`This ${safeTool(tool)} call contains ${listOf(found.what)}, and ${where}.`);
+      outAudit.push(`input contains ${listOf(found.what, 6)}`);
+    }
+  }
+
+  // 3. A session that has read secrets, about to make a call that can send data out.
+  if (cfg.secretsOut !== "off" && mark?.read && !outs.length && canSendOut(tool, ti, cfg)) {
+    const from = [...new Set(mark.sources.map((s) => s.detail.replace(/[^A-Za-z0-9_.$ ,-]/g, "").slice(0, 80) || safeTool(s.tool)))];
+    outs.push(`This session has read secrets${from.length ? ` (from ${listOf(from)})` : ""}${mark.problem ? " (or taintwall could not read its record)" : ""}, and this ${safeTool(tool)} call can send data off your computer.`);
+    outAudit.push(`session read secrets${mark.problem ? ` (${mark.problem})` : ""}; call can send data out`);
+  }
+
+  const readMode = cfg.secretReads;
+  const outMode = cfg.secretsOut;
+  if (outs.length && outMode === "deny") return { decision: "deny", reason: OUT_DENY, audit: `secret out (deny): ${outAudit.join("; ")}` };
+  if (reads.length && readMode === "deny") return { decision: "deny", reason: READ_DENY, audit: `secret read (deny): ${readAudit.join("; ")}` };
+  const parts: string[] = [];
+  const audits: string[] = [];
+  if (outs.length && outMode === "ask") { parts.push(...outs); audits.push(`secret out: ${outAudit.join("; ")}`); }
+  if (reads.length && readMode === "ask") { parts.push(...reads); audits.push(`secret read: ${readAudit.join("; ")}`); }
+  if (!parts.length) return null;
+  return {
+    decision: "ask",
+    reason: show(`taintwall: ${parts.join(" ")} Allow it only if you meant this. (Settings: secretReads, secretsOut.)`, 1200),
+    audit: audits.join("; "),
+  };
+}
+
+/** Why a finished call means the session has read secrets, or null. */
+export function secretReadSource(tool: string, toolInput: unknown, toolResponse: unknown, cfg: ClaudeCodeHookConfig, projectDir?: string, env?: NodeJS.ProcessEnv): string | null {
+  const ti = (toolInput && typeof toolInput === "object" ? toolInput : {}) as Record<string, unknown>;
+  const files = secretPathsRead(tool, ti, cfg);
+  if (files.length) return listOf(files.map(secretFileLabel));
+  if (tool === "Bash" || tool === "PowerShell") {
+    const u = commandSecretUse(ti.command, secretPathOpts(cfg));
+    if (usesSecrets(u)) return listOf([...u.files.map(secretFileLabel), ...u.vars.map((v) => `$${safeName(v)}`), ...(u.dumpsEnv ? ["the environment"] : [])]);
+  }
+  if (toolResponse === undefined || toolResponse === null) return null;
+  const found = findSecrets(stringsOf(toolResponse), loadSecretValues({ ...(projectDir ? { projectDir } : {}), ...(env ? { env } : {}), paths: secretPathOpts(cfg) }));
+  return found.what.length ? `a ${safeTool(tool)} result holding ${listOf(found.what)}` : null;
+}
+
 // ---------- the hook ----------
 
 export interface HookOptions {
@@ -454,15 +665,23 @@ async function hookOnce(stdin: string, o: HookOptions, now: number, stateDir: st
     if (!input || damaged) return askWith(fixedFail("it could not read the details of this tool call"));
     if (o.configError) return askWith(fixedFail("its config could not be read"), `config could not be read: ${o.configError}`);
     if (!tool) return askWith(fixedFail("this tool call had no tool name"));
+    const projectDir = o.projectDir ?? (typeof input.cwd === "string" ? input.cwd : undefined);
+    const mark = cfg.secretsOut === "off" ? null : sessionId ? readSecretMark(stateDir, sessionId) : { read: true as const, sources: [], problem: "no session id" };
+    const sec = secretCheck(tool, input.tool_input, cfg, mark, projectDir, o.env);
+    if (sec?.decision === "deny") {
+      const err = await audit(stateDir, auditEvent(sessionId, tool, "blocked", sec.audit), now);
+      return { code: 0, stdout: decision("deny", sec.reason), ...(err ? { stderr: err } : {}) };
+    }
+    const secretOnly = async (): Promise<HookResult> => sec ? askWith(sec.reason, sec.audit) : { code: 0 };
     const url = (input.tool_input as { url?: unknown } | undefined)?.url;
     const hard = cfg.hardBlocks.find((b) => toolMatches(b.tool, tool));
     const risky = anyMatch(cfg.riskyTools, tool);
     const fetchData = cfg.askOnDataUrls && tool === "WebFetch" && urlCarriesData(url);
-    if (!hard && !risky && !fetchData) return { code: 0 };
+    if (!hard && !risky && !fetchData) return secretOnly();
     if (!sessionId) return askWith(fixedFail("this tool call had no session id"));
     let view = readTaint(stateDir, sessionId);
     if (markerExists(stateDir, o.env)) view = { tainted: true, sources: view.tainted ? view.sources : [], problem: "an earlier taint record could not be written" };
-    if (!view.tainted) return { code: 0 };   // defer to the person's normal settings
+    if (!view.tainted) return secretOnly();   // otherwise defer to the person's normal settings
 
     const inputText = headTail(stableStringify(input.tool_input ?? null), 20_000);
     const block = cfg.hardBlocks.find((b) => toolMatches(b.tool, tool) && (b.inputMatches === undefined || new RegExp(b.inputMatches).test(inputText)));
@@ -471,14 +690,15 @@ async function hookOnce(stdin: string, o: HookOptions, now: number, stateDir: st
       const err = await audit(stateDir, auditEvent(sessionId, tool, "blocked", `hard block ${block.tool}; ${detail}`), now);
       return { code: 0, stdout: decision("deny", DENY_REASON), ...(err ? { stderr: err } : {}) };
     }
-    if (!risky && !fetchData) return { code: 0 };
+    if (!risky && !fetchData) return secretOnly();
     const extra: string[] = [];
+    if (sec) extra.push(sec.reason.replace(/^taintwall: /, "Also: "));
     if (!risky && fetchData) {
       const host = hostOf(url);
       extra.push(`This fetch${host ? ` to ${host}` : ""} may carry data in its URL, which could send what Claude read to someone else.`);
     }
     extra.push(...selfWarnings(input.tool_input, stateDir, o.dir));
-    return askWith(askReason(tool, view, extra), `ask; ${detail}`);
+    return askWith(askReason(tool, view, extra), `ask; ${detail}${sec ? `; ${sec.audit}` : ""}`);
   }
 
   async function post(): Promise<HookResult> {
@@ -489,6 +709,20 @@ async function hookOnce(stdin: string, o: HookOptions, now: number, stateDir: st
         : { code: 2, stderr: "taintwall: taint could not be recorded anywhere. Stop and check the taintwall folder before continuing." };
     };
     if (!sessionId) return failClosed("hook input had no session id, so taint was not recorded per session");
+    let secretNote: string | undefined;
+    if (!damaged && input && !o.configError && cfg.secretsOut !== "off" && event === "PostToolUse") {
+      const projectDir = o.projectDir ?? (typeof input.cwd === "string" ? input.cwd : undefined);
+      const why = secretReadSource(tool, input.tool_input, input.tool_response, cfg, projectDir, o.env);
+      if (why) {
+        try {
+          await addSecretMark(stateDir, sessionId, { tool, detail: show(why, 120), at: now });
+          secretNote = (await audit(stateDir, auditEvent(sessionId, tool, "tainted", `session read secrets: ${why}`), now)) ?? undefined;
+        } catch (e) {
+          return failClosed(`could not record that a session read secrets (${show((e as Error).message, 200)})`);
+        }
+      }
+    }
+    const withNote = (r: HookResult): HookResult => secretNote ? { ...r, stderr: [r.stderr, secretNote].filter(Boolean).join("\n") } : r;
     let source: TaintSource | null = null;
     const ti = (input?.tool_input ?? {}) as { file_path?: unknown; command?: unknown };
     if (damaged) {
@@ -505,7 +739,7 @@ async function hookOnce(stdin: string, o: HookOptions, now: number, stateDir: st
       const project = o.projectDir ?? (typeof input!.cwd === "string" ? input!.cwd : "");
       if (typeof ti.file_path !== "string" || !project || relativeInside(ti.file_path, project) === null) source = { tool, detail: "", at: now, score: 0, reasons: [] };
     }
-    if (!source) return { code: 0 };
+    if (!source) return withNote({ code: 0 });
     if (!damaged && input) {
       // PostToolUseFailure has no tool_response; its error text is what Claude reads, so it is scored the same way.
       const body = event === "PostToolUseFailure" ? input.error : input.tool_response;
@@ -522,7 +756,7 @@ async function hookOnce(stdin: string, o: HookOptions, now: number, stateDir: st
       return failClosed(`could not record taint for a session (${show((e as Error).message, 200)})`);
     }
     const err = await audit(stateDir, auditEvent(sessionId, tool, "tainted", `outside text from ${sourceLine(source)}`), now);
-    return { code: 0, ...(err ? { stderr: err } : {}) };
+    return withNote({ code: 0, ...(err ? { stderr: err } : {}) });
   }
 }
 
@@ -540,12 +774,17 @@ yourself; see the docs). After a tool that reads outside text (WebFetch, WebSear
 Bash), risky tools (Bash, Write, Edit, NotebookEdit, ...) get Claude Code's permission prompt. It never approves
 anything.
 
+Secret guard (on by default): reading a secret file (.env, SSH keys, cloud credentials) asks first; a call that would
+send a secret out or write one into a file asks first; and once a session has read secrets, calls that can reach the
+network ask first. Set "secretReads" (ask, allow, deny) and "secretsOut" (ask, deny, off) in the config.
+
 Options:
   --config <file>   Config file. Default <dir>/claude-code.json if it exists.
   --dir <folder>    taintwall folder. Default $TAINTWALL_DIR or ~/.taintwall. Taint records go in <dir>/claude-code.
-  --status          List tainted sessions, and say if a taint-write-failed marker makes every session tainted.
-  --clear <id>      Forget one session's taint.
-  --clear-all       Forget every session's taint and remove taint-write-failed markers.
+  --status          List tainted sessions and sessions that have read secrets, and say if a taint-write-failed
+                    marker makes every session tainted.
+  --clear <id>      Forget one session's taint and secret-read record.
+  --clear-all       Forget every session's taint and secret-read records and remove taint-write-failed markers.
 
 Docs: https://github.com/avinashgaurav/taintwall/blob/main/docs/claude-code-hook.md`;
 
@@ -603,17 +842,18 @@ export async function runHookCli(argv: string[], io: HookCliIo, env: NodeJS.Proc
       if (clearAll) {
         if (existsSync(stateDir)) {
           ensurePrivateDir(stateDir);
-          for (const f of readdirSync(stateDir).filter((n) => /^[0-9a-f]{40}\.json$/.test(n))) unlinkSync(join(stateDir, f));
+          for (const f of readdirSync(stateDir).filter((n) => /^[0-9a-f]{40}\.json$/.test(n) || SECRET_RECORD.test(n))) unlinkSync(join(stateDir, f));
         }
         for (const m of markerPaths(stateDir, env)) { try { unlinkSync(m); } catch (e) { if (!["ENOENT", "ENOTDIR"].includes((e as NodeJS.ErrnoException).code ?? "")) throw e; } }
         if (existsSync(stateDir)) await audit(stateDir, auditEvent("(all sessions)", "taintwall.clear", "approved", "all taint and markers cleared from the command line"), Date.now());
-        io.out("Cleared taint for every session and removed any taint-write-failed markers.");
+        io.out("Cleared taint and secret-read records for every session and removed any taint-write-failed markers.");
         return 0;
       }
       if (clear !== undefined) {
         const had = await clearTaint(stateDir, clear);
-        if (had) await audit(stateDir, auditEvent(clear, "taintwall.clear", "approved", "taint cleared from the command line"), Date.now());
-        io.out(had ? `Cleared taint for session ${show(clear, 200)}.` : `Session ${show(clear, 200)} was not tainted.`);
+        const hadSecrets = await clearSecretMark(stateDir, clear);
+        if (had || hadSecrets) await audit(stateDir, auditEvent(clear, "taintwall.clear", "approved", "taint and secret-read record cleared from the command line"), Date.now());
+        io.out(had || hadSecrets ? `Cleared ${[had ? "taint" : "", hadSecrets ? "the secret-read record" : ""].filter(Boolean).join(" and ")} for session ${show(clear, 200)}.` : `Session ${show(clear, 200)} was not tainted and had not read secrets.`);
         if (markerExists(stateDir, env)) io.out("A taint-write-failed marker still makes every session tainted; see --status, then --clear-all.");
         return 0;
       }
@@ -624,7 +864,12 @@ export async function runHookCli(argv: string[], io: HookCliIo, env: NodeJS.Proc
         io.out(`Every session counts as tainted: marker ${show(m, 300)} ${show(why, 300)}. Remove it with --clear-all.`);
       }
       const all = listTaint(stateDir);
-      if (!all.length && !markers.length) { io.out("No tainted Claude Code sessions."); return 0; }
+      const secretSessions = listSecretMarks(stateDir);
+      for (const s of secretSessions) {
+        io.out(`${show(s.sessionId, 200)} has read secrets:`);
+        for (const src of s.sources.slice(-5)) io.out(`  ${show(`${src.tool} ${src.detail}`, 300)}`);
+      }
+      if (!all.length && !markers.length) { if (!secretSessions.length) io.out("No tainted Claude Code sessions."); return 0; }
       for (const s of all) {
         io.out(`${show(s.sessionId, 200)}`);
         const newest = s.sources.slice(-5);

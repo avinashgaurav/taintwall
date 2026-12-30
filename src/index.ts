@@ -23,7 +23,9 @@ export { checkBudget, DEFAULT_LIMITS } from "./budget.js";
 export { checkPath, globToRegExp, relativeInside, MAX_PATH_LEN } from "./paths.js";
 export type { PathRules } from "./paths.js";
 
-export { redactText, redactDeep, redactSecrets, stripCodes, luhn, verhoeff, keyKind, MAX_REDACT_LEN, MAX_REDACT_NODES } from "./redact.js";
+export { redactText, redactDeep, redactSecrets, secretShapes, stripCodes, luhn, verhoeff, keyKind, MAX_REDACT_LEN, MAX_REDACT_NODES } from "./redact.js";
+export { isSecretPath, isSecretVarName, commandSecretUse, usesSecrets, loadSecretValues, findSecrets } from "./secrets.js";
+export type { CommandSecretUse, SecretValue, SecretFinding, SecretPathOptions, LoadSecretsOptions } from "./secrets.js";
 export type { RedactionCounts, RedactionKind, RedactOptions } from "./redact.js";
 
 export { EgressLog, mergeEgress, dayIn } from "./egress.js";
