@@ -23,6 +23,8 @@ import type { AuditEvent, Run, ToolCall } from "../types.js";
 import { randomId } from "../util.js";
 import { PROXY_DEFAULT_BUDGET, toPolicy, type ProxyConfig } from "./config.js";
 import { childEnv, SecretScrubber } from "./secrets.js";
+import { telegramApprover, type TelegramApprover } from "../telegram.js";
+import { FileTelegramTokens } from "./telegram.js";
 import { launchSpec } from "./launch.js";
 import { argsCard, cleanForDisplay, redactLong } from "./display.js";
 import {
@@ -54,6 +56,9 @@ export interface ProxyOptions {
   stderr?: Writable;
   /** Longest message accepted either way. Default 64 MB. */
   maxLineBytes?: number;
+  /** Also send held calls to Telegram, with Approve and Deny buttons. The bot token comes from the secret store; it
+   *  is scrubbed from every log line. */
+  telegram?: { token: string; chatId: number | string; allowedUserIds: Array<number | string>; apiBase?: string; fetch?: typeof fetch; pollTimeoutSec?: number; retryMs?: number };
 }
 
 /** A JSON-RPC error from the MCP server, kept so the client sees the server's own code. */
@@ -158,6 +163,8 @@ export class McpProxy {
   /** The guard's decision and the tool's run happen one call at a time. A person's answer is waited for outside it. */
   private queue: Promise<unknown> = Promise.resolve();
   private clientCanElicit = false;
+  /** The Telegram approver, when one is set up. */
+  readonly telegram: TelegramApprover | null = null;
   private active = 0;
   private exiting = false;
   readonly done: Promise<number>;
@@ -165,7 +172,7 @@ export class McpProxy {
 
   constructor(private readonly opts: ProxyOptions) {
     const c = opts.config;
-    this.scrub = new SecretScrubber(opts.secretEnv?.values() ?? []);
+    this.scrub = new SecretScrubber([...(opts.secretEnv?.values() ?? []), ...(opts.telegram ? [opts.telegram.token] : [])]);
     const log = opts.log ?? ((m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`));
     this.log = (m) => log(this.scrub.text(m));
     const rawAlertLog = opts.alertLog ?? log;
@@ -199,6 +206,27 @@ export class McpProxy {
       onBudgetExceeded: (_r, reason) => this.log(`budget: ${reason}`),
       ...(c.alerts === false ? {} : { alerts: { onAlert: (a: Alert) => alertLog(formatAlert(a)), ...(typeof c.alerts === "object" && c.alerts.rules ? { rules: c.alerts.rules } : {}) } }),
     });
+    if (opts.telegram) {
+      const t = opts.telegram;
+      const tokens = new FileTelegramTokens(opts.dir);
+      this.telegram = telegramApprover({
+        token: t.token, chatId: t.chatId, allowedUserIds: t.allowedUserIds,
+        // Signed with the folder's key, so the answer goes down the same exact-call path as the terminal's.
+        secret: this.key, ttlMs,
+        tokens,
+        pollLease: tokens.pollLease(),
+        // Held secret values (and the bot token) never reach Telegram.
+        scrub: (text) => this.scrub.text(text),
+        terminalHint: (approvalId) => this.cmd("approve", approvalId),
+        onAnswer: (a) => this.telegramAnswer(a),
+        log: (m) => this.log(m),
+        ...(t.apiBase ? { apiBase: t.apiBase } : {}),
+        ...(t.fetch ? { fetch: t.fetch } : {}),
+        ...(t.pollTimeoutSec !== undefined ? { pollTimeoutSec: t.pollTimeoutSec } : {}),
+        ...(t.retryMs !== undefined ? { retryMs: t.retryMs } : {}),
+      });
+      this.telegram.start();
+    }
     this.run = this.guard.startRun({ requester: `session-${randomId(6)}`, agent: c.name ? redactText(cleanForDisplay(c.name, 80)).text : serverName(opts.command, opts.args) });
     this.done = new Promise((r) => { this.finish = r; });
 
@@ -512,7 +540,28 @@ export class McpProxy {
       }
     }
     this.log(`waiting for approval ${rec.id} (${cleanForDisplay(rec.tool, 128)})`);
-    this.reply(id, textResult(this.pendingText(rec, reason, card)));
+    const sent = this.telegram ? await this.telegram.notify({
+      request: rec, reason, lines: card.lines, truncated: card.truncated,
+      footer: `Or in a terminal: ${this.cmd("approve", rec.id)}`,
+    }) : false;
+    this.reply(id, textResult(this.pendingText(rec, reason, card, sent)));
+  }
+
+  /** A Telegram button press, already checked (right chat, right person, one-time token, not expired). Approve saves
+   *  a signed answer, like the terminal's approve: the agent's next identical call runs it once, after decide() checks
+   *  it again. Deny goes through decide() now, so nothing can run it. */
+  private async telegramAnswer(a: ApprovalAnswer): Promise<boolean | { ok: boolean; error?: string }> {
+    const rec = await this.store.get(a.approvalId);
+    if (!rec || rec.status !== "pending") return { ok: false, error: "It is not waiting any more." };
+    if (rec.callHash !== a.callHash) return { ok: false, error: "The waiting call has changed." };
+    if (!a.approve) {
+      const d = await this.guard.decide(a, {});
+      if (d.ok) this.log(`declined ${rec.id} from Telegram (${a.approver})`);
+      return d.ok ? true : { ok: false, error: "error" in d ? d.error : "unknown problem" };
+    }
+    const ok = await this.store.putAnswer(a);
+    if (ok) this.log(`approved ${rec.id} from Telegram (${a.approver}); it runs when the agent tries again`);
+    return ok;
   }
 
   private cmd(sub: string, approvalId?: string): string {
@@ -527,7 +576,7 @@ export class McpProxy {
     return argsCard(rec.args, 1000, [...(p?.urlArgs ?? []), ...(p?.pathArgs ?? [])]);
   }
 
-  pendingText(rec: ApprovalRecord, reason: string, card = this.card(rec)): string {
+  pendingText(rec: ApprovalRecord, reason: string, card = this.card(rec), telegramSent = false): string {
     const lines = [
       "taintwall: this action needs a person's approval before it can run. It did not run.",
       "",
@@ -538,6 +587,7 @@ export class McpProxy {
     ];
     if (rec.injection && rec.injection.score > 0) lines.push(`Warning: text this session read looks like a prompt injection (score ${rec.injection.score.toFixed(2)}: ${cleanForDisplay(rec.injection.reasons.join("; "), 200)})`);
     lines.push(`Approval id: ${rec.id}`, "");
+    if (telegramSent) lines.push(card.truncated ? "A card was also sent to the user's Telegram (deny only: it is too long to approve there)." : "A card with Approve and Deny buttons was also sent to the user's Telegram.");
     if (card.truncated) lines.push("Some arguments are cut short here. The user can see the full call with:", `  ${this.cmd("show", rec.id)}`);
     lines.push(
       "Ask the user to approve it in a terminal:",
@@ -696,6 +746,7 @@ export class McpProxy {
     // Let calls in progress write their answers (up to 2 seconds), then flush stdout.
     const until = Date.now() + 2000;
     while (this.active > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+    await this.telegram?.stop();
     this.guard.endRun(this.run);
     // Alerts raised by the last calls are printed before we exit (up to 1 second).
     await this.guard.flushAlerts(1000);

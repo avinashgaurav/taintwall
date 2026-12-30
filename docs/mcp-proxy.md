@@ -520,6 +520,10 @@ If the client supports MCP elicitation (it says so when it connects), the proxy 
 
 While you decide, other tool calls keep working. Turn it off with `"approvals": { "elicitation": false }`.
 
+### Approving from your phone
+
+Start the proxy with `--approver telegram` and each held call is also sent to your private Telegram chat with Approve and Deny buttons. The bot token comes from the secret store (`taintwall-mcp secret set telegram-bot-token`); your chat id and user ids go in `"approvals": { "telegram": { "chatId": ..., "allowedUserIds": [...] } }`. Setup and threat notes: [Approve from your phone](approvals.md#approve-from-your-phone-telegram).
+
 ## Trust boundary
 
 taintwall-mcp protects you from a model that has been tricked by text it read. It does not protect you from a program running as you. Any process running as your user can read `~/.taintwall/key` and write `approvals.json`, and so approve a call. That includes the MCP server behind the proxy (it runs as you, with your environment) and any shell tool the agent has. The same goes for keys in the secret store (see [Keep keys out of the AI app](#keep-keys-out-of-the-ai-app)). Use a separate user account if you need that boundary too.

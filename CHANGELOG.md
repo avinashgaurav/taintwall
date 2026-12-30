@@ -9,6 +9,13 @@
   now also accepts `--preset <name>` (only built-in presets: `filesystem`, `github`, `slack`, `postgres`),
   `--env-secret`, `--secret-store` and `--secret-dir` before `--`; before, a server guarded with a preset was
   wrongly reported as a gap.
+- **Approve from your phone: `telegramApprover`.** Sends each held call to your private Telegram chat with Approve and
+  Deny buttons (redacted card: tool, arguments, why it was held, injection score). Long polling with the global
+  `fetch`, no webhook and no new dependency. Only presses of its own buttons count, from the configured chat and user
+  ids; message text is never read. Each button carries a one-time token bound to the approval id and the exact call
+  hash, and a press goes through the normal signed, single-use, expiring approval path. Cards are one line per value (no forged lines), cut-short or over-long cards offer only Deny, presses on edited cards are ignored, and errors leave the call held. In
+  the MCP proxy: `--approver telegram`, the bot token from `taintwall-mcp secret set telegram-bot-token` and ids in
+  `approvals.telegram`. See docs/approvals.md.
 - **MCP proxy: `--preset github`, `--preset slack`, `--preset postgres`.** Built-in tool levels for more servers, so
   their calls don't all wait for a person. `github` covers the official `github/github-mcp-server` (v2.4.2 default
   toolsets) and the archived `@modelcontextprotocol/server-github`: reads run and taint; opening, editing and

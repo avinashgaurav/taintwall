@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // taintwall-mcp: guard any stdio MCP server without writing code.
 //
-//   taintwall-mcp [--config taintwall.mcp.json] [--preset filesystem] [--dir ~/.taintwall] [--quiet] -- <server command> [args...]
+//   taintwall-mcp [--config taintwall.mcp.json] [--preset filesystem] [--dir ~/.taintwall] [--approver telegram] [--quiet] -- <server command> [args...]
 //   taintwall-mcp pending [--dir d] [--json]
 //   taintwall-mcp approve <id> [--dir d]
 //   taintwall-mcp deny <id> [--dir d]
@@ -17,6 +17,7 @@ import {
 } from "./secrets.js";
 import { redactText } from "../redact.js";
 import { McpProxy } from "./proxy.js";
+import { TELEGRAM_TOKEN_SECRET } from "./telegram.js";
 
 const HELP = `taintwall-mcp: a safety proxy for any MCP server that runs over stdio.
 
@@ -40,13 +41,15 @@ Options:
                    --config replaces the preset's setting for that tool.
   --dir <folder>   Where waiting approvals and the signing key live. Default ~/.taintwall or $TAINTWALL_DIR.
                    Secrets always live in ~/.taintwall under your real home folder; --dir does not move them.
+  --approver <kind>  terminal (default) or telegram: also send each held call to your phone with Approve and Deny
+                   buttons. Needs approvals.telegram in --config and: taintwall-mcp secret set telegram-bot-token
   --quiet          Log only errors and alerts (logs go to stderr; stdout is the MCP protocol).
   --env-secret VAR=name   Give the server the secret <name> as $VAR (repeatable; same as "env" in the config).
   --secret-store <kind>   keychain, libsecret or file. Default: Keychain on macOS, secret-tool on Linux, else file.
 
 Docs: https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md`;
 
-interface Parsed { config?: string; preset?: string; dir?: string; secretDir?: string; secretStore?: string; envSecrets: [string, string][]; quiet: boolean; json: boolean; help: boolean; positional: string[]; command: string[] }
+interface Parsed { config?: string; preset?: string; approver?: string; dir?: string; secretDir?: string; secretStore?: string; envSecrets: [string, string][]; quiet: boolean; json: boolean; help: boolean; positional: string[]; command: string[] }
 
 export function parseArgs(argv: string[]): Parsed {
   const p: Parsed = { quiet: false, json: false, help: false, envSecrets: [], positional: [], command: [] };
@@ -63,6 +66,7 @@ export function parseArgs(argv: string[]): Parsed {
     if (a === "--config" || a.startsWith("--config=")) p.config = takeValue("--config");
     else if (a === "--preset" || a.startsWith("--preset=")) p.preset = takeValue("--preset");
     else if (a === "--dir" || a.startsWith("--dir=")) p.dir = takeValue("--dir");
+    else if (a === "--approver" || a.startsWith("--approver=")) p.approver = takeValue("--approver");
     else if (a === "--secret-dir" || a.startsWith("--secret-dir=")) p.secretDir = takeValue("--secret-dir");
     else if (a === "--secret-store" || a.startsWith("--secret-store=")) p.secretStore = takeValue("--secret-store");
     else if (a === "--env-secret" || a.startsWith("--env-secret=")) p.envSecrets.push(parseEnvSecret(takeValue("--env-secret")));
@@ -187,11 +191,30 @@ async function main(argv: string[]): Promise<number> {
     }
     log(`gave the server ${secretEnv.size} secret(s): ${[...secretEnv.keys()].sort().join(", ")}`);
   }
+  // Approve from your phone: the bot token is read from the secret store (never argv or the client's config) and goes
+  // only to the Telegram Bot API. Asked for but not usable means no start, so nobody thinks the phone is watching.
+  const approverKind = p.approver ?? config.approvals?.approver ?? "terminal";
+  if (approverKind !== "terminal" && approverKind !== "telegram") { process.stderr.write("taintwall-mcp: --approver must be terminal or telegram\n"); return 2; }
+  let telegram: { token: string; chatId: number | string; allowedUserIds: Array<number | string> } | undefined;
+  if (approverKind === "telegram") {
+    const t = config.approvals?.telegram;
+    if (!t) { process.stderr.write("taintwall-mcp: --approver telegram needs approvals.telegram in the config, with chatId and allowedUserIds. See docs/approvals.md\n"); return 2; }
+    const secretName = t.tokenSecret ?? TELEGRAM_TOKEN_SECRET;
+    try {
+      const token = await openSecretStore({ dir: secretDir(), ...(p.secretStore ? { kind: p.secretStore } : {}) }).get(secretName);
+      if (!token) { process.stderr.write(`taintwall-mcp: no Telegram bot token saved. Save it in a terminal with: taintwall-mcp secret set ${secretName}\n`); return 1; }
+      telegram = { token: token.trim(), chatId: t.chatId, allowedUserIds: t.allowedUserIds };
+    } catch (e) {
+      process.stderr.write(`${redactText((e as Error).message).text}\n`);
+      return 1;
+    }
+    log("held calls are also sent to Telegram");
+  }
   // Only for tests: a smaller message limit.
   const maxEnv = Number(process.env.TAINTWALL_MCP_MAX_LINE_BYTES);
   let proxy: McpProxy;
   try {
-    proxy = new McpProxy({ config, dir, customDir: dir !== join(homedir(), ".taintwall"), command: runCommand, args, log, alertLog: (m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`), ...(secretEnv ? { secretEnv } : {}), ...(serverEnvVars ? { env: serverEnvVars } : {}), ...(Number.isSafeInteger(maxEnv) && maxEnv > 0 ? { maxLineBytes: maxEnv } : {}) });
+    proxy = new McpProxy({ config, dir, customDir: dir !== join(homedir(), ".taintwall"), command: runCommand, args, log, alertLog: (m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`), ...(secretEnv ? { secretEnv } : {}), ...(telegram ? { telegram } : {}), ...(serverEnvVars ? { env: serverEnvVars } : {}), ...(Number.isSafeInteger(maxEnv) && maxEnv > 0 ? { maxLineBytes: maxEnv } : {}) });
   } catch (e) {
     process.stderr.write(`taintwall-mcp: ${(e as Error).message.replace(/^taintwall-mcp: /, "")}\n`);
     return 1;

@@ -6,6 +6,8 @@ export type { PolicyConfig, ToolPolicy, LevelSpec } from "./policy.js";
 
 export { Approvals, MAX_SUMMARY, allOf, anyOf, hmacApprover, signAnswerHmac, signatureApprover, signAnswer, verifySignature, canonicalAnswer } from "./approvals.js";
 export type { Approver, ApprovalAnswer, ApprovalsOptions, DecideResult, RequestResult } from "./approvals.js";
+export { telegramApprover, memoryTokenStore } from "./telegram.js";
+export type { TelegramApprover, TelegramApproverOptions, TelegramNotice, TelegramTokenEntry, TelegramTokenStore, TelegramAnswerResult } from "./telegram.js";
 
 export { ALERT_DEFAULTS } from "./alerts.js";
 export type { Alert, AlertKind, AlertOptions, AlertRules, CountRule } from "./alerts.js";
