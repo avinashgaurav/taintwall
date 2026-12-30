@@ -923,7 +923,8 @@ describe("mcp proxy: github, slack and postgres presets", () => {
     for (const sql of ["select 1", "  WITH t AS (SELECT 1) SELECT * FROM t  ;  ", "EXPLAIN SELECT * FROM a", "show search_path", "TABLE orders", "VALUES (1)",
       "SELECT CASE WHEN a THEN 1 ELSE 0 END FROM t", "SELECT copy_count, ended_at FROM t", "SELECT count(*), max(a), lower(b) FROM t WHERE c IN (SELECT 1)",
       "SELECT 'drop table t, pg_sleep(1)' AS s", "SELECT 'it''s' FROM t", "SELECT * FROM t WHERE note = 'insert into x'",
-      "SELECT cast(a AS int), coalesce(b, 0) FROM t", "SELECT date_trunc('day', now())"]) expect(sqlLevel({ sql }), sql).toBe("read");
+      "SELECT cast(a AS int), coalesce(b, 0) FROM t", "SELECT date_trunc('day', now())", "SELECT 'x'::regclass", "SELECT count(*) FILTER (WHERE a > 1) OVER (PARTITION BY b) FROM t",
+      "SELECT * FROM t WHERE EXISTS (SELECT 1) AND a IN (1, 2)"]) expect(sqlLevel({ sql }), sql).toBe("read");
     for (const sql of [
       // More than one statement, or not a read.
       "SELECT 1; DELETE FROM t", "COMMIT; DROP SCHEMA public CASCADE", "SELECT ';'", "DELETE FROM t", "UPDATE t SET a = 1", "INSERT INTO t VALUES (1)",
@@ -941,7 +942,8 @@ describe("mcp proxy: github, slack and postgres presets", () => {
       "SELECT query_to_xml_and_xmlschema('select 1', true, false, '')", "SELECT pg_advisory_lock(1)", "SELECT pg_advisory_xact_lock(1)", "SELECT pg_sleep(10)",
       "SELECT pg_sleep_for('1 hour')", "SELECT pg_switch_wal()", "SELECT pg_create_restore_point('x')", "SELECT pg_logical_emit_message(true, 'x', 'y')",
       "SELECT pg_drop_replication_slot('s')", "SELECT lo_get(1)", "SELECT lo_from_bytea(0, 'x')", "SELECT lo_creat(-1)", "SELECT nextval ('s')",
-      "SELECT pg_catalog.count(*) FROM t", "SELECT public.lower(a) FROM t", "SELECT myschema.max(a) FROM t",
+      "SELECT t.func(1) FROM t", "SELECT t . count(1) FROM t", "SELECT U&\"x\" FROM t", "SELECT $$x$$ AS a", "SELECT $tag$x$tag$",
+      "SELECT left(a, 2) FROM t", "SELECT row(1, 2)", "SELECT pg_catalog.count(*) FROM t", "SELECT public.lower(a) FROM t", "SELECT myschema.max(a) FROM t",
     ]) expect(sqlLevel({ sql }), sql).toBe("critical");
     for (const args of [undefined, null, {}, { sql: 1 }, { sql: ["SELECT 1"] }, { query: "SELECT 1" }]) expect(sqlLevel(args)).toBe("critical");
   });

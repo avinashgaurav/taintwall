@@ -331,11 +331,15 @@ person:
 - Every function it calls is one of `count`, `sum`, `avg`, `min`, `max`, `lower`, `upper`, `length`, `coalesce`,
   `nullif`, `greatest`, `least`, `now`, `date_trunc`, `round`, `abs`, without a schema name. Any other call waits,
   because many functions act outside the transaction or run SQL from a string (`dblink`, `lo_*`, `pg_sleep`,
-  `pg_advisory_lock`, `query_to_xml` and more). SQL words such as `IN (`, `EXISTS (`, `AS (`, `CAST (` and `OVER (`
-  are not calls.
+  `pg_advisory_lock`, `query_to_xml` and more). A qualified call (`schema.f(`, `t.f(`) always waits. SQL words such
+  as `IN (`, `EXISTS (`, `AS (`, `CAST (`, `FILTER (` and `OVER (` are not calls. Casts such as `'x'::regclass`
+  are allowed.
 
-The check fails closed rather than parse SQL, so some harmless queries wait too. It assumes nobody has added
-functions with those names to the database; a read-only role is still the real fix. Rows can hold text other people
+The check fails closed rather than parse SQL, so some harmless queries wait too. It sees only the query text:
+functions called inside a view, and functions someone added to the database under those names, are not visible to
+it. So connect as a role that can only read, with a `statement_timeout`, for example
+`ALTER ROLE readonly SET default_transaction_read_only = on; ALTER ROLE readonly SET statement_timeout = '30s';`. The
+role covers what the check cannot see. Rows can hold text other people
 wrote, so results taint.
 
 There is no email preset yet: the most used stdio Gmail server (`@gongrzhe/server-gmail-autoauth-mcp`) is archived,

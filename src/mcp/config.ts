@@ -320,7 +320,8 @@ export function sqlLevel(args: unknown): Level {
   if (code.includes("'")) return "critical";
   if (SQL_WRITE_WORDS.test(code)) return "critical";
   for (const m of code.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
-    if (code[(m.index ?? 0) - 1] === ".") return "critical";
+    // A qualified call (schema.f, table.f, alias.f, with or without spaces) can reach a function outside the safe list.
+    if (/\.\s*$/.test(code.slice(0, m.index ?? 0))) return "critical";
     const name = m[1]!.toLowerCase();
     if (!SQL_SAFE_FUNCTIONS.has(name) && !SQL_PAREN_KEYWORDS.has(name)) return "critical";
   }
