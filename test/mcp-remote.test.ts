@@ -367,8 +367,10 @@ describe("taintwall-mcp --remote (Streamable HTTP)", () => {
     expect((await s.call("expire")).error?.message).toMatch(/ended the session/);
     // Count only tools/call requests for "echo": other requests (a stream or a DELETE from an earlier test, which
     // shares the fake server) may arrive at any time and made this test flaky.
-    const echoCalls = () => seen.filter((x) => x.method === "POST" && (x.body as { method?: string; params?: { name?: string } } | undefined)?.method === "tools/call" && (x.body as { params?: { name?: string } }).params?.name === "echo").length;
+    // Any tools/call that reaches the server counts, single or batched.
+    const echoCalls = () => seen.filter((x) => x.method === "POST" && ([] as unknown[]).concat(x.body ?? []).some((b) => (b as { method?: string } | null)?.method === "tools/call")).length;
     const before = echoCalls();
+    expect(before).toBeGreaterThan(0);   // the "expire" call above was counted, so the filter matches real calls
     expect((await s.call("echo")).error?.message).toMatch(/ended the session/);
     expect(echoCalls()).toBe(before);
   });
