@@ -11,7 +11,7 @@
 //
 // Fail closed: hook input that cannot be read, a config that cannot be read, and a taint record that is damaged or
 // cannot be read all count as tainted. See docs/claude-code-hook.md.
-import { existsSync, lstatSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { sealAuditEvent } from "../audit-chain.js";
@@ -230,16 +230,27 @@ export function listTaint(dir: string): { sessionId: string; sources: TaintSourc
 
 const MARKER = "taint-write-failed";
 /** The temp-folder fallback for a state folder. $TAINTWALL_CC_FALLBACK_DIR moves its base (used by the tests). */
-export function fallbackMarker(stateDir: string, env: NodeJS.ProcessEnv = process.env): string {
+export function fallbackMarker(stateDir: string, env: NodeJS.ProcessEnv = process.env, alt = false): string {
   const base = env.TAINTWALL_CC_FALLBACK_DIR || join(tmpdir(), `taintwall-${process.getuid?.() ?? "user"}`);
-  return join(base, `claude-code-${sha256Hex(resolve(stateDir)).slice(0, 16)}.${MARKER}`);
+  return join(alt ? `${base}-alt` : base, `claude-code-${sha256Hex(resolve(stateDir)).slice(0, 16)}.${MARKER}`);
 }
-export const markerPaths = (stateDir: string, env?: NodeJS.ProcessEnv) => [join(stateDir, MARKER), fallbackMarker(stateDir, env)];
+/** Every place a marker may be: the state folder, the temp folder, and a second temp folder used when the first one
+ *  belongs to someone else or cannot be made private. PreToolUse checks them all. */
+export const markerPaths = (stateDir: string, env?: NodeJS.ProcessEnv) => [join(stateDir, MARKER), fallbackMarker(stateDir, env), fallbackMarker(stateDir, env, true)];
+
+/** A temp folder of ours that other users can open is closed (chmod 700) rather than given up on. */
+function repairPrivateDir(dir: string): void {
+  try {
+    const st = lstatSync(dir);
+    if (st.isDirectory() && process.platform !== "win32" && st.uid === process.getuid?.() && (st.mode & 0o077) !== 0) chmodSync(dir, 0o700);
+  } catch { /* missing: ensurePrivateDir makes it */ }
+}
 
 /** Writes a marker. True if at least one was written. */
 export function writeMarker(stateDir: string, why: string, now: number, env?: NodeJS.ProcessEnv): boolean {
-  for (const path of markerPaths(stateDir, env)) {
+  for (const [i, path] of markerPaths(stateDir, env).entries()) {
     try {
+      if (i > 0) repairPrivateDir(dirname(path));
       ensurePrivateDir(dirname(path));
       writeFileAtomic(path, `${JSON.stringify({ at: now, why: why.slice(0, 300) })}\n`);
       return true;
@@ -594,7 +605,7 @@ export async function runHookCli(argv: string[], io: HookCliIo, env: NodeJS.Proc
           ensurePrivateDir(stateDir);
           for (const f of readdirSync(stateDir).filter((n) => /^[0-9a-f]{40}\.json$/.test(n))) unlinkSync(join(stateDir, f));
         }
-        for (const m of markerPaths(stateDir, env)) { try { unlinkSync(m); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; } }
+        for (const m of markerPaths(stateDir, env)) { try { unlinkSync(m); } catch (e) { if (!["ENOENT", "ENOTDIR"].includes((e as NodeJS.ErrnoException).code ?? "")) throw e; } }
         if (existsSync(stateDir)) await audit(stateDir, auditEvent("(all sessions)", "taintwall.clear", "approved", "all taint and markers cleared from the command line"), Date.now());
         io.out("Cleared taint for every session and removed any taint-write-failed markers.");
         return 0;
@@ -616,7 +627,10 @@ export async function runHookCli(argv: string[], io: HookCliIo, env: NodeJS.Proc
       if (!all.length && !markers.length) { io.out("No tainted Claude Code sessions."); return 0; }
       for (const s of all) {
         io.out(`${show(s.sessionId, 200)}`);
-        for (const src of s.sources.slice(-5)) io.out(`  ${show(sourceLine(src), 400)}`);
+        const newest = s.sources.slice(-5);
+        const top = s.sources.reduce<TaintSource | null>((a, b) => (!a || (Number(b.score) || 0) > (Number(a.score) || 0) ? b : a), null);
+        if (top && !newest.includes(top)) io.out(`  highest score: ${show(sourceLine(top), 400)}`);
+        for (const src of newest) io.out(`  ${show(sourceLine(src), 400)}`);
       }
       return 0;
     } catch (e) { io.err(`taintwall hook claude-code: ${show((e as Error).message, 300)}`); return 2; }

@@ -105,7 +105,8 @@ it stays tainted.
 
 If a PostToolUse cannot write the session's record (disk full, broken folder, hook input with no session id, an
 unexpected error), the hook writes a `taint-write-failed` marker, first in the state folder, then in a private
-folder under the system temp folder (`taintwall-<uid>`). While a marker exists, every session counts as tainted.
+folder under the system temp folder (`taintwall-<uid>`; if it is yours but open to others it is closed with chmod
+700, and if it cannot be used, `taintwall-<uid>-alt` is tried). While a marker exists, every session counts as tainted.
 The hook exits 1 and Claude Code shows a hook error notice. If no marker can be written anywhere either, it exits 2
 (Claude sees the message) so the problem is not silent. Input with no event name also writes a marker and asks.
 
@@ -122,8 +123,10 @@ HTTP library inline, `docker pull/run`, and cloud CLIs (`aws`, `gcloud`, `az`, `
 the defaults, so copy them from the source if you only want to add one. `"taintAllBash": true` taints after every
 Bash call.
 
-Other ways to read outside text through Bash can be missed: a script file that fetches, a tool not on the list, a
-command that reads a file someone else wrote. If that matters, use `taintAllBash`.
+The pattern list is a convenience, not a boundary. It is defeated by obfuscation (quoting tricks such as `cu''rl`,
+variables, `base64 -d | sh`), by network clients not on the list (Python or Node sockets, `npm install`, `cargo`,
+`go get`, `brew`, `psql`, `terraform`, and many more), and by local scripts that fetch. `"taintAllBash": true` is the
+only sound mode. Output of a Bash command run in the background is not scored, since it arrives after the hook.
 
 ## Config
 

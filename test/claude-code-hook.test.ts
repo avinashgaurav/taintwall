@@ -1,7 +1,7 @@
 // `taintwall hook claude-code`: Claude Code hook JSON goes in on stdin; the hook taints after outside text and asks
 // before risky tools. Every test uses its own temp folder; nothing touches the real ~/.claude or ~/.taintwall.
 import { describe, it, expect, afterAll } from "vitest";
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli/main.js";
@@ -280,9 +280,29 @@ describe("taintwall hook claude-code", () => {
     const dir = tmp();
     writeFileSync(join(dir, "claude-code"), "x");
     writeFileSync(join(dir, "fallback"), "x");
+    writeFileSync(join(dir, "fallback-alt"), "x");
     const p = await hook(dir, webFetch("w2"));
     expect(p.code).toBe(2);
     expect(p.err).toMatch(/could not be recorded anywhere/);
+  });
+
+  it("closes or replaces a temp marker folder other users can open", async () => {
+    if (process.platform === "win32") return;
+    const dir = tmp();
+    writeFileSync(join(dir, "claude-code"), "not a folder");
+    mkdirSync(join(dir, "fallback"), { mode: 0o755 });
+    chmodSync(join(dir, "fallback"), 0o755);
+    expect((await hook(dir, webFetch("p1"))).code).toBe(1);
+    expect(statSync(join(dir, "fallback")).mode & 0o777).toBe(0o700);
+    // a temp folder that is not a folder at all: the second temp folder is used
+    const dir2 = tmp();
+    writeFileSync(join(dir2, "claude-code"), "x");
+    writeFileSync(join(dir2, "fallback"), "x");
+    expect((await hook(dir2, webFetch("p2"))).code).toBe(1);
+    rmSync(join(dir2, "claude-code"));
+    expect((await hook(dir2, pre("p3", "Bash", { command: "ls" }))).json?.hookSpecificOutput.permissionDecision).toBe("ask");
+    expect((await hook(dir2, "", ["--clear-all"])).code).toBe(0);
+    expect((await hook(dir2, pre("p3", "Bash", { command: "ls" }))).raw).toBe("");
   });
 
   it("PostToolUse with no session id writes a marker", async () => {
@@ -335,6 +355,8 @@ describe("taintwall hook claude-code", () => {
     const kept = keepSources([mk(0.9, 0), ...Array.from({ length: 30 }, (_, i) => mk(0, i + 1))]);
     expect(kept).toHaveLength(20);
     expect(kept[0]!.score).toBe(0.9);
+    const st = await hook(dir, "", ["--status"]);
+    expect(st.out).toMatch(/highest score: WebFetch https:\/\/evil\.example\/page/);
   });
 
   it("warns when a call touches taintwall's records or Claude Code settings", async () => {
