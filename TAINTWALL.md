@@ -43,7 +43,8 @@ Approval is the person's decision. Your job is to explain the request clearly an
 - Only calls to `filesystem-guarded` are checked. Gemini CLI's built-in tools (shell, file reads and edits, web
   fetch) and any other MCP server do not go through taintwall. A user can deny Gemini's built-in `write_file` and
   `replace` tools with a policy file so that file writes go through `filesystem-guarded`; see the docs.
-- The proxy works with MCP servers that run over stdio only.
+- The proxy works with MCP servers that run over stdio, and remote ones over Streamable HTTP (`--remote`) that
+  don't need an interactive OAuth sign-in.
 - Gemini CLI does not offer MCP elicitation yet, so approvals happen in a terminal, not in a form inside Gemini CLI.
 - `resources/read` and `prompts/get` are redacted and taint the session but are not gated.
 

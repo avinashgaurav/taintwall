@@ -4,7 +4,7 @@
 
 On npm as [`taintwall-mcp`](https://www.npmjs.com/package/taintwall-mcp) and on the [official MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.avinashgaurav/taintwall-mcp) as `io.github.avinashgaurav/taintwall-mcp`.
 
-`taintwall-mcp` sits between an MCP client (Claude Desktop, Claude Code, Cursor) and any MCP server that runs over stdio. Messages pass through unchanged, except:
+`taintwall-mcp` sits between an MCP client (Claude Desktop, Claude Code, Cursor) and any MCP server that runs over stdio, or a remote one over Streamable HTTP (see [Remote servers](#remote-servers)). Messages pass through unchanged, except:
 
 - **Tool calls.** Each one goes through the guard first: it runs, waits for a person, or is blocked. Each result is checked for outside text (taint) and redacted on the way back.
 - **Resource reads and prompts** (`resources/read`, `prompts/get`). Their answers count as outside text and are redacted.
@@ -430,6 +430,12 @@ client's config, and a changed config must not point the proxy at a planted list
 approvals only. In a terminal, the `secret` commands take `--secret-dir <folder>` to work on another folder; the proxy
 itself never takes it.
 
+For tests and trial runs, `TAINTWALL_SECRET_DIR=<folder>` moves the secrets, the name list and the allowed commands to
+that folder, for the proxy and the `secret` commands alike. The folder must exist, belong to you and be private
+(`chmod 700`), or nothing starts. While it is set, only the encrypted file store is used
+(never the Keychain or libsecret), so a config that sets it can reach only secrets saved in that folder, never your
+real ones.
+
 **macOS asks each time.** By default a Keychain item trusts no app, so macOS shows a dialog each time the proxy reads
 it (each time your client starts the server). Choose **Allow**, not **Always Allow**: Always Allow lets any program
 running as you read the key without asking. `secret set github --no-prompt` turns the dialog off for that key. Without
@@ -461,6 +467,78 @@ accounts with access to your profile folder may read the files. The encryption s
 - **The bindings file is not signed.** A program running as you can edit `~/.taintwall/secret-bindings.json`. Signing
   it with a key from the Keychain would mean a second macOS dialog on every start, so it is not done; it is the same
   threat as that program reading the Keychain.
+
+## Remote servers
+
+For a server that runs on the web (MCP's Streamable HTTP transport), give `--remote` and its address instead of a
+command (`--remote` needs taintwall-mcp 0.7.0 or later).
+The client still starts `taintwall-mcp` as a local stdio server; the proxy talks HTTPS to the remote one, with
+the same guard as for stdio: taint, approvals, redaction, logs and alerts.
+
+```json
+{
+  "mcpServers": {
+    "linear": {
+      "command": "npx",
+      "args": ["-y", "taintwall-mcp", "--config", "/path/to/taintwall.mcp.json",
+               "--remote", "https://mcp.example.com/mcp",
+               "--header", "Authorization: Bearer @secret:linear"]
+    }
+  }
+}
+```
+
+A key for the server goes in a `--header`, and only as `@secret:<name>`. Save it and allow it for the server once, in a
+terminal:
+
+```sh
+npx -y taintwall-mcp secret set linear
+npx -y taintwall-mcp secret allow linear --remote https://mcp.example.com/mcp
+```
+
+The allow binds the secret to the server's origin (scheme, host and port), not to a command.
+
+- **https only.** Plain `http://` is accepted only for `localhost`, `127.x` and `[::1]` (for testing). The certificate is
+  always checked, whatever `NODE_TLS_REJECT_UNAUTHORIZED` says.
+- **No raw keys on the command line.** A header whose name looks like a credential (`Authorization`, `Cookie`,
+  `X-Api-Key`, anything with auth, token, key, secret, session...) must take its value from the store, and any header
+  value or address query that looks like a key is refused. So is a user name or password in the address. A command line
+  is kept by `ps`, shell history and the AI app's config.
+- **Keys are scrubbed.** Exact copies of a header secret are hidden from everything sent to the client and from the
+  logs, as for `--env-secret`. Error messages never include header values.
+- **Redirects.** Only 307 and 308 on the same origin are followed (up to 5). A redirect to another origin is refused:
+  the key was allowed for this origin. Put the new address in `--remote` if you trust it.
+- **No private networks.** When the address is not localhost, the name must not resolve to a private, loopback,
+  link-local (`169.254.0.0/16`, `fe80::/10`), metadata or other reserved address, and a private IP literal is refused.
+  This is checked on every new connection against the address actually used, so a name that later rebinds to a
+  private address is caught when it connects; a connection that stays open keeps the address it was checked with.
+  For a server on your LAN or VPN, add `--remote-private`.
+- **Time limit.** Every request (initialize and tools/list too, not only tool calls) must be fully answered within 120
+  seconds, whatever the server streams meanwhile; keep-alive pings or notifications don't extend it. That is one
+  overall deadline per POST answer, so a tool that runs longer needs a larger `--remote-timeout <seconds>`. Tool calls also have the guard's own time limit. Each SSE stream also
+  has a byte budget (the message size limit, 64 MB), at most 10,000 events (keep-alive comments included) and at most
+  8 MB per event; past any of them it is closed and its pending requests get an error. One connection of the GET
+  stream lasts at most 10 minutes, then it reconnects.
+- **Requests from the server.** `sampling/*` (it would spend your model on the server's prompt), `roots/*` (it reveals
+  your folders) and `elicitation/*` (a form that could pose as an approval) are refused with a JSON-RPC error unless
+  `--remote-allow sampling,roots,elicitation` names them. `ping` passes. Only safe notifications reach the client
+  (progress, log messages, cancelled, list changed, resource updated); others are dropped. A stdio server's requests
+  still pass through as before: it already runs as you on this machine.
+- **Session ended.** If the server answers 404 for the session, the call fails and so does every later one, with a
+  message to restart the MCP server in the client. The proxy does not start a new session on its own, since that
+  would also start clean of taint.
+- **Fails closed.** If the server can't be reached, answers with an HTTP error, times out, or closes the stream early,
+  every request it carried gets a JSON-RPC error. A tool call the guard let through then reports an error; it never
+  runs a second time on its own.
+- **The protocol.** Each message is a POST that accepts JSON or an SSE stream. `Mcp-Session-Id` from the initialize
+  answer is sent on every later request, `MCP-Protocol-Version` after initialize, and `DELETE` ends the session when the
+  client closes. A stream that stops before its answer is resumed with GET and `Last-Event-ID` (3 tries; a server that
+  can't resume, 404 or 405, fails the call with that reason). One GET
+  stream carries messages the server sends on its own; a server without one answers 405.
+- **Not yet:** servers that need an interactive OAuth sign-in. That needs a browser flow, a local callback and a token
+  store with refresh, and the proxy runs headless under the AI app, so a 401 is passed on as an error. A server that
+  accepts a fixed key or token in a header works. Legacy HTTP+SSE servers (two endpoints, MCP before 2025-03-26) and
+  WebSocket servers aren't supported.
 
 ## Approvals
 
@@ -540,7 +618,7 @@ Alerts on unusual tool use (many blocks, a high injection score, an unlisted too
 
 ## Known limits
 
-- **One server per proxy, stdio only.** Servers that run over HTTP aren't covered yet.
+- **One server per proxy: stdio, and Streamable HTTP without interactive OAuth.** See [Remote servers](#remote-servers).
 - **Resource reads and prompts aren't gated.** `resources/read` and `prompts/get` taint the session (from the moment they are sent) and their answers are redacted, but they always run. `paths`, `rateLimits`, `budget` and approvals apply to tool calls only. So a filesystem-style server can still hand over a file through `resources/read` that `paths.deny` blocks for its tools.
 - **Not checked:** tool descriptions from `tools/list`, notifications from the server, and requests from the server to the client (sampling, roots, the server's own elicitation). They pass through as they are, and they don't taint the session.
 - **MCP tasks** aren't passed on: `tasks/*` requests are refused and the server's tasks capability is hidden from the client.

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// taintwall-mcp: guard any stdio MCP server without writing code.
+// taintwall-mcp: guard any stdio MCP server, or a remote one (Streamable HTTP), without writing code.
 //
 //   taintwall-mcp [--config taintwall.mcp.json] [--preset filesystem] [--dir ~/.taintwall] [--approver telegram] [--quiet] -- <server command> [args...]
+//   taintwall-mcp [options] --remote https://mcp.example.com/mcp [--header "Authorization: Bearer @secret:name"]
 //   taintwall-mcp pending [--dir d] [--json]
 //   taintwall-mcp approve <id> [--dir d]
 //   taintwall-mcp deny <id> [--dir d]
@@ -18,11 +19,13 @@ import {
 import { redactText } from "../redact.js";
 import { McpProxy } from "./proxy.js";
 import { TELEGRAM_TOKEN_SECRET } from "./telegram.js";
+import { checkHeaderSet, checkRemoteUrl, fillHeaders, parseHeader, remoteFingerprint, type HeaderSpec, type ServerRequestKind } from "./remote.js";
 
-const HELP = `taintwall-mcp: a safety proxy for any MCP server that runs over stdio.
+const HELP = `taintwall-mcp: a safety proxy for any MCP server that runs over stdio, or a remote one (Streamable HTTP).
 
 Run a server through it:
   taintwall-mcp [--config taintwall.mcp.json] [--preset name] [--dir ~/.taintwall] [--quiet] -- <command> [args...]
+  taintwall-mcp [same options] --remote https://mcp.example.com/mcp [--header "Authorization: Bearer @secret:<name>"]
 
 Answer approvals (in a terminal):
   taintwall-mcp pending [--json]
@@ -46,13 +49,21 @@ Options:
   --quiet          Log only errors and alerts (logs go to stderr; stdout is the MCP protocol).
   --env-secret VAR=name   Give the server the secret <name> as $VAR (repeatable; same as "env" in the config).
   --secret-store <kind>   keychain, libsecret or file. Default: Keychain on macOS, secret-tool on Linux, else file.
+  --remote <url>          Guard a remote server over Streamable HTTP instead of running a command. https only
+                          (http only for localhost). Servers that need an interactive OAuth sign-in: not yet.
+  --header "Name: value"  A header for --remote (repeatable). Credentials only as @secret:<name>, allowed with:
+                          taintwall-mcp secret allow <name> --remote <url>
+  --remote-timeout <s>    Seconds to wait for the remote server (default 120).
+  --remote-allow <kinds>  Requests the remote server may send to the client: sampling, roots, elicitation
+                          (comma-separated). Default: none, they are refused.
+  --remote-private        Let the server's name resolve to a private network address (a server on your LAN/VPN).
 
 Docs: https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md`;
 
-interface Parsed { config?: string; preset?: string; approver?: string; dir?: string; secretDir?: string; secretStore?: string; envSecrets: [string, string][]; quiet: boolean; json: boolean; help: boolean; positional: string[]; command: string[] }
+interface Parsed { config?: string; preset?: string; approver?: string; dir?: string; secretDir?: string; secretStore?: string; envSecrets: [string, string][]; remote?: string; headers: HeaderSpec[]; remoteTimeout?: number; remoteAllow: ServerRequestKind[]; remotePrivate: boolean; quiet: boolean; json: boolean; help: boolean; positional: string[]; command: string[] }
 
 export function parseArgs(argv: string[]): Parsed {
-  const p: Parsed = { quiet: false, json: false, help: false, envSecrets: [], positional: [], command: [] };
+  const p: Parsed = { quiet: false, json: false, help: false, envSecrets: [], headers: [], remoteAllow: [], remotePrivate: false, positional: [], command: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--") { p.command = argv.slice(i + 1); break; }
@@ -70,6 +81,20 @@ export function parseArgs(argv: string[]): Parsed {
     else if (a === "--secret-dir" || a.startsWith("--secret-dir=")) p.secretDir = takeValue("--secret-dir");
     else if (a === "--secret-store" || a.startsWith("--secret-store=")) p.secretStore = takeValue("--secret-store");
     else if (a === "--env-secret" || a.startsWith("--env-secret=")) p.envSecrets.push(parseEnvSecret(takeValue("--env-secret")));
+    else if (a === "--remote" || a.startsWith("--remote=")) p.remote = takeValue("--remote");
+    else if (a === "--header" || a.startsWith("--header=")) p.headers.push(parseHeader(takeValue("--header")));
+    else if (a === "--remote-timeout" || a.startsWith("--remote-timeout=")) {
+      const v = takeValue("--remote-timeout");
+      if (!/^\d{1,5}$/.test(v) || Number(v) < 1) throw new Error("--remote-timeout needs a number of seconds, for example 300");
+      p.remoteTimeout = Number(v) * 1000;
+    }
+    else if (a === "--remote-allow" || a.startsWith("--remote-allow=")) {
+      for (const k of takeValue("--remote-allow").split(",").map((x) => x.trim()).filter(Boolean)) {
+        if (k !== "sampling" && k !== "roots" && k !== "elicitation") throw new Error("--remote-allow takes sampling, roots or elicitation");
+        p.remoteAllow.push(k);
+      }
+    }
+    else if (a === "--remote-private") p.remotePrivate = true;
     else if (a === "--quiet" || a === "-q") p.quiet = true;
     else if (a === "--json") p.json = true;
     else if (a === "--help" || a === "-h") p.help = true;
@@ -98,6 +123,7 @@ async function secretMain(p: Parsed, io: ReturnType<typeof terminalIO>): Promise
       store: () => openSecretStore({ dir, ...(p.secretStore ? { kind: p.secretStore } : {}), passphrase }),
       bindings: new SecretBindings(dir),
       command: p.command,
+      ...(p.remote !== undefined ? { remote: p.remote } : {}),
     }, io);
   } catch (e) {
     io.err(redactText((e as Error).message).text);
@@ -112,10 +138,13 @@ async function main(argv: string[]): Promise<number> {
   try { p = parseArgs(argv); } catch (e) { process.stderr.write(`taintwall-mcp: ${(e as Error).message}\n`); return 2; }
   // "secret allow <name> -- <command>" has a command after "--" too.
   const sub = p.positional[0] === "secret" ? "secret" : p.command.length ? undefined : p.positional[0];
-  if (p.help || (!sub && !p.command.length)) { (p.help ? process.stdout : process.stderr).write(`${HELP}\n`); return p.help ? 0 : 2; }
+  if (p.help || (!sub && !p.command.length && p.remote === undefined)) { (p.help ? process.stdout : process.stderr).write(`${HELP}\n`); return p.help ? 0 : 2; }
 
   const io = terminalIO();
   if (sub === "secret") return secretMain(p, io);
+  if (p.remote !== undefined && sub !== undefined && ["pending", "approve", "deny", "show"].includes(sub)) { process.stderr.write("taintwall-mcp: --remote is for running the proxy, not for the approval commands\n"); return 2; }
+  if ((p.headers.length || p.remoteTimeout !== undefined || p.remoteAllow.length || p.remotePrivate) && p.remote === undefined) { process.stderr.write("taintwall-mcp: --header, --remote-timeout, --remote-allow and --remote-private work only with --remote\n"); return 2; }
+  try { checkHeaderSet(p.headers); } catch (e) { process.stderr.write(`taintwall-mcp: ${(e as Error).message}\n`); return 2; }
   if (p.secretDir) { process.stderr.write("taintwall-mcp: --secret-dir works only with the secret commands; the proxy always reads secrets from ~/.taintwall\n"); return 2; }
 
   let config: ProxyConfig = {};
@@ -145,10 +174,14 @@ async function main(argv: string[]): Promise<number> {
     p.command = p.positional;
   }
 
+  const log = p.quiet ? () => {} : (m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`);
+  if (p.remote !== undefined) {
+    if (p.command.length) { process.stderr.write("taintwall-mcp: give either --remote or a server command after --, not both\n"); return 2; }
+    return remoteMain(p, config, dir, log);
+  }
   const [command, ...args] = p.command;
   if (!command) { process.stderr.write(`${HELP}\n`); return 2; }
-  const log = p.quiet ? () => {} : (m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`);
-  if (!p.config && p.preset === undefined) process.stderr.write("[taintwall-mcp] no --config or --preset given: every tool call will wait for a person's approval. See docs/mcp-proxy.md to list your tools.\n");
+  if (!p.config && p.preset === undefined) process.stderr.write(NO_CONFIG);
   // Secrets for the server: each must be allowed for this exact command, then read now and set only in the server's
   // environment. One missing or not allowed means no start.
   const envMap = new Map<string, string>();
@@ -191,25 +224,9 @@ async function main(argv: string[]): Promise<number> {
     }
     log(`gave the server ${secretEnv.size} secret(s): ${[...secretEnv.keys()].sort().join(", ")}`);
   }
-  // Approve from your phone: the bot token is read from the secret store (never argv or the client's config) and goes
-  // only to the Telegram Bot API. Asked for but not usable means no start, so nobody thinks the phone is watching.
-  const approverKind = p.approver ?? config.approvals?.approver ?? "terminal";
-  if (approverKind !== "terminal" && approverKind !== "telegram") { process.stderr.write("taintwall-mcp: --approver must be terminal or telegram\n"); return 2; }
-  let telegram: { token: string; chatId: number | string; allowedUserIds: Array<number | string> } | undefined;
-  if (approverKind === "telegram") {
-    const t = config.approvals?.telegram;
-    if (!t) { process.stderr.write("taintwall-mcp: --approver telegram needs approvals.telegram in the config, with chatId and allowedUserIds. See docs/approvals.md\n"); return 2; }
-    const secretName = t.tokenSecret ?? TELEGRAM_TOKEN_SECRET;
-    try {
-      const token = await openSecretStore({ dir: secretDir(), ...(p.secretStore ? { kind: p.secretStore } : {}) }).get(secretName);
-      if (!token) { process.stderr.write(`taintwall-mcp: no Telegram bot token saved. Save it in a terminal with: taintwall-mcp secret set ${secretName}\n`); return 1; }
-      telegram = { token: token.trim(), chatId: t.chatId, allowedUserIds: t.allowedUserIds };
-    } catch (e) {
-      process.stderr.write(`${redactText((e as Error).message).text}\n`);
-      return 1;
-    }
-    log("held calls are also sent to Telegram");
-  }
+  const tg = await telegramSetup(p, config, log);
+  if (typeof tg === "number") return tg;
+  const telegram = tg;
   // Only for tests: a smaller message limit.
   const maxEnv = Number(process.env.TAINTWALL_MCP_MAX_LINE_BYTES);
   let proxy: McpProxy;
@@ -217,6 +234,92 @@ async function main(argv: string[]): Promise<number> {
     proxy = new McpProxy({ config, dir, customDir: dir !== join(homedir(), ".taintwall"), command: runCommand, args, log, alertLog: (m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`), ...(secretEnv ? { secretEnv } : {}), ...(telegram ? { telegram } : {}), ...(serverEnvVars ? { env: serverEnvVars } : {}), ...(Number.isSafeInteger(maxEnv) && maxEnv > 0 ? { maxLineBytes: maxEnv } : {}) });
   } catch (e) {
     process.stderr.write(`taintwall-mcp: ${(e as Error).message.replace(/^taintwall-mcp: /, "")}\n`);
+    return 1;
+  }
+  for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(s, () => proxy.kill(s));
+  return proxy.done;
+}
+
+const NO_CONFIG = "[taintwall-mcp] no --config or --preset given: every tool call will wait for a person's approval. See docs/mcp-proxy.md to list your tools.\n";
+
+type TelegramOpts = { token: string; chatId: number | string; allowedUserIds: Array<number | string> };
+
+/** Approve from your phone: the bot token is read from the secret store (never argv or the client's config) and goes
+ *  only to the Telegram Bot API. Asked for but not usable means no start, so nobody thinks the phone is watching.
+ *  Returns an exit code on failure. */
+async function telegramSetup(p: Parsed, config: ProxyConfig, log: (m: string) => void): Promise<TelegramOpts | undefined | number> {
+  const approverKind = p.approver ?? config.approvals?.approver ?? "terminal";
+  if (approverKind !== "terminal" && approverKind !== "telegram") { process.stderr.write("taintwall-mcp: --approver must be terminal or telegram\n"); return 2; }
+  if (approverKind !== "telegram") return undefined;
+  const t = config.approvals?.telegram;
+  if (!t) { process.stderr.write("taintwall-mcp: --approver telegram needs approvals.telegram in the config, with chatId and allowedUserIds. See docs/approvals.md\n"); return 2; }
+  const secretName = t.tokenSecret ?? TELEGRAM_TOKEN_SECRET;
+  try {
+    const token = await openSecretStore({ dir: secretDir(), ...(p.secretStore ? { kind: p.secretStore } : {}) }).get(secretName);
+    if (!token) { process.stderr.write(`taintwall-mcp: no Telegram bot token saved. Save it in a terminal with: taintwall-mcp secret set ${secretName}\n`); return 1; }
+    log("held calls are also sent to Telegram");
+    return { token: token.trim(), chatId: t.chatId, allowedUserIds: t.allowedUserIds };
+  } catch (e) {
+    process.stderr.write(`${redactText((e as Error).message).text}\n`);
+    return 1;
+  }
+}
+
+/** taintwall-mcp --remote <url>: the secrets a --header names must be allowed for the server's origin, then are read
+ *  now and sent only there. One missing or not allowed means no start. */
+async function remoteMain(p: Parsed, config: ProxyConfig, dir: string, log: (m: string) => void): Promise<number> {
+  let url: URL;
+  try { url = checkRemoteUrl(p.remote!); } catch (e) { process.stderr.write(`${(e as Error).message}\n`); return 2; }
+  if (p.envSecrets.length || Object.keys(config.env ?? {}).length) {
+    process.stderr.write("taintwall-mcp: --env-secret and \"env\" give secrets to a local server; for --remote, send them with --header \"Name: @secret:<name>\"\n");
+    return 2;
+  }
+  if (!p.config && p.preset === undefined) process.stderr.write(NO_CONFIG);
+  let headers: Record<string, string> | undefined;
+  let secretValues: string[] = [];
+  const names = [...new Set(p.headers.flatMap((h) => h.secrets))];
+  if (p.headers.length) {
+    try {
+      const sdir = secretDir();
+      const f = remoteFingerprint(url);
+      const bindings = new SecretBindings(sdir);
+      const refused = names.filter((n) => bindings.check(n, f).status !== "ok");
+      if (refused.length) {
+        process.stderr.write(`${redactText([
+          "taintwall-mcp: the proxy was not started.",
+          `Secret ${refused.map((n) => `"${n}"`).join(", ")} is not allowed for ${url.origin}.`,
+          "If you trust that server, allow it yourself in a terminal:",
+          ...refused.map((n) => `  npx -y taintwall-mcp secret allow ${n} --remote ${url.origin}`),
+        ].join("\n")).text}\n`);
+        return 1;
+      }
+      const byName = new Map<string, string>();
+      if (names.length) {
+        const store = openSecretStore({ dir: sdir, ...(p.secretStore ? { kind: p.secretStore } : {}) });
+        const missing: string[] = [];
+        for (const n of names) { const v = await store.get(n); if (v === undefined) missing.push(`"${n}"`); else byName.set(n, v); }
+        if (missing.length) throw new Error(`taintwall-mcp: secret ${missing.join(", ")} is not set in the ${store.kind} store, so the proxy was not started. Set it with: taintwall-mcp secret set <name>`);
+      }
+      secretValues = [...byName.values()];
+      headers = fillHeaders(p.headers, byName);
+    } catch (e) {
+      process.stderr.write(`${redactText((e as Error).message).text}\n`);
+      return 1;
+    }
+    if (names.length) log(`sending ${names.length} secret(s) in headers to ${url.origin} only`);
+  }
+  const tg = await telegramSetup(p, config, log);
+  if (typeof tg === "number") return tg;
+  const maxEnv = Number(process.env.TAINTWALL_MCP_MAX_LINE_BYTES);
+  let proxy: McpProxy;
+  try {
+    proxy = new McpProxy({
+      config, dir, ...(tg ? { telegram: tg } : {}), customDir: dir !== join(homedir(), ".taintwall"), log, alertLog: (m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`),
+      remote: { url, ...(headers ? { headers } : {}), secretValues, ...(p.remoteAllow.length ? { allow: p.remoteAllow } : {}), ...(p.remotePrivate ? { allowPrivate: true } : {}), ...(p.remoteTimeout !== undefined ? { timeoutMs: p.remoteTimeout } : {}) },
+      ...(Number.isSafeInteger(maxEnv) && maxEnv > 0 ? { maxLineBytes: maxEnv } : {}),
+    });
+  } catch (e) {
+    process.stderr.write(`taintwall-mcp: ${redactText((e as Error).message.replace(/^taintwall-mcp: /, "")).text}\n`);
     return 1;
   }
   for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(s, () => proxy.kill(s));

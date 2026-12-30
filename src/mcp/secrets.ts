@@ -40,11 +40,29 @@ export const SECRET_ENV_PREFIX = "TAINTWALL_SECRET_";
  *  changed client config can't run its own code inside an allowed server. */
 const CODE_LOADING_ENV = /^(NODE_OPTIONS|LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_.*|PYTHONSTARTUP|PERL5OPT|RUBYOPT|BASH_ENV|ENV)$/;
 
+/** For tests and trial runs: a scratch folder for secrets instead of ~/.taintwall. While it is set, the store there is
+ *  always the encrypted file (never the Keychain or libsecret), so a config that points it at a planted folder reaches
+ *  only secrets that folder holds, never your real ones. */
+export const SECRET_DIR_ENV = "TAINTWALL_SECRET_DIR";
+
 /** Where secrets, their name index and their bindings live: ~/.taintwall under your real home folder (from the user
  *  database, not $HOME). It does not follow --dir, $TAINTWALL_DIR or $HOME: those come from the client's config, and a
- *  changed config must not point the proxy at a planted bindings file. */
+ *  changed config must not point the proxy at a planted bindings file that unlocks your real keys. The one exception
+ *  is $TAINTWALL_SECRET_DIR, which forces the file store (see SECRET_DIR_ENV). */
 export function secretDir(): string {
-  return join(userInfo().homedir, ".taintwall");
+  const o = process.env[SECRET_DIR_ENV];
+  if (!o) return join(userInfo().homedir, ".taintwall");
+  const dir = resolve(o);
+  // It must already be a private folder of yours: not a link, not someone else's, not open to other users.
+  let st;
+  try { st = lstatSync(dir); } catch { throw new Error(`taintwall-mcp: ${SECRET_DIR_ENV} names ${dir}, which does not exist. Make it with: mkdir -m 700 <folder>`); }
+  if (!st.isDirectory()) throw new Error(`taintwall-mcp: ${SECRET_DIR_ENV} must name a folder (not a file or a link): ${dir}`);
+  if (process.platform !== "win32") {
+    const uid = process.getuid?.();
+    if (uid !== undefined && st.uid !== uid) throw new Error(`taintwall-mcp: ${SECRET_DIR_ENV} names a folder that belongs to another user: ${dir}`);
+    if ((st.mode & 0o077) !== 0) throw new Error(`taintwall-mcp: ${SECRET_DIR_ENV} names a folder other users can open; run chmod 700 on ${dir}`);
+  }
+  return dir;
 }
 
 export type SecretStoreKind = "keychain" | "libsecret" | "file";
@@ -468,7 +486,11 @@ export function defaultStoreKind(platform: NodeJS.Platform = process.platform): 
 }
 
 export function openSecretStore(o: StoreOptions): SecretStore {
-  const kind = o.kind ?? process.env.TAINTWALL_SECRET_STORE ?? defaultStoreKind();
+  let kind = o.kind ?? process.env.TAINTWALL_SECRET_STORE ?? defaultStoreKind();
+  if (process.env[SECRET_DIR_ENV] && resolve(o.dir) === secretDir()) {
+    if (o.kind !== undefined && o.kind !== "file") throw new Error("taintwall-mcp: with TAINTWALL_SECRET_DIR set, only the file store is used");
+    kind = "file";
+  }
   if (kind === "keychain") return new KeychainStore(o.dir, o.run);
   if (kind === "libsecret") return new LibsecretStore(o.dir, o.run);
   if (kind === "file") return new FileSecretStore(o.dir, o.passphrase ? { passphrase: o.passphrase } : {});

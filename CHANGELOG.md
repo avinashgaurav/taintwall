@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **MCP proxy: remote servers over Streamable HTTP.** `taintwall-mcp --remote https://mcp.example.com/mcp` guards a
+  remote MCP server with the same pipeline as stdio (taint, approvals, redaction, logs, alerts); the client still talks
+  stdio to the proxy. https only (plain http only for localhost); keys only through `--header "Name: @secret:<name>"`,
+  allowed per origin with `taintwall-mcp secret allow <name> --remote <url>`, never raw on the command line, and
+  scrubbed from output and logs. Session ids, the protocol version header, JSON and SSE answers, stream resumption
+  with `Last-Event-ID`, the server's GET stream and `DELETE` on close are handled. Only same-origin 307/308
+  redirects are followed. A public address must not resolve to a private, loopback, link-local or metadata address
+  (`--remote-private` for LAN servers). Time limit for every request, answer included (`--remote-timeout`, default
+  120 seconds; keep-alives don't extend it), and a byte budget, event cap and 8 MB event cap per SSE stream; any transport failure is an error for the requests it carried.
+  Sampling, roots and elicitation requests from the remote server are refused unless `--remote-allow` names them,
+  and only safe notifications pass. Servers that need an interactive OAuth
+  sign-in aren't supported yet. No new dependencies. `TAINTWALL_SECRET_DIR` moves the secrets to a scratch folder for
+  tests (file store only while set).
+- **`taintwall check`: remote servers can now be covered.** `taintwall-mcp --remote <url>` (with an accepted address
+  and headers) counts as covered, and the fix for a remote gap now suggests it.
 - **`taintwall check` reads GitHub Copilot CLI configs.** In a project it now reads `.github/mcp.json`, and in
   `.mcp.json` and `.github/mcp.json` also Copilot's bare form (each top-level key a server). With `--user-configs` it
   reads `~/.copilot/mcp-config.json`, or `$COPILOT_HOME/mcp-config.json`. Local servers not run through

@@ -271,8 +271,8 @@ export async function runCheck(path: string, o: CheckOptions = {}): Promise<Chec
       let gap: Gap | undefined;
       if (s.kind === "remote") {
         gap = { file: cf.shown, line: s.line, kind: "mcp-remote", name: shownName,
-          message: `MCP server ${label} is remote (${s.display}): the stdio proxy cannot cover it`,
-          fix: `guard its tools in code with a taintwall adapter, run a local stdio version behind taintwall-mcp, or accept it in ${ACCEPT_FILE}` };
+          message: `MCP server ${label} is remote (${s.display}) and does not go through taintwall-mcp`,
+          fix: `run it through the proxy: npx -y taintwall-mcp --config <your taintwall.mcp.json> --remote <its url> [--header "Authorization: Bearer @secret:<name>"] (${DOCS}/mcp-proxy.md#remote-servers). A server that needs an interactive OAuth sign-in is not supported yet: guard its tools in code with a taintwall adapter, or accept it in ${ACCEPT_FILE}` };
       } else if (s.verdict === "unverified-registry") {
         gap = { file: cf.shown, line: s.line, kind: "mcp-unverified-registry", name: shownName,
           message: `MCP server ${label} runs taintwall-mcp from a custom registry, which this check cannot verify (${s.display})`,

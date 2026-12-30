@@ -5,6 +5,7 @@ import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { redactText } from "../redact.js";
 import { PRESETS } from "../mcp/config.js";
+import { checkRemoteUrl, parseHeader } from "../mcp/remote.js";
 
 export type McpVerdict = "covered" | "gap" | "unverified-registry" | "unverified-binary" | "env-override";
 
@@ -155,17 +156,35 @@ const VERSION = /^@(latest|next|\d+(\.\d+){0,2}([-+][\w.]+)?|[\^~]\d+(\.\d+){0,2
 const isPkg = (tok: string, name: string) => tok === name || (tok.startsWith(`${name}@`) && VERSION.test(tok.slice(name.length)));
 
 /** Proxy options that take a value. `--preset` is checked on its own: only a preset the proxy knows. */
-const PROXY_VALUE_OPTS = new Set(["--config", "--dir", "--secret-dir", "--secret-store", "--env-secret"]);
+const PROXY_VALUE_OPTS = new Set(["--config", "--dir", "--secret-dir", "--secret-store", "--env-secret", "--remote-timeout", "--remote-allow"]);
 const knownPreset = (name: string | undefined) => name !== undefined && Object.prototype.hasOwnProperty.call(PRESETS, name);
 
-/** After the taintwall-mcp token: its own options, then `--` and a server command. */
+/** After the taintwall-mcp token: its own options, then `--` and a server command; or its own options with
+ *  `--remote <url>` (an address the proxy accepts: https, or http on localhost) and no command. */
 function proxyTail(rest: readonly string[]): boolean {
   const k = rest.indexOf("--");
-  if (k < 0 || k === rest.length - 1) return false;
-  const opts = rest.slice(0, k);
+  const opts = k < 0 ? rest.slice() : rest.slice(0, k);
+  let remote: string | undefined;
   for (let j = 0; j < opts.length; j++) {
     const o = opts[j]!;
-    if (o === "--quiet" || o === "-q") continue;
+    if (o === "--remote") { remote = opts[++j]; if (remote === undefined) return false; continue; }
+    if (o.startsWith("--remote=")) { remote = o.slice(9); continue; }
+  }
+  if (remote !== undefined) {
+    if (k >= 0) return false;
+    try { checkRemoteUrl(remote); } catch { return false; }
+  } else if (k < 0 || k === rest.length - 1) return false;
+  for (let j = 0; j < opts.length; j++) {
+    const o = opts[j]!;
+    if (o === "--quiet" || o === "-q" || o === "--remote-private") continue;
+    if (o === "--remote") { j++; continue; }
+    if (o.startsWith("--remote=")) continue;
+    // A header the proxy would refuse (a raw key) means it never starts.
+    if (o === "--header" || o.startsWith("--header=")) {
+      const v = o === "--header" ? opts[++j] : o.slice(9);
+      try { parseHeader(v ?? ""); } catch { return false; }
+      continue;
+    }
     if (o === "--preset") { if (!knownPreset(opts[++j])) return false; continue; }
     if (o.startsWith("--preset=")) { if (!knownPreset(o.slice(9))) return false; continue; }
     const eq = o.indexOf("=");
