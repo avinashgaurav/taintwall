@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+- **Secret guard for coding agents, starting with Claude Code.** `taintwall hook claude-code` now also guards secrets,
+  from the first call of a session (no taint needed):
+  - Reading a secret file (`.env`, `.envrc`, `~/.ssh/`, `~/.aws/credentials`, gcloud, Azure, kube and Docker
+    credentials, `.pem`, `.key`, `.netrc`, `.npmrc`, `credentials.json`, service account JSON, Terraform state, ...)
+    with `Read` or `Grep`, or a shell command that reads one or prints secrets (`cat .env`, `printenv`,
+    `echo $API_KEY`), asks first. `secretReads`: `ask` (default), `allow` or `deny`.
+  - A call whose input holds a secret value (from the project's `.env` files or a secret-named environment variable;
+    also base64, base64url, URL-encoded or hex) or a known key shape asks first: Bash, WebFetch, WebSearch, MCP tools,
+    and Write or Edit (except into a secret file itself). So does a network command that uses a secret file or
+    variable (`curl -d @.env`). `secretsOut`: `ask` (default), `deny` or `off`.
+  - Once a session has read secrets (a secret file, or a tool result holding a known secret value or a private key),
+    calls that can send data out ask first: web fetch and search, MCP tools not in `trustedTools`, network commands,
+    and `git push`, `npm publish`, `docker push`, `gh`, mail and raw sockets. `askAfterSecretRead: false` turns this off. Recorded per session next to the taint record; `--status`, `--clear` and
+    `--clear-all` cover it.
+  - Prompts and the audit log name the file, variable or kind, never the value. Values are read on each call and
+    kept in memory only. `.env` values whose names don't say they are secrets count only if they look random.
+    `secretPaths` and `allowSecretPaths` add or exempt files; `secretScanTools` picks the tools.
+  - **New prompts by default.** Upgrading users get prompts for the cases above; set `"secretReads": "allow"` and
+    `"secretsOut": "off"` for the 0.7.0 behaviour. The settings snippet's matchers grew (`Read|Grep` for
+    PostToolUse; `WebSearch|Read|Grep|mcp__.*` for PreToolUse); see docs/claude-code-hook.md.
+  - New exports, for guarding other agents: `isSecretPath`, `isSecretVarName`, `commandSecretUse`, `usesSecrets`,
+    `loadSecretValues`, `findSecrets` and `secretShapes`.
+
 ## 0.7.0 (2026-12-30)
 
 No breaking API or CLI changes; every new feature is opt in. `taintwall check` reads more client configs (Copilot), so it may report new gaps in a repo that was clean before. Release automation (RELEASING.md) and the taintwall-mcp wrapper now live in this repo.

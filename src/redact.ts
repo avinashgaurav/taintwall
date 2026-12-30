@@ -285,6 +285,27 @@ const URL_CREDS = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:/@]{1,100}:)(?!\[SECRET\]@
 const JWT = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{8,4000}/g;
 const KNOWN_KEYS = /\b(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{20,})\b/g;
 
+const once = (re: RegExp) => new RegExp(re.source, re.flags.replace("g", ""));
+const SHAPES: [string, RegExp][] = [
+  ["a private key", once(PEM_BEGIN)],
+  ["an API key", once(KNOWN_KEYS)],
+  ["a login token (JWT)", once(JWT)],
+];
+// scheme://user:PASS@host (a scheme of 2 to 21 characters) where PASS is a real value, not a variable (${DB_PASS}, $TOKEN), a placeholder (<password>, ****) or a
+// stock word (pass, password, secret). An empty user (redis://:pw@host) counts.
+const URL_PASSWORD = /\b[a-z][a-z0-9+.-]{1,20}:\/\/[^\s:/@]{0,100}:([^\s/@]{1,200})@[^\s/@]+/gi;
+const NOT_A_PASSWORD = /^(\$|%24|<|\{\{|\*+$|x+$|\.\.\.$|(pass(word)?|secret|changeme|pw|pwd|token|example)$)/i;
+
+/** The high-confidence secret shapes found in a text (private keys, well-known API key formats, JWTs, a password in a
+ *  web address), by name, at most one entry each. `password=...` assignments are not counted: in code they are too
+ *  often a variable name, not a value. The text is cut to MAX_REDACT_LEN first. */
+export function secretShapes(input: string): string[] {
+  const s = String(input ?? "").slice(0, MAX_REDACT_LEN);
+  const out = SHAPES.filter(([, re]) => re.test(s)).map(([name]) => name);
+  for (const m of s.matchAll(URL_PASSWORD)) if (!NOT_A_PASSWORD.test(m[1]!)) { out.push("a password in a web address"); break; }
+  return out;
+}
+
 /** Hides private keys, bearer tokens, `password: ...` style assignments and well-known API key shapes. */
 export function redactSecrets(input: string): { text: string; count: number } {
   const r = hideSecrets(track(String(input ?? "")), "plain");
