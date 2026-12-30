@@ -365,9 +365,14 @@ describe("taintwall-mcp --remote (Streamable HTTP)", () => {
     const s = new Session();
     await s.init();
     expect((await s.call("expire")).error?.message).toMatch(/ended the session/);
-    const before = seen.length;
+    // Count only tools/call requests for "echo": other requests (a stream or a DELETE from an earlier test, which
+    // shares the fake server) may arrive at any time and made this test flaky.
+    // Any tools/call that reaches the server counts, single or batched.
+    const echoCalls = () => seen.filter((x) => x.method === "POST" && ([] as unknown[]).concat(x.body ?? []).some((b) => (b as { method?: string } | null)?.method === "tools/call")).length;
+    const before = echoCalls();
+    expect(before).toBeGreaterThan(0);   // the "expire" call above was counted, so the filter matches real calls
     expect((await s.call("echo")).error?.message).toMatch(/ended the session/);
-    expect(seen.length).toBe(before);
+    expect(echoCalls()).toBe(before);
   });
 
   it("a stream that cannot be resumed (GET 405) fails with a clear error", async () => {

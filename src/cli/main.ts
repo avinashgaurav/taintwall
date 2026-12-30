@@ -4,9 +4,9 @@
 //   taintwall hook claude-code [--config file] [--dir folder] [--status] [--clear <session>]   (see ./claude-code-hook.ts)
 //
 // check exit codes: 0 no gaps found, 1 gaps found, 2 usage error (or the check could not run), 3 scan incomplete.
+// Each command loads only its own code (the hook runs on every tool call, so its start time matters).
 import { statSync } from "node:fs";
-import { exitCodeOf, formatReport, runCheck, type CheckOptions } from "../check/index.js";
-import { readStdin, runHookCli } from "./claude-code-hook.js";
+import type { CheckOptions } from "../check/index.js";
 
 export const HELP = `taintwall: tools for the taintwall agent-safety library.
 
@@ -46,6 +46,7 @@ export async function runCli(argv: string[], io: Io, extra: Pick<CheckOptions, "
   const [sub, ...rest] = argv;
   if (sub === "-h" || sub === "--help" || sub === "help") { io.out(HELP); return 0; }
   if (sub === "hook") {
+    const { readStdin, runHookCli } = await import("./claude-code-hook.js");
     return runHookCli(rest, { out: io.out, err: io.err, raw: io.raw ?? ((t) => io.out(t.replace(/\n$/, ""))), stdin: io.stdin ?? (() => readStdin()) }, extra.env ?? process.env);
   }
   if (sub !== "check") {
@@ -73,6 +74,7 @@ export async function runCli(argv: string[], io: Io, extra: Pick<CheckOptions, "
   if (!st.isFile() && !st.isDirectory()) { io.err(`taintwall check: not a regular file or folder: ${path}`); return 2; }
   try {
     const { env: _env, ...checkExtra } = extra;
+    const { exitCodeOf, formatReport, runCheck } = await import("../check/index.js");
     const report = await runCheck(path, { userConfigs, allProjects, lenient, ...checkExtra });
     io.out(json ? JSON.stringify(report, null, 2) : formatReport(report));
     return exitCodeOf(report);
