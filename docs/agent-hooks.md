@@ -17,16 +17,25 @@ writes an agent's settings for you; you paste the snippets below yourself.
 ## Codex CLI
 
 Codex hooks ([docs](https://learn.chatgpt.com/docs/hooks)) cannot ask you: per its docs a hook's `ask` is parsed but
-not supported yet, and the tool runs anyway. So taintwall **blocks** a call that needs your OK, and gives a one-time
-code:
+not supported yet, and the tool runs anyway. So taintwall **blocks and holds** a call that needs your OK. Codex is told
+only to ask you to look:
 
 ```
-taintwall held this call. If you want it, run taintwall hook codex --approve K7Q2XM4P in your own terminal, then tell
-me to try again.
+taintwall held a call. To see it and let it through, run taintwall hook codex --pending in your own terminal, then
+tell me to try again.
 ```
 
-Run that in your own terminal, then tell Codex to retry. That exact call (same session, tool and input) then goes
-through once, within 10 minutes. Codex itself is never let through to run `--approve` or `--clear`.
+In your own terminal:
+
+```bash
+taintwall hook codex --pending           # held calls, redacted, each with a code
+taintwall hook codex --approve K7Q2XM4P  # let that one call through
+```
+
+Then tell Codex to retry. That exact call (same session, tool, input and folder) goes through once, within 10
+minutes. The code is shown only by `--pending`, never to Codex. Holds are signed with the state folder's key; a hold
+that is edited, expired or malformed is dropped. A Codex call that reaches taintwall itself (`--approve`, `--pending`,
+`--clear`, `taintwall hook ...`, or a path in `~/.taintwall`) is denied outright, with no hold.
 
 Paste into `~/.codex/hooks.json` (every project) or a trusted project's `.codex/hooks.json`, merged with any hooks you
 have:
@@ -44,13 +53,16 @@ have:
 }
 ```
 
-An empty matcher runs the hook for every tool. Codex's shell tool (`Bash`, also `exec_command`) and `apply_patch` (read
-as a write of the lines it adds) are covered, and MCP tools (`mcp__<server>__<tool>`). Codex reads files through the
+An empty matcher runs the hook for every tool. Codex's shell tool (`Bash`, also `exec_command` and the other shell
+names) is covered; a tool taintwall does not know is checked as a shell command. `apply_patch` is checked file by
+file (every added, changed, deleted or moved-to file, with the lines it adds), and the strictest answer wins. MCP
+tools are `mcp__<server>__<tool>`. Codex reads files through the
 shell, so `cat .env` is the read that gets held. Codex's hosted web search is not hooked, so it does not taint.
 
 ## Copilot CLI
 
-Copilot hooks ([docs](https://docs.github.com/en/copilot/reference/hooks-configuration)) can ask. Save this as
+Copilot hooks ([docs](https://docs.github.com/en/copilot/reference/hooks-configuration)) can ask. Copilot's
+camelCase payload does not say which event it is, so each entry passes `--event`. Save this as
 `.github/hooks/taintwall.json` in a repository, or in `~/.copilot/hooks/` for every repository:
 
 ```json
@@ -58,25 +70,39 @@ Copilot hooks ([docs](https://docs.github.com/en/copilot/reference/hooks-configu
   "version": 1,
   "hooks": {
     "preToolUse": [
-      { "type": "command", "bash": "taintwall hook copilot", "powershell": "taintwall hook copilot", "timeoutSec": 30 }
+      { "type": "command", "bash": "taintwall hook copilot --event pre", "powershell": "taintwall hook copilot --event pre", "timeoutSec": 30 }
     ],
     "postToolUse": [
-      { "type": "command", "bash": "taintwall hook copilot", "powershell": "taintwall hook copilot", "timeoutSec": 30 }
+      { "type": "command", "bash": "taintwall hook copilot --event post", "powershell": "taintwall hook copilot --event post", "timeoutSec": 30 }
+    ],
+    "postToolUseFailure": [
+      { "type": "command", "bash": "taintwall hook copilot --event failure", "powershell": "taintwall hook copilot --event failure", "timeoutSec": 30 }
     ]
   }
 }
 ```
 
-Both the camelCase events above and the PascalCase ones (`PreToolUse`, Claude-style fields) are read. Copilot's tool
-names are mapped to Claude Code's: `bash` to `Bash`, `view` to `Read`, `create` to `Write`, `edit` to `Edit`, `grep` to
-`Grep`, `web_fetch` to `WebFetch`, `web_search` to `WebSearch`, `task` to `Agent`. Prompts name Copilot.
+A payload that names its event (the PascalCase events, with Claude-style fields) is read by that name. A payload with
+no event name and no `--event` counts as unreadable, which fails closed: every session counts as tainted until
+`taintwall hook copilot --clear-all`. Copilot's tool names are mapped to Claude Code's: `bash` to `Bash`, `view` to
+`Read`, `create` to `Write`, `edit` to `Edit`, `grep` to `Grep`, `web_fetch` to `WebFetch`, `web_search` to
+`WebSearch`, `task` to `Agent`; `apply_patch` is checked file by file. A tool name taintwall does not know (such as an
+MCP tool) is checked as `mcp__copilot__<name>`: its output taints, its input is checked for secrets, and once the
+session is tainted it needs your OK. Prompts name Copilot.
 
 ## Limits
 
-- **Codex:** a held call is blocked, not asked about; you approve it with the code. The code is tied to the exact call,
-  so if Codex changes the command, it is held again with a new code.
+- **Codex:** a held call is blocked, not asked about; you approve it with `--pending` and `--approve`. The hold is tied
+  to the exact call, so if Codex changes the command, it is held again. Read the summary in `--pending` before you
+  approve: it is what will run.
+- **Same user, same machine.** A model that can run any shell command as you can, with enough effort, reach anything
+  you can, including taintwall's files and the agent's hook settings. taintwall denies the direct routes and warns on
+  edits to `.codex/hooks.json`, `.github/hooks/` and `~/.copilot/`, but a sandbox is what makes it impossible: Codex's
+  default workspace-write sandbox keeps writes inside the project, so keep it on.
 - **Copilot:** per its docs, `ask` becomes `deny` in autopilot mode and for the cloud agent, and **a hook that times out
   lets the call through** (any other failure blocks it). Keep `timeoutSec` well above the hook's run time.
-- **MCP tool names in Copilot** are not documented; `mcp__*` patterns may not match them. Add Copilot's names to
-  `taintTools` and `riskyTools` in `copilot.json` if needed.
+- **MCP tool names in Copilot** are not documented. Unknown names are checked as `mcp__copilot__<name>`; set
+  `trustedTools` (for example `["mcp__copilot__mydocs-*"]`) for tools you trust.
+- Shapes come from each agent's docs; taintwall has not been run against every agent version. If a hook seems to do
+  nothing, run the agent once and check `taintwall hook <agent> --status` and the audit log in its state folder.
 - Everything in the Claude Code hook's [limits](claude-code-hook.md#limits) applies too.
