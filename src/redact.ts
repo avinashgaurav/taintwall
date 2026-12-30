@@ -291,7 +291,7 @@ const SHAPES: [string, RegExp][] = [
   ["an API key", once(KNOWN_KEYS)],
   ["a login token (JWT)", once(JWT)],
 ];
-// user:PASS@host where PASS is a real value, not a variable (${DB_PASS}, $TOKEN), a placeholder (<password>, ****) or a
+// scheme://user:PASS@host (a scheme of 2 to 21 characters) where PASS is a real value, not a variable (${DB_PASS}, $TOKEN), a placeholder (<password>, ****) or a
 // stock word (pass, password, secret). An empty user (redis://:pw@host) counts.
 const URL_PASSWORD = /\b[a-z][a-z0-9+.-]{1,20}:\/\/[^\s:/@]{0,100}:([^\s/@]{1,200})@[^\s/@]+/gi;
 const NOT_A_PASSWORD = /^(\$|%24|<|\{\{|\*+$|x+$|\.\.\.$|(pass(word)?|secret|changeme|pw|pwd|token|example)$)/i;

@@ -117,8 +117,9 @@ export interface CommandSecretUse {
 /** Longest command read in full; a longer one counts as using secrets (it cannot be checked). */
 const MAX_COMMAND = 1_000_000;
 const DUMP_ENV = [
-  /(^|[;&|(`]|\$\()\s*(env|printenv|set|export\s+-p|declare\s+-x|declare\s+-p)\s*($|[;&|)`>])/m,
-  /(^|[;&|(`]|\$\()\s*(env|printenv)\s+\|/m,
+  // An optional sudo or leading VAR=value assignments first: `sudo env`, `FOO=1 env`.
+  /(^|[;&|(`]|\$\()\s*(?:sudo\s+|[A-Za-z_][A-Za-z0-9_]{0,60}=[^\s;&|]{0,200}\s+){0,8}(env|printenv|set|export\s+-p|declare\s+-x|declare\s+-p)\s*($|[;&|)`>])/m,
+  /(^|[;&|(`]|\$\()\s*(?:sudo\s+|[A-Za-z_][A-Za-z0-9_]{0,60}=[^\s;&|]{0,200}\s+){0,8}(env|printenv)\s+\|/m,
   /\/proc\/(self|\d+|\$\$)\/environ\b/,
   /\b(Get-ChildItem|gci|dir|ls)\s+env:/i,
   /\[(System\.)?Environment\]::GetEnvironmentVariables\(/i,
@@ -143,7 +144,8 @@ export function commandSecretUse(command: unknown, o: SecretPathOptions = {}): C
   const files = new Set<string>();
   // Each simple command on its own: one that only names a file without reading it (ls .env, echo .env >> .gitignore,
   // git rm --cached .env, chmod 600 .env) is skipped.
-  for (const segment of text.split(/\|\||&&|[;|&\n]/)) {
+  // `$(...)` and backticks split too, so the command inside `echo $(cat .env)` is checked on its own.
+  for (const segment of text.split(/\|\||&&|[;|&\n`()]|\$\(/)) {
     if (NAMES_ONLY.test(segment)) continue;
     // ":" too, so `git show HEAD:.env` and `scp host:.env .` are seen.
     for (const raw of segment.split(/[\s"'`<>()=,:]+/)) {

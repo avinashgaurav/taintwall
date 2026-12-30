@@ -126,7 +126,7 @@ Separate from taint, and on from the first call of a session:
 - **Secret values:** values in the top-level `.env` files of the project folder, the working folder and the
   repository root, and environment variables whose names hold secrets (`*_TOKEN`, `*_KEY`, `*_PASS`, `*PASSWORD*`,
   `*SECRET*`, `DATABASE_URL`, ...; not `PUBLIC_KEY`, `*_KEY_ID`, `GIT_AUTHOR_*`). A `.env` value whose name does not say
-  it is a secret counts only if it looks random (16 or more characters, three kinds of character, no spaces), so
+  it is a secret counts only if it looks random (16 or more characters, three of lower case, upper case, digits and symbols, no spaces; a shorter password or a plain passphrase under such a name is not watched), so
   `AWS_REGION=us-east-1` and `APP_NAME=My App` are skipped. Values are read fresh on each call and kept in memory
   only. A value is found as written, base64 and base64url (also inside a longer run), URL-encoded, or hex. An input
   longer than 4,000,000 characters asks, since it cannot be checked.

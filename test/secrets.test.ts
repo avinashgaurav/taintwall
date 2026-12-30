@@ -136,3 +136,13 @@ describe("review fixes: fewer false alarms, fewer misses", () => {
     expect(findSecrets("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U", [], { shapes: "keys" }).what).toEqual([]);
   });
 });
+
+describe("recheck fixes", () => {
+  it("checks commands inside $(...) and backticks, and env dumps behind sudo or assignments", () => {
+    for (const c of ["echo $(cat .env)", "echo `cat .env`", 'echo "$(cat .env)"', "ls $(cat .env)", "printf '%s' \"$(cat ~/.ssh/id_rsa)\"", "echo foo | xargs cat .env"]) {
+      expect(commandSecretUse(c).files.length, c).toBe(1);
+    }
+    for (const c of ["sudo env", "FOO=1 env", "A=1 B=2 printenv | grep KEY"]) expect(commandSecretUse(c).dumpsEnv, c).toBe(true);
+    expect(commandSecretUse("FOO=1 npm test").dumpsEnv).toBe(false);
+  });
+});
