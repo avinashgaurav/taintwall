@@ -77,6 +77,31 @@ export function normalizePath(p: string, home = homedir()): string {
   return s.replace(/\\/g, "/");
 }
 
+const MAX_PATH = 4096;
+
+/** The path with shell wildcards removed: "*", "?" and bracket sets ("[ab]"). One pass, linear. */
+function stripGlob(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "*" || c === "?" || c === "]") continue;
+    if (c === "[") {
+      const end = s.indexOf("]", i + 1);
+      if (end > i) i = end;   // a set; a "[" with no "]" is dropped alone
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+/** Removes trailing "=" padding. A loop, not a regular expression. */
+function unpad(s: string): string {
+  let n = s.length;
+  while (n > 0 && s[n - 1] === "=") n--;
+  return s.slice(0, n);
+}
+
 const compiled = new Map<string, RegExp>();
 const re = (src: string): RegExp => { let r = compiled.get(src); if (!r) { r = new RegExp(src); compiled.set(src, r); } return r; };
 
@@ -85,7 +110,11 @@ const re = (src: string): RegExp => { let r = compiled.get(src); if (!r) { r = n
 export function isSecretPath(p: unknown, o: SecretPathOptions = {}): boolean {
   if (typeof p !== "string" || !p.trim()) return false;
   const s = normalizePath(p, o.home);
-  if (/[*?[\]]/.test(s) && isSecretPath(s.replace(/\[[^\]]*\]|[*?]/g, ""), o)) return true;
+  if (s.length > MAX_PATH) return false;
+  if (/[*?[\]]/.test(s)) {
+    const plain = stripGlob(s);   // has no wildcards left, so this recurses once at most
+    if (plain && isSecretPath(plain, o)) return true;
+  }
   if (o.allow?.some((r) => re(r).test(s))) return false;
   if (o.extra?.some((r) => re(r).test(s))) return true;
   const name = s.split("/").filter(Boolean).pop() ?? "";
@@ -250,11 +279,11 @@ export function encodings(v: string): string[] {
   const b = Buffer.from(v, "utf8");
   const b64 = b.toString("base64");
   const hex = b.toString("hex");
-  const forms = new Set([v, b64.replace(/=+$/, ""), b.toString("base64url").replace(/=+$/, ""), encodeURIComponent(v), encodeURIComponent(v).replace(/%20/g, "+"), hex, hex.toUpperCase()]);
+  const forms = new Set([v, unpad(b64), unpad(b.toString("base64url")), encodeURIComponent(v), encodeURIComponent(v).replace(/%20/g, "+"), hex, hex.toUpperCase()]);
   // The value may start anywhere inside a longer base64 run ("token=" + value): encode it after 1 and 2 leading
   // bytes, drop the first and last block (they mix with the neighbours), and look for the stable middle.
   for (const lead of [0, 1, 2]) {
-    const e = Buffer.concat([Buffer.alloc(lead), b]).toString("base64").replace(/=+$/, "");
+    const e = unpad(Buffer.concat([Buffer.alloc(lead), b]).toString("base64"));
     const core = e.slice(lead ? 4 : 0, -4);
     if (core.length >= 12) { forms.add(core); forms.add(core.replace(/\+/g, "-").replace(/\//g, "_")); }
   }

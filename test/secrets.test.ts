@@ -146,3 +146,14 @@ describe("recheck fixes", () => {
     expect(commandSecretUse("FOO=1 npm test").dumpsEnv).toBe(false);
   });
 });
+
+describe("hostile paths", () => {
+  it("stays fast and finite on bracket and padding runs", () => {
+    const t = Date.now();
+    expect(isSecretPath("[".repeat(4000))).toBe(false);
+    expect(isSecretPath("]".repeat(4000) + ".env")).toBe(true);
+    expect(isSecretPath("x".repeat(5000) + "/.env")).toBe(false);   // longer than any real path
+    expect(encodings("=".repeat(5000)).length).toBeGreaterThan(0);
+    expect(Date.now() - t).toBeLessThan(500);
+  });
+});
