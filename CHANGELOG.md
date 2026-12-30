@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **`taintwall check` reads GitHub Copilot CLI configs.** In a project it now reads `.github/mcp.json`, and in
+  `.mcp.json` and `.github/mcp.json` also Copilot's bare form (each top-level key a server). With `--user-configs` it
+  reads `~/.copilot/mcp-config.json`, or `$COPILOT_HOME/mcp-config.json`. Local servers not run through
+  `taintwall-mcp` are gaps and remote ones are remote gaps, as for the other clients. The taintwall-mcp detection
+  now also accepts `--preset <name>` (only built-in presets: `filesystem`, `github`, `slack`, `postgres`),
+  `--env-secret`, `--secret-store` and `--secret-dir` before `--`; before, a server guarded with a preset was
+  wrongly reported as a gap.
 - **MCP proxy: `--preset github`, `--preset slack`, `--preset postgres`.** Built-in tool levels for more servers, so
   their calls don't all wait for a person. `github` covers the official `github/github-mcp-server` (v2.4.2 default
   toolsets) and the archived `@modelcontextprotocol/server-github`: reads run and taint; opening, editing and

@@ -1,9 +1,10 @@
-// Reads MCP client configs (Claude Desktop, Claude Code, Cursor, VS Code, Gemini CLI, Codex) and says, for each
+// Reads MCP client configs (Claude Desktop, Claude Code, Cursor, VS Code, Gemini CLI, Codex, GitHub Copilot CLI) and says, for each
 // server, whether it runs through taintwall-mcp. Env values, headers and anything that could be a secret are never
 // put in the output: an argument is shown only when it passes a strict check, else it prints as [hidden].
 import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { redactText } from "../redact.js";
+import { PRESETS } from "../mcp/config.js";
 
 export type McpVerdict = "covered" | "gap" | "unverified-registry" | "unverified-binary" | "env-override";
 
@@ -153,6 +154,10 @@ const VERSION = /^@(latest|next|\d+(\.\d+){0,2}([-+][\w.]+)?|[\^~]\d+(\.\d+){0,2
 /** `name` or `name@<version>`, nothing else. */
 const isPkg = (tok: string, name: string) => tok === name || (tok.startsWith(`${name}@`) && VERSION.test(tok.slice(name.length)));
 
+/** Proxy options that take a value. `--preset` is checked on its own: only a preset the proxy knows. */
+const PROXY_VALUE_OPTS = new Set(["--config", "--dir", "--secret-dir", "--secret-store", "--env-secret"]);
+const knownPreset = (name: string | undefined) => name !== undefined && Object.prototype.hasOwnProperty.call(PRESETS, name);
+
 /** After the taintwall-mcp token: its own options, then `--` and a server command. */
 function proxyTail(rest: readonly string[]): boolean {
   const k = rest.indexOf("--");
@@ -161,8 +166,11 @@ function proxyTail(rest: readonly string[]): boolean {
   for (let j = 0; j < opts.length; j++) {
     const o = opts[j]!;
     if (o === "--quiet" || o === "-q") continue;
-    if (/^--(config|dir)=/.test(o)) continue;
-    if (o === "--config" || o === "--dir") { j++; continue; }
+    if (o === "--preset") { if (!knownPreset(opts[++j])) return false; continue; }
+    if (o.startsWith("--preset=")) { if (!knownPreset(o.slice(9))) return false; continue; }
+    const eq = o.indexOf("=");
+    if (eq > 0 && PROXY_VALUE_OPTS.has(o.slice(0, eq))) continue;
+    if (PROXY_VALUE_OPTS.has(o)) { if (++j >= opts.length) return false; continue; }
     return false;
   }
   return true;
@@ -284,13 +292,16 @@ function readServers(map: unknown, ctx: Ctx, anchor: number, scope: string | und
   }
 }
 
-export type ConfigFormat = "mcp-json" | "vscode-mcp" | "vscode-settings" | "claude-json" | "codex-toml";
+/** project-mcp: `.mcp.json` and `.github/mcp.json`. Claude Code and Copilot CLI use `mcpServers`; Copilot CLI also
+ *  takes a bare file where each top-level key is a server. */
+export type ConfigFormat = "mcp-json" | "project-mcp" | "vscode-mcp" | "vscode-settings" | "claude-json" | "codex-toml";
 
 /** The config format of a file in a project, by its name and folder. Undefined when it is not an MCP config. */
 export function configFormat(relPosix: string): ConfigFormat | undefined {
   const b = basename(relPosix);
   const parent = basename(dirname(relPosix));
-  if (b === ".mcp.json" || b === "claude_desktop_config.json") return "mcp-json";
+  if (b === ".mcp.json" || (b === "mcp.json" && parent === ".github")) return "project-mcp";
+  if (b === "claude_desktop_config.json") return "mcp-json";
   if (b === "mcp.json" && parent === ".cursor") return "mcp-json";
   if (b === "mcp.json" && parent === ".vscode") return "vscode-mcp";
   if (b === "settings.json" && parent === ".vscode") return "vscode-settings";
@@ -317,6 +328,9 @@ export function parseMcpConfig(rawIn: string, format: ConfigFormat, o: ParseOpti
   if (!json || typeof json !== "object" || Array.isArray(json)) return out;
   const anchorOf = (key: string) => { const k = raw.indexOf(`"${key}"`); return k < 0 ? 0 : k; };
   readServers(json.mcpServers, ctx, anchorOf("mcpServers"), undefined, out);
+  // Bare form: with no mcpServers key, every top-level object is a server. Ones with no command, url or type are
+  // skipped by entryToServer, so `$schema` or `inputs` are not read as servers.
+  if (format === "project-mcp" && !("mcpServers" in json)) readServers(json, ctx, 0, undefined, out);
   if (format === "vscode-mcp") readServers(json.servers, ctx, anchorOf("servers"), undefined, out);
   if (format === "vscode-settings") {
     const mcp = json.mcp as Record<string, unknown> | undefined;
@@ -409,7 +423,7 @@ function parseCodexToml(ctx: Ctx): McpServer[] {
 export interface UserConfig { path: string; format: ConfigFormat }
 
 /** Default places of user-level MCP configs, for --user-configs. */
-export function userConfigPaths(home: string, appData?: string): UserConfig[] {
+export function userConfigPaths(home: string, appData?: string, copilotHome?: string): UserConfig[] {
   const win = appData ?? join(home, "AppData", "Roaming");
   const mac = join(home, "Library", "Application Support");
   const lin = join(home, ".config");
@@ -420,6 +434,8 @@ export function userConfigPaths(home: string, appData?: string): UserConfig[] {
     { path: join(home, ".cursor", "mcp.json"), format: "mcp-json" },
     { path: join(home, ".gemini", "settings.json"), format: "mcp-json" },
     { path: join(home, ".codex", "config.toml"), format: "codex-toml" },
+    // GitHub Copilot CLI: $COPILOT_HOME replaces ~/.copilot as a whole.
+    { path: join(copilotHome ? resolve(home, copilotHome) : join(home, ".copilot"), "mcp-config.json"), format: "mcp-json" },
     ...[mac, win, lin].flatMap((b) => [
       { path: join(b, "Code", "User", "mcp.json"), format: "vscode-mcp" as const },
       { path: join(b, "Code", "User", "settings.json"), format: "vscode-settings" as const },

@@ -59,7 +59,8 @@ export interface CheckReport {
 }
 
 export interface CheckOptions {
-  /** Also read the user-level MCP configs (Claude Desktop, Claude Code, Cursor, VS Code, Gemini CLI, Codex). */
+  /** Also read the user-level MCP configs (Claude Desktop, Claude Code, Cursor, VS Code, Gemini CLI, Codex, GitHub
+   *  Copilot CLI). */
   userConfigs?: boolean;
   /** With userConfigs: report servers of every project in ~/.claude.json, not just the one checked. */
   allProjects?: boolean;
@@ -68,6 +69,8 @@ export interface CheckOptions {
   /** For tests: the home folder and %APPDATA% used to find user configs. */
   homeDir?: string;
   appData?: string;
+  /** For tests: GitHub Copilot CLI's config folder. Default $COPILOT_HOME, else ~/.copilot. */
+  copilotHome?: string;
   /** auto (default) uses the TypeScript compiler when taintwall can load it, else the regex reader. */
   engine?: "auto" | Engine;
   maxFiles?: number;
@@ -235,7 +238,7 @@ export async function runCheck(path: string, o: CheckOptions = {}): Promise<Chec
   const configFiles = walked.configs.map((c) => ({ ...c, shown: safeText(toPosix(relative(root, c.full)) || basename(c.full), 200) }));
   if (o.userConfigs) {
     const seen = new Set(configFiles.map((c) => c.full));
-    for (const uc of userConfigPaths(home, o.appData ?? process.env.APPDATA)) {
+    for (const uc of userConfigPaths(home, o.appData ?? process.env.APPDATA, o.copilotHome ?? process.env.COPILOT_HOME)) {
       if (seen.has(uc.path)) continue;
       let ust: Stats;
       try { ust = statSync(uc.path); } catch { continue; }
