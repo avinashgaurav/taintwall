@@ -18,7 +18,7 @@ import {
 } from "./secrets.js";
 import { redactText } from "../redact.js";
 import { McpProxy } from "./proxy.js";
-import { checkGithubToken, describeFinding, enterpriseHost, findGithubToken, holdWrites, isGithubServer, provenClean, type TokenCheckMode } from "./token-scope.js";
+import { checkGithubToken, checkSlackToken, cloudKeyNotes, describeFinding, describeSlack, enterpriseHost, findGithubToken, findToken, holdWrites, isGithubServer, isSlackServer, provenClean, slackProvenClean, SLACK_TOKEN_VARS, type TokenCheckMode } from "./token-scope.js";
 import { TELEGRAM_TOKEN_SECRET } from "./telegram.js";
 import { checkHeaderSet, checkRemoteUrl, fillHeaders, parseHeader, remoteFingerprint, type HeaderSpec, type ServerRequestKind } from "./remote.js";
 
@@ -236,22 +236,36 @@ async function main(argv: string[]): Promise<number> {
   }
   // Over-broad key check: a GitHub token that can delete repositories, manage organisations and the like. Only for
   // a GitHub server, so no token is sent anywhere for other servers; never for GitHub Enterprise Server.
+  const serverVars = serverEnvVars ?? process.env;   // what the server is given (all of it when no secrets are set)
+  const say = (warning: boolean, line: string) => (warning ? process.stderr.write(`[taintwall-mcp] ${redactText(line).text}\n`) : log(redactText(line).text));
+  const heldNote = tokenMode === "hold" ? " With --token-check hold, every tool that is not read-only waits for your OK." : "";
   if (tokenMode !== "off" && isGithubServer(p.preset, command, args)) {
-    const serverVars = serverEnvVars ?? process.env;   // what the server is given (all of it when no secrets are set)
+    // GitHub Enterprise Server: the token is checked against that server's own API, never api.github.com.
     const ghes = enterpriseHost(args, secretEnv, serverVars);
-    const found = ghes ? null : findGithubToken(secretEnv, serverVars);
-    const say = (warning: boolean, line: string) => (warning ? process.stderr.write(`[taintwall-mcp] ${redactText(line).text}\n`) : log(redactText(line).text));
-    if (ghes) say(tokenMode === "hold", `token check skipped: the server is set up for GitHub Enterprise Server (${ghes}).${tokenMode === "hold" ? " With --token-check hold, every tool that is not read-only waits for your OK." : ""}`);
-    else if (!found) say(tokenMode === "hold", `token check: no GitHub token found in the server's environment.${tokenMode === "hold" ? " With --token-check hold, every tool that is not read-only waits for your OK." : ""}`);
+    const found = findGithubToken(secretEnv, serverVars);
+    if (!found) say(tokenMode === "hold", `token check: no GitHub token found in the server's environment.${heldNote}`);
     let clean = false;
     if (found) {
-      const finding = await checkGithubToken(found.variable, found.token);
+      const finding = await checkGithubToken(found.variable, found.token, ghes ? { apiBase: `https://${ghes}/api/v3` } : {});
       const d = describeFinding(finding, tokenMode);
       for (const line of d.lines) say(d.warning, line);
       clean = provenClean(finding);
     }
     if (tokenMode === "hold" && !clean) config = holdWrites(config);
+  } else if (tokenMode !== "off" && isSlackServer(p.preset, command, args)) {
+    const found = findToken(SLACK_TOKEN_VARS, secretEnv, serverVars);
+    if (!found) say(tokenMode === "hold", `token check: no Slack token found in the server's environment.${heldNote}`);
+    let clean = false;
+    if (found) {
+      const finding = await checkSlackToken(found.variable, found.token);
+      const d = describeSlack(finding, tokenMode);
+      for (const line of d.lines) say(d.warning, line);
+      clean = slackProvenClean(finding);
+    }
+    if (tokenMode === "hold" && !clean) config = holdWrites(config);
   }
+  // Long-lived cloud keys the server is given: checked offline, for every server.
+  if (tokenMode !== "off") for (const line of cloudKeyNotes(secretEnv, serverVars)) say(false, line);
   const tg = await telegramSetup(p, config, log);
   if (typeof tg === "number") return tg;
   const telegram = tg;
@@ -335,6 +349,22 @@ async function remoteMain(p: Parsed, config: ProxyConfig, dir: string, log: (m: 
       return 1;
     }
     if (names.length) log(`sending ${names.length} secret(s) in headers to ${url.origin} only`);
+  }
+  // GitHub's remote MCP server (api.githubcopilot.com): check the token sent in Authorization, against api.github.com.
+  const tokenMode = (p.tokenCheck ?? "warn") as TokenCheckMode;
+  if (tokenMode !== "off" && /(^|\.)githubcopilot\.com$/.test(url.hostname)) {
+    const auth = Object.entries(headers ?? {}).find(([k]) => k.toLowerCase() === "authorization")?.[1];
+    const token = auth?.match(/^(?:Bearer|token)\s+(\S+)$/i)?.[1];
+    let clean = false;
+    if (token) {
+      const finding = await checkGithubToken("the Authorization header", token);
+      const d = describeFinding(finding, tokenMode);
+      for (const line of d.lines) (d.warning ? process.stderr.write(`[taintwall-mcp] ${redactText(line).text}\n`) : log(redactText(line).text));
+      clean = provenClean(finding);
+    } else {
+      log("token check: no GitHub token in an Authorization header for the remote server.");
+    }
+    if (tokenMode === "hold" && !clean) config = holdWrites(config);
   }
   const tg = await telegramSetup(p, config, log);
   if (typeof tg === "number") return tg;

@@ -468,7 +468,7 @@ accounts with access to your profile folder may read the files. The encryption s
   it with a key from the Keychain would mean a second macOS dialog on every start, so it is not done; it is the same
   threat as that program reading the Keychain.
 
-## Over-broad GitHub tokens
+## Over-broad tokens and keys
 
 An agent rarely needs a token that can delete repositories or manage your organisation, but many GitHub tokens can.
 For a GitHub server (`--preset github`, the `github-mcp-server` program or image, or the
@@ -496,8 +496,22 @@ it, though it reaches every repository you can. Classic (`ghp_`) and OAuth (`gho
 tokens list their scopes. A fine-grained token (`github_pat_...`) or GitHub App token reports none, so it is noted,
 not flagged: check its permissions at github.com/settings/tokens. If GitHub answers with an error or does not answer
 in 5 seconds, the server starts and the log says the check could not be made. A server set up for GitHub Enterprise
-Server (`GITHUB_HOST`, `--gh-host`) is skipped, so its token never goes to github.com. Remote servers (`--remote`)
-are not checked yet.
+Server (`GITHUB_HOST`, `--gh-host`) is checked against that server's own API (`https://<host>/api/v3`), so its token
+never goes to github.com. GitHub's remote MCP server (`--remote https://api.githubcopilot.com/mcp/`) is checked too,
+with the token from its `Authorization` header.
+
+**Slack.** For a Slack server (`--preset slack`, `@modelcontextprotocol/server-slack`, `@zencoderai/slack-mcp-server`
+or `slack-mcp-server`), the token in `SLACK_BOT_TOKEN`, `SLACK_USER_TOKEN` or `SLACK_TOKEN` is checked with one
+`POST https://slack.com/api/auth.test` (Slack lists the scopes in a header). Flagged: `admin` and `admin.*`,
+`channels:manage`, `groups:write`, `users:write`, `users.profile:write`, `usergroups:write`, `chat:write.customize`
+(posting as any name and picture), `files:write` and `team:write`. Reading channels and `chat:write` are not flagged:
+that is what a Slack agent is for. `--token-check` works the same way as for GitHub.
+
+**Cloud keys (offline, every server).** A server given a long-lived AWS access key (`AWS_ACCESS_KEY_ID` starting with
+`AKIA`), a Google service account key file (`GOOGLE_APPLICATION_CREDENTIALS`) or an Azure client secret
+(`AZURE_CLIENT_SECRET`) gets a note in the log, with the safer option. Nothing is sent anywhere for this, and it does
+not change what runs. Note that a server started without secrets gets your whole environment, so keys in your shell
+reach it too.
 
 The fix is a narrower token: a fine-grained token limited to the repositories the agent works on, with only the
 permissions its tools need.

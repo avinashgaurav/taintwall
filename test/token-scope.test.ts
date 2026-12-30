@@ -82,3 +82,45 @@ describe("token scope check", () => {
     expect((relaxed.policy as { defaultLevel?: string }).defaultLevel).toBe("critical");
   });
 });
+
+describe("Slack, GitHub Enterprise and cloud keys", () => {
+  it("reads a Slack token's scopes from auth.test and flags admin and impersonation scopes", async () => {
+    const { checkSlackToken, describeSlack, slackProvenClean } = await import("../src/mcp/token-scope.js");
+    const f = (async (url: string) => { expect(url).toBe("https://slack.com/api/auth.test"); return new Response('{"ok":true}', { status: 200, headers: { "x-oauth-scopes": "channels:read,chat:write,chat:write.customize,admin.users:write" } }); }) as unknown as typeof fetch;
+    const r = await checkSlackToken("SLACK_BOT_TOKEN", "xoxb-" + "1".repeat(30), { fetch: f });
+    expect(r.kind).toBe("bot");
+    expect(r.risky.map((x) => x.scope)).toEqual(["chat:write.customize", "admin.users:write"]);
+    expect(describeSlack(r, "warn").lines[0]).toMatch(/post as any name and picture/);
+    expect(slackProvenClean(r)).toBe(false);
+    const bad = (async () => new Response('{"ok":false,"error":"invalid_auth"}', { status: 200 })) as unknown as typeof fetch;
+    expect((await checkSlackToken("SLACK_BOT_TOKEN", "xoxb-x", { fetch: bad })).error).toMatch(/did not accept/);
+  });
+
+  it("knows Slack servers", async () => {
+    const { isSlackServer } = await import("../src/mcp/token-scope.js");
+    expect(isSlackServer("slack", "npx", [])).toBe(true);
+    expect(isSlackServer(undefined, "npx", ["-y", "@modelcontextprotocol/server-slack"])).toBe(true);
+    expect(isSlackServer(undefined, "npx", ["-y", "server-filesystem", "/Users/me/slack-notes"])).toBe(false);
+  });
+
+  it("checks a GitHub Enterprise token against that server's own API", async () => {
+    let seen = "";
+    const f = (async (url: string) => { seen = url; return new Response("{}", { status: 200, headers: { "x-oauth-scopes": "repo" } }); }) as unknown as typeof fetch;
+    await checkGithubToken("GITHUB_TOKEN", CLASSIC, { fetch: f, apiBase: "https://ghe.corp.example/api/v3" });
+    expect(seen).toBe("https://ghe.corp.example/api/v3/user");
+  });
+
+  it("notes long-lived cloud keys offline", async () => {
+    const { cloudKeyNotes } = await import("../src/mcp/token-scope.js");
+    const { mkdtempSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const d = mkdtempSync(join(tmpdir(), "tw-cloud-"));
+    writeFileSync(join(d, "sa.json"), '{"type":"service_account"}');
+    const notes = cloudKeyNotes(new Map([["AWS_ACCESS_KEY_ID", "AKIA" + "A".repeat(16)]]), { GOOGLE_APPLICATION_CREDENTIALS: join(d, "sa.json"), AZURE_CLIENT_SECRET: "x" });
+    expect(notes.join(" ")).toMatch(/long-lived AWS access key/);
+    expect(notes.join(" ")).toMatch(/service account key file/);
+    expect(notes.join(" ")).toMatch(/Azure client secret/);
+    expect(cloudKeyNotes({ AWS_ACCESS_KEY_ID: "ASIA" + "A".repeat(16) })).toEqual([]);   // temporary keys are fine
+  });
+});

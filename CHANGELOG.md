@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Token check for Slack, GitHub Enterprise, GitHub's remote server and cloud keys.** `taintwall-mcp` now checks a
+  Slack server's token (one `auth.test` call to Slack) and flags admin, impersonation and workspace-changing scopes;
+  checks GitHub Enterprise Server tokens against that server's own API; checks the token sent to GitHub's remote MCP
+  server (`--remote` to api.githubcopilot.com); and notes, offline, long-lived AWS, Google and Azure keys given to any
+  server. `--token-check warn|hold|off` covers them all.
 - **`taintwall init claude-code | codex | copilot`.** Prints the hook settings for that agent with the right command for
   this machine (`taintwall` when installed, else a pinned npx), the file to paste them into (`--project` for a
   repository), and whether that file already runs taintwall. It reads the file but never writes it. `--json` prints

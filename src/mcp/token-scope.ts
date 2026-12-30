@@ -5,6 +5,7 @@
 // token tells us. The token goes only to GitHub, which the server will send it to anyway. A fine-grained token
 // (github_pat_...) reports no scopes; its permissions are set per repository when it is made, so it is noted, not
 // flagged. No other service is contacted.
+import { readFileSync } from "node:fs";
 import type { ProxyConfig } from "./config.js";
 
 /** Environment variable names that hold a GitHub token for an MCP server. */
@@ -109,9 +110,14 @@ export async function checkGithubToken(variable: string, token: string, o: Check
 
 /** The first GitHub token among the given environments, and the variable it is in. */
 export function findGithubToken(...envs: (Map<string, string> | NodeJS.ProcessEnv | undefined)[]): { variable: string; token: string } | null {
+  return findToken(GITHUB_TOKEN_VARS, ...envs);
+}
+
+/** The first token in one of `names` among the given environments. */
+export function findToken(names: readonly string[], ...envs: (Map<string, string> | NodeJS.ProcessEnv | undefined)[]): { variable: string; token: string } | null {
   for (const env of envs) {
     if (!env) continue;
-    for (const name of GITHUB_TOKEN_VARS) {
+    for (const name of names) {
       const v = env instanceof Map ? env.get(name) : env[name];
       if (typeof v === "string" && v.trim().length >= 20) return { variable: name, token: v.trim() };
     }
@@ -164,4 +170,89 @@ export function holdWrites(config: ProxyConfig): ProxyConfig {
   const policy = { ...(config.policy ?? {}), tools } as NonNullable<ProxyConfig["policy"]>;
   if (policy.defaultLevel !== undefined && policy.defaultLevel !== "critical") (policy as { defaultLevel?: string }).defaultLevel = "critical";
   return { ...config, policy };
+}
+
+// ---------- Slack ----------
+
+/** Environment variable names that hold a Slack token for an MCP server. */
+export const SLACK_TOKEN_VARS = ["SLACK_BOT_TOKEN", "SLACK_USER_TOKEN", "SLACK_TOKEN", "SLACK_MCP_XOXP_TOKEN", "SLACK_MCP_XOXB_TOKEN"];
+
+/** Slack scopes an agent rarely needs, with what they allow. Reading and posting in channels (channels:read,
+ *  chat:write, ...) are not listed: that is what a Slack agent is for. */
+export const RISKY_SLACK_SCOPES: Record<string, string> = {
+  admin: "administer your Slack workspace",
+  "channels:manage": "create, archive and rename public channels",
+  "groups:write": "manage private channels",
+  "users:write": "change people's presence",
+  "users.profile:write": "edit people's profiles",
+  "usergroups:write": "change user groups",
+  "chat:write.customize": "post as any name and picture (impersonation)",
+  "files:write": "upload files to channels",
+  "team:write": "change the workspace's name and settings",
+};
+
+export interface SlackFinding { variable: string; kind: "bot" | "user" | "other"; scopes: string[]; risky: { scope: string; allows: string }[]; error?: string; scopesListed?: boolean }
+
+/** Asks Slack which scopes a token has (auth.test lists them in the x-oauth-scopes header). Never throws. */
+export async function checkSlackToken(variable: string, token: string, o: CheckOptions = {}): Promise<SlackFinding> {
+  const kind = /^xoxb-/.test(token) ? "bot" : /^xoxp-/.test(token) ? "user" : "other";
+  const base: SlackFinding = { variable, kind, scopes: [], risky: [] };
+  const f = o.fetch ?? fetch;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), o.timeoutMs ?? 5000);
+  try {
+    const r = await f(o.apiBase ?? "https://slack.com/api/auth.test", {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "user-agent": "taintwall-token-check" }, signal: ctrl.signal, redirect: "error",
+    });
+    const header = r.headers.get("x-oauth-scopes");
+    let ok = false;
+    try { ok = ((await r.json()) as { ok?: boolean }).ok === true; } catch { /* not JSON */ }
+    if (!r.ok || !ok) return { ...base, error: `Slack did not accept the token (HTTP ${r.status})` };
+    if (header === null) return { ...base, error: "Slack did not list this token's scopes" };
+    const scopes = header.split(",").map((s) => s.trim()).filter(Boolean);
+    return { ...base, scopes, scopesListed: true, risky: scopes.filter((s) => RISKY_SLACK_SCOPES[s] || /^admin\./.test(s)).map((s) => ({ scope: s, allows: RISKY_SLACK_SCOPES[s] ?? "use a Slack admin API" })) };
+  } catch (e) {
+    return { ...base, error: ctrl.signal.aborted ? "Slack did not answer in time" : `could not reach Slack (${String((e as Error)?.message ?? e).slice(0, 120)})` };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** A Slack MCP server: the slack preset or a known Slack server package. */
+export function isSlackServer(preset: string | undefined, command: string, args: readonly string[]): boolean {
+  if (preset === "slack") return true;
+  const base = command.split(/[\\/]/).pop()!.toLowerCase();
+  if (/^slack-mcp-server(\.exe)?$/.test(base)) return true;
+  return args.some((a) => /^@modelcontextprotocol\/server-slack(@[^/]*)?$|^@zencoderai\/slack-mcp-server(@[^/]*)?$|^slack-mcp-server(@[^/]*)?$|korotovsky\/slack-mcp-server/.test(a));
+}
+
+export function describeSlack(f: SlackFinding, mode: TokenCheckMode): { warning: boolean; lines: string[] } {
+  const held = mode === "hold" ? " With --token-check hold, every tool that is not read-only waits for your OK anyway." : "";
+  if (f.error) return { warning: mode === "hold", lines: [`could not check the Slack token in ${f.variable}: ${f.error}.${held}`] };
+  if (!f.risky.length) return { warning: false, lines: [`the Slack token in ${f.variable} has no high-risk scopes.`] };
+  return { warning: true, lines: [
+    `the Slack token in ${f.variable} can do more than an agent needs. It can: ${f.risky.map((r) => `${r.allows} (${r.scope})`).join("; ")}.`,
+    mode === "hold" ? "Because of that, every tool that writes or sends now waits for your OK (--token-check hold)." : "Remove those scopes from the Slack app at api.slack.com/apps, or run with --token-check hold.",
+  ] };
+}
+
+export const slackProvenClean = (f: SlackFinding): boolean => !f.error && f.scopesListed === true && f.risky.length === 0;
+
+// ---------- cloud keys (offline) ----------
+
+/** Notes about long-lived cloud keys a server is given. Offline: nothing is sent anywhere. */
+export function cloudKeyNotes(...envs: (Map<string, string> | NodeJS.ProcessEnv | undefined)[]): string[] {
+  const get = (k: string) => { for (const e of envs) { const v = e instanceof Map ? e.get(k) : e?.[k]; if (typeof v === "string" && v) return v; } return undefined; };
+  const out: string[] = [];
+  const aws = get("AWS_ACCESS_KEY_ID");
+  if (aws && /^AKIA/.test(aws)) out.push("the server is given a long-lived AWS access key (AKIA...). Prefer short-lived role credentials (aws sso login, or a role with only the permissions it needs).");
+  const gcp = get("GOOGLE_APPLICATION_CREDENTIALS");
+  if (gcp) {
+    try {
+      const j = JSON.parse(readFileSync(gcp, "utf8")) as { type?: string };
+      if (j.type === "service_account") out.push("the server is given a Google service account key file, which never expires. Prefer workload identity or gcloud user credentials, and give the account only the roles it needs.");
+    } catch { /* not readable here */ }
+  }
+  if (get("AZURE_CLIENT_SECRET")) out.push("the server is given an Azure client secret. Prefer a managed identity or a certificate, and give the app only the roles it needs.");
+  return out;
 }
