@@ -16,12 +16,15 @@
 - **Claude Code hook.** `taintwall hook claude-code` guards Claude Code's own tools, which the MCP proxy does not
   see. Added by hand as both a PostToolUse and a PreToolUse hook in settings.json (the docs give the snippet;
   taintwall never writes it). After a tool that brings in outside text (`WebFetch`, `WebSearch` and MCP tools by
-  default) the session is tainted, with an injection score. After that, risky tools (`Bash`, `PowerShell`,
+  default, plus Bash commands that read the network such as `curl`, `gh issue view` and `git pull`, configurable,
+  and failed calls through PostToolUseFailure) the session is tainted, with an injection score. After that, risky tools (`Bash`, `PowerShell`,
   `Monitor`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit` by default) get `ask`, so the person sees Claude Code's
-  permission prompt with the source and score; a `WebFetch` with data in its query string asks too. Before taint it
+  permission prompt with the source tool and score (URLs, commands and paths stay in the audit log, since Claude can
+  read the reason in `-p` runs); a `WebFetch` with data in its query string asks too, naming the host. Before taint it
   prints nothing. It never answers `allow`; it answers `deny` only for configured hard blocks. One record per
   session in `~/.taintwall/claude-code/` (atomic writes, file lock); damaged or unreadable records, unreadable hook
-  input and a bad config all count as tainted. Reasons are redacted; every taint, prompt, block and clear goes to a
+  input and a bad config all count as tainted; if a record cannot be written, a marker makes every session tainted
+  until `--clear-all`. Reasons are redacted; every taint, prompt, block and clear goes to a
   hash-chained audit log. `--status` lists tainted sessions and `--clear <session>` resets one. Optional config in
   `~/.taintwall/claude-code.json`. See docs/claude-code-hook.md.
 

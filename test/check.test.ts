@@ -602,7 +602,7 @@ describe("the built bin", () => {
   it("runs the Claude Code hook over stdin: nothing before taint, ask after WebFetch", () => {
     const dir = mkdtempSync(join(tmpdir(), "taintwall-cc-bin-"));
     try {
-      const run = (input: object) => spawnSync(process.execPath, [BIN, "hook", "claude-code", "--dir", dir], { encoding: "utf8", input: JSON.stringify(input), env: { ...process.env, TAINTWALL_DIR: "" } });
+      const run = (input: object) => spawnSync(process.execPath, [BIN, "hook", "claude-code", "--dir", dir], { encoding: "utf8", input: JSON.stringify(input), env: { ...process.env, TAINTWALL_DIR: "", TAINTWALL_CC_FALLBACK_DIR: join(dir, "fallback") } });
       const common = { session_id: "bin-1", cwd: dir, transcript_path: join(dir, "t.jsonl"), permission_mode: "default" };
       const before = run({ ...common, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "ls" } });
       expect(before.status).toBe(0);
