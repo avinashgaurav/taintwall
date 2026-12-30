@@ -29,6 +29,8 @@ On [AgentDojo](https://github.com/avinashgaurav/taintwall#benchmark), an agent s
 
 Plain TypeScript, MIT, one runtime dependency (`undici`, for safe fetch). Works with Vercel AI SDK, Claude, Gemini, OpenAI, LangChain.js and LangGraph, AWS Strands, Firebase Genkit and Google ADK.
 
+<img alt="taintwall's Claude Code hook asking before Claude reads .env, before a secret is sent out with curl, and before rm -rf after reading a web page with hidden instructions" src="https://raw.githubusercontent.com/avinashgaurav/taintwall/main/docs/assets/secret-guard-demo.gif" width="720">
+
 **What's in the name:** in security, data from an untrusted source is called *tainted*, and tracking where it flows is *taint tracking*. taintwall marks a run as tainted the moment it reads outside text, then puts a wall between that run and any risky action until a person says yes.
 
 ## What's in it
@@ -118,6 +120,7 @@ A tool that isn't in your policy is treated as **critical**. You can change that
 | [MCP proxy](https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md) | `taintwall-mcp`: guard any stdio MCP server, or a remote one over Streamable HTTP, from Claude Desktop, Claude Code or Cursor, with approvals in a terminal or in the client |
 | [Claude Code hook](https://github.com/avinashgaurav/taintwall/blob/main/docs/claude-code-hook.md) | `taintwall hook claude-code`: after Claude Code reads outside text, its own Bash, Write and Edit calls get a permission prompt; its secret guard asks before Claude reads `.env` and keys or sends a secret out |
 | [Codex CLI and Copilot CLI hooks](https://github.com/avinashgaurav/taintwall/blob/main/docs/agent-hooks.md) | `taintwall hook codex` and `taintwall hook copilot`: the same taint and secret guard for OpenAI Codex CLI and GitHub Copilot CLI |
+| [Audit export](https://github.com/avinashgaurav/taintwall/blob/main/docs/audit-export.md) | `taintwall audit export`: one Markdown, CSV or JSON file of what the agents did, with each log's tamper check |
 | [Egress guard](https://github.com/avinashgaurav/taintwall/blob/main/docs/egress-guard.md) | Opt in: checks fetch, http/https and TCP connections made in this Node process, tied to taint |
 | [taintwall check](https://github.com/avinashgaurav/taintwall/blob/main/docs/check.md) | Find tools and MCP servers in a project that do not go through taintwall |
 | [Running in production](https://github.com/avinashgaurav/taintwall/blob/main/docs/production.md) | Postgres store, kill switch, tamper-evident audit log, field encryption, device keys |

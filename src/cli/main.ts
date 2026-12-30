@@ -13,6 +13,7 @@ export const HELP = `taintwall: tools for the taintwall agent-safety library.
   taintwall check [path] [--json] [--user-configs] [--all-projects] [--lenient]
   taintwall hook claude-code [--config file] [--dir folder] [--status] [--clear <session>]
   taintwall init claude-code | codex | copilot [--project] [--json]
+  taintwall audit export [--format md|csv|json] [--out file] [--since date]
   taintwall --version
 
 init prints the hook settings for an agent on this machine and the file to paste them into (it never writes it).
@@ -54,6 +55,10 @@ export async function runCli(argv: string[], io: Io, extra: Pick<CheckOptions, "
     try { io.out((JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version); }
     catch { io.out("unknown"); }
     return 0;
+  }
+  if (sub === "audit") {
+    const { runAudit } = await import("./audit-export.js");
+    return runAudit(rest, io, extra.env ?? process.env);
   }
   if (sub === "init") {
     const { runInit } = await import("./init.js");
