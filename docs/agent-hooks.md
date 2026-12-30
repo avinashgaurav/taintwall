@@ -105,7 +105,7 @@ camelCase payload does not say which event it is, so each entry passes `--event`
 ```
 
 **Copilot skips repository hooks in a folder you have not trusted.** Found by running Copilot CLI 1.0.129 for real:
-`.github/hooks/` is skipped, with a warning, until the folder is in `trustedFolders` in `~/.copilot/config.json`
+`.github/hooks/` is skipped, with a warning, until the folder is in `trustedFolders` in `~/.copilot/config.json`.
 `~/.copilot/hooks/` works in every folder, with no trust step. To check it works: ask Copilot
 to run `wc -c .env` in a folder with a `.env`; it should ask (in `copilot -p` it refuses with taintwall's reason, as seen
 in testing; per Copilot's docs, autopilot does the same). If it prints the number, the hook did not run.
