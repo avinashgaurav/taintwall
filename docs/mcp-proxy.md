@@ -186,7 +186,8 @@ Unknown settings are an error, so a typo never turns a rule off silently.
 ## Presets
 
 A preset is a built-in tool list for a well-known server. Use it when you can't ship a config file, for example in a
-shared template: `--preset filesystem`. An unknown name is refused, and the message lists the presets.
+shared template: `--preset filesystem`. The presets are `filesystem`, `github`, `slack` and `postgres`. An unknown
+name is refused, and the message lists the presets. In every preset, a tool it doesn't list waits for a person.
 
 You can use `--preset` and `--config` together. A tool listed in the config replaces the preset's settings for that
 tool, whole. Everything else in the config (budget, paths, `defaultLevel`) applies as usual.
@@ -239,6 +240,82 @@ in a config (see [path rules](path-rules.md)). Set `root` to the folder you gave
 
 Use it with the preset: `taintwall-mcp --preset filesystem --config /Users/me/taintwall.mcp.json -- ...`. Calls to a
 denied path are blocked. The path arguments are also shown first on approval cards.
+
+**`github`**, for the official [`github/github-mcp-server`](https://github.com/github/github-mcp-server) (tool names
+checked against v2.4.2, its default toolsets: context, repos, issues, pull_requests, users) and the archived
+[`@modelcontextprotocol/server-github`](https://www.npmjs.com/package/@modelcontextprotocol/server-github) 2025.4.8.
+Tools from other toolsets (actions, gists, notifications, projects and so on) are not listed, so they wait for a person.
+The commands save the token, allow the server command to get it, then run the server behind the proxy:
+
+```bash
+npx -y taintwall-mcp secret set github
+npx -y taintwall-mcp secret allow github -- docker run -i --rm -e GITHUB_PERSONAL_ACCESS_TOKEN ghcr.io/github/github-mcp-server
+npx -y taintwall-mcp --preset github --env-secret GITHUB_PERSONAL_ACCESS_TOKEN=github -- \
+  docker run -i --rm -e GITHUB_PERSONAL_ACCESS_TOKEN ghcr.io/github/github-mcp-server
+```
+
+| Tool | Level | Taints |
+| --- | --- | --- |
+| `get_me` | read | no |
+| `get_file_contents`, `get_commit`, `get_file_blame`, `get_latest_release`, `get_release_by_tag`, `get_tag`, `list_branches`, `list_commits`, `list_releases`, `list_repository_collaborators`, `list_tags`, `search_code`, `search_commits`, `search_repositories` | read | yes |
+| `issue_read`, `list_issues`, `search_issues`, `get_label`, `list_issue_fields`, `list_issue_types`, `get_issue` (archived server) | read | yes |
+| `pull_request_read`, `list_pull_requests`, `search_pull_requests`; archived server: `get_pull_request`, `get_pull_request_files`, `get_pull_request_status`, `get_pull_request_comments`, `get_pull_request_reviews` | read | yes |
+| `get_teams`, `get_team_members`, `search_users`, `ui_get` | read | yes |
+| `create_branch`, `fork_repository`, `create_repository` | write | no |
+| `issue_write`, `sub_issue_write`, `update_issue_status`, `add_issue_comment`, `update_issue_comment`; archived server: `create_issue`, `update_issue` | write | no |
+| `create_pull_request`, `update_pull_request`, `update_pull_request_branch`, `add_comment_to_pending_review`, `add_reply_to_pull_request_comment` | write | no |
+| `pull_request_review_write`, `create_pull_request_review` (archived server) | write; critical when `event` is `APPROVE` | no |
+| `create_or_update_file`, `push_files`, `delete_file`, `merge_pull_request`, `delete_repository` | critical | no |
+
+Reads run and taint: issues, pull requests, comments, code and commit messages are written by other people. Once the
+session has read any of them, opening an issue or pull request, commenting and branching wait for a person, because
+a comment or a new repository can carry private text out. Pushing or changing files, merging, deleting and approving
+a pull request always wait: they change what ships and what CI runs.
+
+**`slack`**, for the archived [`@modelcontextprotocol/server-slack`](https://www.npmjs.com/package/@modelcontextprotocol/server-slack)
+2025.4.25 and its maintained fork [`@zencoderai/slack-mcp-server`](https://www.npmjs.com/package/@zencoderai/slack-mcp-server)
+0.0.1, which have the same eight tools. The server also needs `SLACK_TEAM_ID` in the AI app's environment; `--env`
+on `secret allow` lets it through. The commands below save and allow the key first (see
+[Keep keys out of the AI app](#keep-keys-out-of-the-ai-app)).
+
+```bash
+npx -y taintwall-mcp secret set slack
+npx -y taintwall-mcp secret allow slack --env SLACK_TEAM_ID -- npx -y @zencoderai/slack-mcp-server
+npx -y taintwall-mcp --preset slack --env-secret SLACK_BOT_TOKEN=slack -- \
+  npx -y @zencoderai/slack-mcp-server
+```
+
+| Tool | Level | Taints |
+| --- | --- | --- |
+| `slack_list_channels`, `slack_get_channel_history`, `slack_get_thread_replies`, `slack_get_users`, `slack_get_user_profile` | read | yes |
+| `slack_add_reaction` | write | no |
+| `slack_post_message`, `slack_reply_to_thread` | critical | no |
+
+Reading channels, messages and profiles runs and taints. Posting a message or a reply always waits for a person. A
+reaction runs until the session is tainted, then waits: others see it, so it can signal.
+
+**`postgres`**, for the archived [`@modelcontextprotocol/server-postgres`](https://www.npmjs.com/package/@modelcontextprotocol/server-postgres)
+0.6.2, whose one tool is `query` (argument `sql`).
+
+```bash
+npx -y taintwall-mcp --preset postgres -- npx -y @modelcontextprotocol/server-postgres postgresql://readonly@localhost/mydb
+```
+
+| Tool | Level | Taints |
+| --- | --- | --- |
+| `query`, one statement starting with `SELECT`, `WITH`, `EXPLAIN`, `SHOW`, `TABLE` or `VALUES` | read | yes |
+| `query`, anything else | critical | yes |
+
+The server wraps each query in a read-only transaction, but it sends the text as is, so `COMMIT; DROP TABLE ...` ends
+that transaction and writes ([Datadog Security Labs](https://securitylabs.datadoghq.com/articles/mcp-vulnerability-case-study-SQL-injection-in-the-postgresql-mcp-server/);
+the archived package is not fixed). So the preset lets `query` run freely only for a single read statement: a `;`
+anywhere but at the end, a leading comment, any other first word, or a call to a function that acts outside the
+transaction (`dblink*`, `lo_import`, `lo_export`, `pg_read_file`, `pg_terminate_backend`, `set_config` and a few more)
+waits for a person. This check is a backstop and fails closed rather than parse SQL. The real fix is to connect as a
+database role that can only read. Rows can hold text other people wrote, so results taint.
+
+There is no email preset yet: the most used stdio Gmail server (`@gongrzhe/server-gmail-autoauth-mcp`) is archived,
+and no other stdio email server is widely used. Write a config for yours.
 
 ## Keep keys out of the AI app
 

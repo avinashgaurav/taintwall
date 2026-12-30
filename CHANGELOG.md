@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **MCP proxy: `--preset github`, `--preset slack`, `--preset postgres`.** Built-in tool levels for more servers, so
+  their calls don't all wait for a person. `github` covers the official `github/github-mcp-server` (v2.4.2 default
+  toolsets) and the archived `@modelcontextprotocol/server-github`: reads run and taint; opening, editing and
+  commenting run until the session is tainted; `push_files`, `create_or_update_file`, `delete_file`,
+  `merge_pull_request`, `delete_repository` and approving a pull request always ask. `slack` covers
+  `@modelcontextprotocol/server-slack` and `@zencoderai/slack-mcp-server`: reads run and taint, posting always asks.
+  `postgres` covers `@modelcontextprotocol/server-postgres`: `query` runs freely only for one read statement, since
+  the server's read-only transaction can be ended with `COMMIT;`; anything else always asks. Tools a preset doesn't
+  list still wait for a person. `--preset filesystem` is unchanged. No email preset: no widely used, maintained stdio
+  email server. See docs/mcp-proxy.md.
+
 - **Gemini CLI extension.** The repository is now a Gemini CLI extension:
   `gemini extensions install https://github.com/avinashgaurav/taintwall`. It adds one MCP server,
   `filesystem-guarded` (the filesystem server for the workspace behind `taintwall-mcp --preset filesystem`), a
