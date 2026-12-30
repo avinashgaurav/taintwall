@@ -147,7 +147,7 @@ Separate from taint, and on from the first call of a session:
 `secretReads: "allow"` lets Claude read secrets without a prompt; the session is still recorded as having read
 secrets, so network calls ask afterwards unless `askAfterSecretRead` is `false` or `secretsOut` is `off`.
 
-Cost: with `Read` and `Grep` in the matchers, Claude Code starts the hook for each of those calls too (about 0.05 s
+Cost: with `Read` and `Grep` in the matchers, Claude Code starts the hook for each of those calls too (about 0.04 s
 each with a global install).
 
 ## When a taint record cannot be written

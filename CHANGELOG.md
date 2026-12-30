@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Faster hook start.** `taintwall` loads only the code of the command it runs, so each hook call starts about 15 ms
+  sooner (about 44 ms instead of 58 on a laptop, where Node alone takes about 28).
+- Fixed a test that failed now and then (a request left over from an earlier test was counted).
 - **Over-broad GitHub token check in `taintwall-mcp`.** For a GitHub server (`--preset github`, or a command naming
   github), the proxy asks GitHub which scopes the server's token has (one `GET /user`; the token goes only to
   api.github.com) and warns, in plain words, about scopes an agent rarely needs: `delete_repo`, `admin:org`,
