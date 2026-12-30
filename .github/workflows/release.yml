@@ -89,14 +89,14 @@ jobs:
           if [ -n "$(npm view "taintwall@$VERSION" version 2>/dev/null)" ]; then
             echo "taintwall@$VERSION is already on npm; skipping."
           else
-            npm publish "pkgs/taintwall-$VERSION.tgz" --provenance --access public --ignore-scripts --tag "$NPM_TAG"
+            npm publish "./pkgs/taintwall-$VERSION.tgz" --provenance --access public --ignore-scripts --tag "$NPM_TAG"
           fi
       - name: Publish taintwall-mcp
         run: |
           if [ -n "$(npm view "taintwall-mcp@$VERSION" version 2>/dev/null)" ]; then
             echo "taintwall-mcp@$VERSION is already on npm; skipping."
           else
-            npm publish "pkgs/taintwall-mcp-$VERSION.tgz" --provenance --access public --ignore-scripts --tag "$NPM_TAG"
+            npm publish "./pkgs/taintwall-mcp-$VERSION.tgz" --provenance --access public --ignore-scripts --tag "$NPM_TAG"
           fi
 
   mcp-registry:
