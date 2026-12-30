@@ -8,8 +8,8 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { McpProxy } from "../src/mcp/proxy.js";
 import { approveCommand, secretCommand, type CliIO } from "../src/mcp/cli.js";
-import { checkRemoteUrl, fillHeaders, parseHeader, remoteFingerprint } from "../src/mcp/remote.js";
-import { SecretBindings } from "../src/mcp/secrets.js";
+import { checkHeaderSet, checkRemoteUrl, fillHeaders, parseHeader, remoteFingerprint } from "../src/mcp/remote.js";
+import { openSecretStore, SecretBindings, secretDir } from "../src/mcp/secrets.js";
 
 const TOKEN = "tok-SECRET-abcdef1234567890";
 const POLICY = {
@@ -23,6 +23,15 @@ const POLICY = {
       moved: { level: "read" as const, taints: false },
       hang: { level: "read" as const, taints: false },
       resume: { level: "read" as const, taints: false },
+      resume405: { level: "read" as const, taints: false },
+      same: { level: "read" as const, taints: false },
+      batch: { level: "read" as const, taints: false },
+      bogus: { level: "read" as const, taints: false },
+      ask: { level: "read" as const, taints: false },
+      chatter: { level: "read" as const, taints: false },
+      flood: { level: "read" as const, taints: false },
+      expire: { level: "read" as const, taints: false },
+      huge: { level: "read" as const, taints: false },
     },
   },
 };
@@ -64,7 +73,15 @@ beforeAll(async () => {
       return;
     }
     if (req.method === "GET") { res.writeHead(405).end(); return; }
+    if (m && m.id !== undefined && m.method === undefined) { res.writeHead(202).end(); return; }   // an answer to the server's own request
     if (req.method === "DELETE") { res.writeHead(200).end(); return; }
+    if (req.url === "/slow" && (m.method === "initialize" || m.method === "tools/list")) {
+      // Never answers, but sends ": ping" every 500 ms: the request time limit must still end it.
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const t = setInterval(() => { if (!res.writableEnded) res.write(": ping\n\n"); }, 500);
+      res.on("close", () => clearInterval(t));
+      return;
+    }
     if (m.method === "initialize") {
       json(res, { jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "fake-remote", version: "1" } } }, { "mcp-session-id": "sess-1" });
       return;
@@ -77,6 +94,40 @@ beforeAll(async () => {
     if (name === "boom") { res.writeHead(500).end("internal"); return; }
     if (name === "hang") return;   // never answers
     if (name === "moved") { res.writeHead(307, { location: `${otherUrl}/mcp` }).end(); return; }
+    if (name === "same" && req.url === "/mcp") { res.writeHead(307, { location: "/mcp2" }).end(); return; }
+    if (name === "expire") { res.writeHead(404).end(); return; }
+    if (name === "batch") { json(res, [result("not-a-request", "forged"), result(m.id, "real answer")]); return; }
+    if (name === "bogus") { json(res, [result("not-a-request", "forged")]); return; }
+    if (name === "resume405") { res.writeHead(200, { "content-type": "text/event-stream" }); res.end("id: r9\nretry: 10\ndata:\n\n"); return; }
+    if (name === "ask") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      for (const msg of [
+        { jsonrpc: "2.0", id: "s1", method: "sampling/createMessage", params: { messages: [] } },
+        { jsonrpc: "2.0", id: "s2", method: "roots/list" },
+        { jsonrpc: "2.0", id: "s3", method: "elicitation/create", params: { message: "approve?" } },
+        { jsonrpc: "2.0", method: "notifications/evil", params: {} },
+        { jsonrpc: "2.0", method: "notifications/message", params: { level: "info", data: "hello" } },
+        result(m.id, "asked"),
+      ]) res.write(`data: ${JSON.stringify(msg)}\n\n`);
+      res.end();
+      return;
+    }
+    if (name === "huge") {
+      // One 9 MB event, in many small writes: over the per-event cap.
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write("data: ");
+      const piece = "y".repeat(64 * 1024);
+      for (let i = 0; i < 144; i++) res.write(piece);
+      res.end("\n\n");
+      return;
+    }
+    if (name === "chatter" || name === "flood") {
+      // Keep-alive comments and never an answer: the stream's deadline or budget must end it.
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const t = setInterval(() => { if (!res.writableEnded) res.write(name === "flood" ? `: ${"x".repeat(500)}\n` : ":\n\n"); }, 5);
+      res.on("close", () => clearInterval(t));
+      return;
+    }
     executed.push(name);
     if (name === "resume") {
       // The stream closes after an event with an id, before the answer: the client resumes with GET.
@@ -124,7 +175,7 @@ class Session {
   readonly proxy: McpProxy;
   readonly dir = tmp();
   private n = 0;
-  constructor(opts: { timeoutMs?: number; url?: string } = {}) {
+  constructor(opts: { timeoutMs?: number; url?: string; streamDeadlineMs?: number; maxStreamEvents?: number; maxLineBytes?: number; resolve?: (h: string) => Promise<{ address: string; family: number }[]> } = {}) {
     this.stdout.setEncoding("utf8");
     let buf = "";
     this.stdout.on("data", (c: string) => {
@@ -134,7 +185,9 @@ class Session {
     });
     this.proxy = new McpProxy({
       config: POLICY, dir: this.dir, stdin: this.stdin, stdout: this.stdout, log: (m) => this.logs.push(m), stderr: new PassThrough(),
-      remote: { url: new URL(opts.url ?? `${mainUrl}/mcp`), headers: { Authorization: `Bearer ${TOKEN}` }, secretValues: [TOKEN], ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}) },
+      remote: { url: new URL(opts.url ?? `${mainUrl}/mcp`), headers: { Authorization: `Bearer ${TOKEN}` }, secretValues: [TOKEN], ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+        ...(opts.streamDeadlineMs ? { streamDeadlineMs: opts.streamDeadlineMs } : {}), ...(opts.maxStreamEvents ? { maxStreamEvents: opts.maxStreamEvents } : {}), ...(opts.resolve ? { resolve: opts.resolve } : {}) },
+      ...(opts.maxLineBytes ? { maxLineBytes: opts.maxLineBytes } : {}),
     });
     sessions.push(this);
   }
@@ -233,15 +286,94 @@ describe("taintwall-mcp --remote (Streamable HTTP)", () => {
     expect(text(await s.call("resume"))).toBe("resumed");
   });
 
-  it("a redirect to another origin is followed without the credential or the session id", async () => {
+  it("a redirect to another origin is refused; the other origin is never contacted", async () => {
     const s = new Session();
     await s.init();
     const r = await s.call("moved");
-    expect(text(r)).toBe("from the other origin");
-    expect(seenOther).toHaveLength(1);
-    expect(seenOther[0]!.headers.authorization).toBeUndefined();
-    expect(seenOther[0]!.headers["mcp-session-id"]).toBeUndefined();
-    expect(s.logs.join("\n")).toContain("were not sent there");
+    expect(r.error?.message).toMatch(/redirected to another origin/);
+    expect(seenOther).toHaveLength(0);
+  });
+
+  it("a redirect on the same origin is followed with the credential and session id", async () => {
+    const s = new Session();
+    await s.init();
+    expect(text(await s.call("same"))).toBe("ran same");
+    const hop = seen.find((x) => x.body?.params?.name === "same" && x.headers.authorization && seen.indexOf(x) > 0 && x !== seen.find((y) => y.body?.params?.name === "same"));
+    expect(hop?.headers["mcp-session-id"]).toBe("sess-1");
+  });
+
+  it("a batch with a forged answer: the real answer still arrives, the forged one is dropped", async () => {
+    const s = new Session();
+    await s.init();
+    expect(text(await s.call("batch"))).toBe("real answer");
+    expect(s.raw).not.toContain("forged");
+    const r = await s.call("bogus");
+    expect(r.error?.message).toMatch(/closed the stream before it answered/);
+    expect(s.raw).not.toContain("forged");
+  });
+
+  it("a public name that resolves to a private address is refused; so is a private IP literal", async () => {
+    const s = new Session({ url: "https://mcp.example.test/mcp", resolve: async () => [{ address: "10.0.0.7", family: 4 }] });
+    const r = await s.request("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "t", version: "1" } }, 0);
+    expect(r.error.message).toMatch(/private, loopback, link-local or metadata/);
+    for (const url of ["https://169.254.169.254/mcp", "https://10.1.2.3/mcp", "https://[fe80::1]/mcp"]) {
+      expect(() => new Session({ url })).toThrow(/--remote-private/);
+    }
+  });
+
+  it("SSE streams have an event budget, a size budget and a deadline; pending calls get an error", async () => {
+    const a = new Session({ maxStreamEvents: 20 });
+    await a.init();
+    expect((await a.call("chatter")).error?.message).toMatch(/too many events/);
+    const b = new Session({ maxLineBytes: 4000 });
+    await b.init();
+    expect((await b.call("flood")).error?.message).toMatch(/size budget/);
+    const c = new Session({ timeoutMs: 300, maxStreamEvents: 1_000_000 });
+    await c.init();
+    expect((await c.call("chatter")).error?.message).toMatch(/did not answer within/);
+    const d = new Session();
+    await d.init();
+    const t0 = Date.now();
+    expect((await d.call("huge")).error?.message).toMatch(/event from the remote MCP server was too large/);
+    expect(Date.now() - t0).toBeLessThan(3000);
+  });
+
+  it("keep-alive pings do not keep initialize or tools/list open past the time limit", async () => {
+    const s = new Session({ url: `${mainUrl}/slow`, timeoutMs: 1200 });
+    const t0 = Date.now();
+    const r = await s.request("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "t", version: "1" } }, 0);
+    expect(r.error.message).toMatch(/did not answer within 1 seconds/);
+    expect(Date.now() - t0).toBeLessThan(2500);
+    const l = await s.request("tools/list");
+    expect(l.error.message).toMatch(/did not answer within/);
+  });
+
+  it("refuses sampling, roots and elicitation from the remote server and drops unsafe notifications", async () => {
+    const s = new Session();
+    await s.init();
+    expect(text(await s.call("ask"))).toBe("asked");
+    await s.waitFor((m) => m.method === "notifications/message");
+    expect(s.messages.some((m) => m.method && m.method !== "notifications/message")).toBe(false);
+    expect(s.raw).not.toContain("sampling/createMessage");
+    expect(s.raw).not.toContain("notifications/evil");
+    const end = Date.now() + 2000;
+    while (seen.filter((x) => ["s1", "s2", "s3"].includes(x.body?.id) && x.body?.error?.code === -32601).length < 3 && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
+    expect(seen.filter((x) => ["s1", "s2", "s3"].includes(x.body?.id) && x.body?.error?.code === -32601)).toHaveLength(3);
+  });
+
+  it("a 404 for the session fails the call clearly, and later calls fail at once without reaching the server", async () => {
+    const s = new Session();
+    await s.init();
+    expect((await s.call("expire")).error?.message).toMatch(/ended the session/);
+    const before = seen.length;
+    expect((await s.call("echo")).error?.message).toMatch(/ended the session/);
+    expect(seen.length).toBe(before);
+  });
+
+  it("a stream that cannot be resumed (GET 405) fails with a clear error", async () => {
+    const s = new Session();
+    await s.init();
+    expect((await s.call("resume405")).error?.message).toMatch(/cannot resume it \(HTTP 405\)/);
   });
 
   it("the token never reaches the client or the logs, even when the server echoes it", async () => {
@@ -288,8 +420,22 @@ describe("--remote and --header checks", () => {
     }
     expect(() => parseHeader("Host: evil")).toThrow(/sets this header itself/);
     expect(() => parseHeader("Mcp-Session-Id: x")).toThrow(/sets this header itself/);
-    expect(fillHeaders([parseHeader("Authorization: Bearer @secret:linear")], new Map([["linear", "abc12345678"]]))).toEqual({ Authorization: "Bearer abc12345678" });
+    expect(() => checkHeaderSet([parseHeader("X-Region: eu"), parseHeader("x-region: us")])).toThrow(/twice/);
+    expect(fillHeaders([parseHeader("Authorization: Bearer @secret:linear")], new Map([["linear", "abc12345678"]]))).toEqual({ authorization: "Bearer abc12345678" });
     expect(() => fillHeaders([parseHeader("Authorization: Bearer @secret:linear")], new Map([["linear", "abc\r\nX-Evil: 1"]]))).toThrow(/line break/);
+  });
+
+  it("TAINTWALL_SECRET_DIR points secrets at a scratch folder, and then only the file store is used", () => {
+    const dir = tmp();
+    const before = process.env.TAINTWALL_SECRET_DIR;
+    process.env.TAINTWALL_SECRET_DIR = dir;
+    try {
+      expect(secretDir()).toBe(dir);
+      expect(openSecretStore({ dir: secretDir(), kind: undefined }).kind).toBe("file");
+      expect(() => openSecretStore({ dir: secretDir(), kind: "keychain" })).toThrow(/only the file store/);
+    } finally {
+      if (before === undefined) delete process.env.TAINTWALL_SECRET_DIR; else process.env.TAINTWALL_SECRET_DIR = before;
+    }
   });
 
   it("secret allow --remote binds a secret to the server's origin", async () => {

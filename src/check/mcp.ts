@@ -156,7 +156,7 @@ const VERSION = /^@(latest|next|\d+(\.\d+){0,2}([-+][\w.]+)?|[\^~]\d+(\.\d+){0,2
 const isPkg = (tok: string, name: string) => tok === name || (tok.startsWith(`${name}@`) && VERSION.test(tok.slice(name.length)));
 
 /** Proxy options that take a value. `--preset` is checked on its own: only a preset the proxy knows. */
-const PROXY_VALUE_OPTS = new Set(["--config", "--dir", "--secret-dir", "--secret-store", "--env-secret", "--remote-timeout"]);
+const PROXY_VALUE_OPTS = new Set(["--config", "--dir", "--secret-dir", "--secret-store", "--env-secret", "--remote-timeout", "--remote-allow"]);
 const knownPreset = (name: string | undefined) => name !== undefined && Object.prototype.hasOwnProperty.call(PRESETS, name);
 
 /** After the taintwall-mcp token: its own options, then `--` and a server command; or its own options with
@@ -176,7 +176,7 @@ function proxyTail(rest: readonly string[]): boolean {
   } else if (k < 0 || k === rest.length - 1) return false;
   for (let j = 0; j < opts.length; j++) {
     const o = opts[j]!;
-    if (o === "--quiet" || o === "-q") continue;
+    if (o === "--quiet" || o === "-q" || o === "--remote-private") continue;
     if (o === "--remote") { j++; continue; }
     if (o.startsWith("--remote=")) continue;
     // A header the proxy would refuse (a raw key) means it never starts.

@@ -55,8 +55,8 @@ places: Claude Desktop (macOS, Windows, Linux), `~/.claude.json` (Claude Code), 
   the global npm prefix (anywhere else it is an "unverified binary"). It must be followed by `--` and the server command;
   before `--` only the proxy's own options are allowed (`--config`, `--preset` with a built-in preset name such as
   `filesystem`, `github`, `slack` or `postgres`, `--dir`, `--env-secret`, `--secret-store`, `--secret-dir`, `--quiet`).
-  For a remote server it may instead have `--remote <url>` with no `--` and no command, plus `--header` and
-  `--remote-timeout`; the address must be one the proxy accepts (https, or http on localhost) and every header one it
+  For a remote server it may instead have `--remote <url>` with no `--` and no command, plus `--header`,
+  `--remote-timeout`, `--remote-allow` and `--remote-private`; the address must be one the proxy accepts (https, or http on localhost) and every header one it
   accepts (no raw key), or it is a gap. A look-alike
   name (`evil-taintwall-mcp`) or a shell line that mentions it is a gap. A path outside `node_modules`
   (`/tmp/x/taintwall-mcp`) is listed as "unverified binary", and `PATH` or `NODE_OPTIONS` in the server's env as an

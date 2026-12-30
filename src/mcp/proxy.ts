@@ -27,7 +27,7 @@ import { childEnv, SecretScrubber } from "./secrets.js";
 import { telegramApprover, type TelegramApprover } from "../telegram.js";
 import { FileTelegramTokens } from "./telegram.js";
 import { launchSpec } from "./launch.js";
-import { HttpTransport, remoteName } from "./remote.js";
+import { HttpTransport, remoteName, screenServerMessage, type ServerRequestKind } from "./remote.js";
 import { argsCard, cleanForDisplay, redactLong } from "./display.js";
 import {
   caseVariantKey, duplicateKey, hasUnsafeInteger, idFromHead, idKey, isObject, isNotification, isRequest, isResponse,
@@ -53,6 +53,14 @@ export interface ProxyOptions {
     /** The secret values in those headers: scrubbed from everything sent to the client and the logs. */
     secretValues?: string[];
     timeoutMs?: number;
+    /** Requests the remote server may send to the client: none by default. */
+    allow?: ServerRequestKind[];
+    /** Let the server's name resolve to a private network address. */
+    allowPrivate?: boolean;
+    /** Only for tests: see RemoteOptions. */
+    streamDeadlineMs?: number;
+    maxStreamEvents?: number;
+    resolve?: (host: string) => Promise<{ address: string; family: number }[]>;
   };
   stdin?: Readable;
   stdout?: Writable;
@@ -155,6 +163,7 @@ export class McpProxy {
   private readonly key: string;
   private readonly child?: ChildProcess;
   private readonly http?: HttpTransport;
+  private remoteAllow: ReadonlySet<ServerRequestKind> = new Set();
   private readonly out: Writable;
   private readonly log: (msg: string) => void;
   /** Hides any copy of a secret value (from secretEnv) in what goes to the client and to the logs. */
@@ -247,7 +256,17 @@ export class McpProxy {
 
     if (opts.remote) {
       if (opts.command) throw new Error("taintwall-mcp: give either a server command or --remote, not both");
-      this.http = new HttpTransport({ url: opts.remote.url, maxBytes: max, ...(opts.remote.headers ? { headers: opts.remote.headers } : {}), ...(opts.remote.timeoutMs !== undefined ? { timeoutMs: opts.remote.timeoutMs } : {}) }, {
+      const r = opts.remote;
+      this.remoteAllow = new Set(r.allow ?? []);
+      this.http = new HttpTransport({
+        url: r.url, maxBytes: max,
+        ...(r.headers ? { headers: r.headers } : {}),
+        ...(r.timeoutMs !== undefined ? { timeoutMs: r.timeoutMs } : {}),
+        ...(r.allowPrivate ? { allowPrivate: true } : {}),
+        ...(r.streamDeadlineMs !== undefined ? { streamDeadlineMs: r.streamDeadlineMs } : {}),
+        ...(r.maxStreamEvents !== undefined ? { maxStreamEvents: r.maxStreamEvents } : {}),
+        ...(r.resolve ? { resolve: r.resolve } : {}),
+      }, {
         message: (text) => this.fromServer(text),
         log: (m) => this.log(m),
         close: (code) => { void this.shutdown(code); },
@@ -733,6 +752,17 @@ export class McpProxy {
     }
     // A request from the server that uses the proxy's own id space is dropped: it could be mistaken for ours.
     if (ours) { this.log("dropped a server request that used the proxy's own id"); return; }
+    // A remote server is screened: only safe notifications, ping, and the requests --remote-allow names reach the
+    // client. (A stdio server's requests pass as before; it already runs as you on this machine.)
+    if (this.http) {
+      const v = screenServerMessage(msg, this.remoteAllow);
+      if (v === "drop") { this.log(`dropped a notification from the remote server (${cleanForDisplay(String(msg.method ?? ""), 64)})`); return; }
+      if (v !== "pass") {
+        this.log(`refused a request from the remote server (${cleanForDisplay(String(msg.method ?? ""), 64)})`);
+        if (validId(msg.id)) this.toServer(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: v }));
+        return;
+      }
+    }
     this.writeLine(line);
   }
 
