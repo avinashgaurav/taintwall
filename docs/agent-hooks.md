@@ -64,12 +64,16 @@ have:
 
 - A new or changed hook runs only after you trust it once. `codex exec` (non-interactive) skips hooks you have not
   trusted; `--dangerously-bypass-hook-trust` runs them for one command, for automation that already checks its hooks.
-  For everyday use, start `codex` in your own terminal after adding the hook and approve it when Codex asks.
+  How Codex asks you to trust a hook in interactive mode was not confirmed on 0.180: start `codex` in your own terminal
+  after adding the hook, and approve it if Codex asks. If it does not ask, assume the hook is off until the check below
+  passes.
 - A project's `.codex/hooks.json` is project configuration, which Codex ignores in a project you have not trusted
-  ("Untrusted project-local configuration is disabled"). Run `codex --trust` once in that project, or use
-  `~/.codex/hooks.json`, which works in every project.
-- To check it works: ask Codex to run `wc -c .env` in a folder with a `.env`. It should say taintwall held the call. If
-  it prints the number, the hook did not run.
+  ("Untrusted project-local configuration is disabled"). Trust the project once (Codex's warning suggests
+  `codex exec --trust`), or use `~/.codex/hooks.json`, which needs no project trust (the hook itself still needs
+  trusting once).
+- To check it works (the only real proof): in the same mode you use day to day (interactive `codex`, or `codex exec`),
+  ask Codex to run `wc -c .env` in a folder with a `.env`. It should say taintwall held the call. If it prints the
+  number, the hook did not run.
 
 An empty matcher runs the hook for every tool. Codex's shell tool (`Bash`, also `exec_command` and the other shell
 names) is covered; a tool taintwall does not know is checked as a shell command. `apply_patch` is checked file by
@@ -102,9 +106,9 @@ camelCase payload does not say which event it is, so each entry passes `--event`
 
 **Copilot skips repository hooks in a folder you have not trusted.** Found by running Copilot CLI 1.0.129 for real:
 `.github/hooks/` is skipped, with a warning, until the folder is in `trustedFolders` in `~/.copilot/config.json`
-(Copilot asks when you first open the folder). `~/.copilot/hooks/` works in every folder. To check it works: ask Copilot
-to run `wc -c .env` in a folder with a `.env`; it should ask (or, in `copilot -p` and autopilot, refuse with taintwall's
-reason). If it prints the number, the hook did not run.
+`~/.copilot/hooks/` works in every folder, with no trust step. To check it works: ask Copilot
+to run `wc -c .env` in a folder with a `.env`; it should ask (in `copilot -p` it refuses with taintwall's reason, as seen
+in testing; per Copilot's docs, autopilot does the same). If it prints the number, the hook did not run.
 
 A payload that names its event (the PascalCase events, with Claude-style fields) is read by that name. A payload with
 no event name and no `--event` counts as unreadable, which fails closed: every session counts as tainted until
@@ -127,8 +131,10 @@ session is tainted it needs your OK. Prompts name Copilot.
   lets the call through** (any other failure blocks it). Keep `timeoutSec` well above the hook's run time.
 - **MCP tool names in Copilot** are not documented. Unknown names are checked as `mcp__copilot__<name>`; set
   `trustedTools` (for example `["mcp__copilot__mydocs-*"]`) for tools you trust.
-- Tested for real with Codex CLI 0.180.0 and Copilot CLI 1.0.129 (secret reads, secrets going out, taint after a
-  web fetch, the Codex hold and approve flow, Codex trying to approve itself). Other versions may differ. If a hook
+- Tested for real with `codex exec` (Codex CLI 0.180.0, hook given with `-c` and `--dangerously-bypass-hook-trust`)
+  and `copilot -p` (Copilot CLI 1.0.129, `COPILOT_ALLOW_ALL=true`): a secret read, a secret going out and taint after a
+  web fetch (Copilot), the hold and approve flow and Codex trying to approve itself (Codex). Interactive trust prompts
+  were not tested. Other versions may differ. If a hook
   seems to do nothing, check the trust notes above, then `taintwall hook <agent> --status` and the audit log in its
   state folder.
 - Everything in the Claude Code hook's [limits](claude-code-hook.md#limits) applies too.

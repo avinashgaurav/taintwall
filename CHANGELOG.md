@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- **Codex and Copilot hooks tested for real** (Codex CLI 0.180.0, Copilot CLI 1.0.129). The docs and `taintwall init`
+- **Codex and Copilot hooks tested for real** (`codex exec` on Codex CLI 0.180.0, `copilot -p` on Copilot CLI 1.0.129;
+  interactive trust prompts not tested). The docs and `taintwall init`
   now warn about what testing found: both agents skip a hook you have not trusted, without an error. Codex needs the
   hook trusted once (and `codex --trust` for a project's `.codex/hooks.json`); Copilot needs the folder in
   `trustedFolders` for `.github/hooks/`. Each comes with a one-line check that the hook runs.
