@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 (2026-12-30)
+
+No breaking changes; every new feature is opt in. Release automation (RELEASING.md) and the taintwall-mcp wrapper now live in this repo.
 
 - **MCP proxy: remote servers over Streamable HTTP.** `taintwall-mcp --remote https://mcp.example.com/mcp` guards a
   remote MCP server with the same pipeline as stdio (taint, approvals, redaction, logs, alerts); the client still talks

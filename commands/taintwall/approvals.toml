@@ -3,15 +3,15 @@ prompt = """
 The user wants to see which taintwall approval requests are waiting. Here is the output of
 `taintwall-mcp pending`:
 
-!{npx -y -p taintwall@0.6.0 taintwall-mcp pending}
+!{npx -y -p taintwall@0.7.0 taintwall-mcp pending}
 
 For each waiting request, show the approval id, the tool, and its main arguments in one line, plus any note or
 warning the output gives. Then give the user these
 commands to run in their own terminal, with the id filled in:
 
-    npx -y -p taintwall@0.6.0 taintwall-mcp show <id>      # every argument, in full
-    npx -y -p taintwall@0.6.0 taintwall-mcp approve <id>   # shows the full call, then type "yes"
-    npx -y -p taintwall@0.6.0 taintwall-mcp deny <id>      # shows the full call, then type "no"
+    npx -y -p taintwall@0.7.0 taintwall-mcp show <id>      # every argument, in full
+    npx -y -p taintwall@0.7.0 taintwall-mcp approve <id>   # shows the full call, then type "yes"
+    npx -y -p taintwall@0.7.0 taintwall-mcp deny <id>      # shows the full call, then type "no"
 
 Rules:
 
