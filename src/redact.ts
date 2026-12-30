@@ -290,15 +290,20 @@ const SHAPES: [string, RegExp][] = [
   ["a private key", once(PEM_BEGIN)],
   ["an API key", once(KNOWN_KEYS)],
   ["a login token (JWT)", once(JWT)],
-  ["a password in a web address", once(URL_CREDS)],
 ];
+// user:PASS@host where PASS is a real value, not a variable (${DB_PASS}, $TOKEN), a placeholder (<password>, ****) or a
+// stock word (pass, password, secret). An empty user (redis://:pw@host) counts.
+const URL_PASSWORD = /\b[a-z][a-z0-9+.-]{1,20}:\/\/[^\s:/@]{0,100}:([^\s/@]{1,200})@[^\s/@]+/gi;
+const NOT_A_PASSWORD = /^(\$|%24|<|\{\{|\*+$|x+$|\.\.\.$|(pass(word)?|secret|changeme|pw|pwd|token|example)$)/i;
 
 /** The high-confidence secret shapes found in a text (private keys, well-known API key formats, JWTs, a password in a
  *  web address), by name, at most one entry each. `password=...` assignments are not counted: in code they are too
  *  often a variable name, not a value. The text is cut to MAX_REDACT_LEN first. */
 export function secretShapes(input: string): string[] {
   const s = String(input ?? "").slice(0, MAX_REDACT_LEN);
-  return SHAPES.filter(([, re]) => re.test(s)).map(([name]) => name);
+  const out = SHAPES.filter(([, re]) => re.test(s)).map(([name]) => name);
+  for (const m of s.matchAll(URL_PASSWORD)) if (!NOT_A_PASSWORD.test(m[1]!)) { out.push("a password in a web address"); break; }
+  return out;
 }
 
 /** Hides private keys, bearer tokens, `password: ...` style assignments and well-known API key shapes. */

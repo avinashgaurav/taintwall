@@ -12,11 +12,13 @@
     also base64, base64url, URL-encoded or hex) or a known key shape asks first: Bash, WebFetch, WebSearch, MCP tools,
     and Write or Edit (except into a secret file itself). So does a network command that uses a secret file or
     variable (`curl -d @.env`). `secretsOut`: `ask` (default), `deny` or `off`.
-  - Once a session has read secrets (a secret file, or a tool result holding a known secret value), calls that can
-    reach the network ask first. Recorded per session next to the taint record; `--status`, `--clear` and
+  - Once a session has read secrets (a secret file, or a tool result holding a known secret value or a private key),
+    calls that can send data out ask first: web fetch and search, MCP tools not in `trustedTools`, network commands,
+    and `git push`, `npm publish`, `docker push`, `gh`, mail and raw sockets. `askAfterSecretRead: false` turns this off. Recorded per session next to the taint record; `--status`, `--clear` and
     `--clear-all` cover it.
   - Prompts and the audit log name the file, variable or kind, never the value. Values are read on each call and
-    kept in memory only. `secretPaths` and `allowSecretPaths` add or exempt files; `secretScanTools` picks the tools.
+    kept in memory only. `.env` values whose names don't say they are secrets count only if they look random.
+    `secretPaths` and `allowSecretPaths` add or exempt files; `secretScanTools` picks the tools.
   - **New prompts by default.** Upgrading users get prompts for the cases above; set `"secretReads": "allow"` and
     `"secretsOut": "off"` for the 0.7.0 behaviour. The settings snippet's matchers grew (`Read|Grep` for
     PostToolUse; `WebSearch|Read|Grep|mcp__.*` for PreToolUse); see docs/claude-code-hook.md.

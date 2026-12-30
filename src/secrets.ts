@@ -11,12 +11,23 @@ import { secretShapes } from "./redact.js";
 
 // ---------- secret files ----------
 
+/** Key and keystore files. A stem is needed: ".key" alone is a jq filter, not a file. */
+const KEY_FILE = /^[^.][^/]*\.(pem|key|p12|pfx|jks|keystore|ppk)$/i;
+
 /** File names that hold secrets. Tested on the last part of the path. */
 const SECRET_NAMES: RegExp[] = [
   /^\.env(\..+)?$/i,                       // .env, .env.local, .env.production
+  /\.env$/i,                               // prod.env, app.env
+  /^\.dev\.vars$/i,                         // Cloudflare Workers
+  /^local\.settings\.json$/i,               // Azure Functions
+  /-adminsdk-[^/]*\.json$/i,                // Firebase
+  /^\.(boto|s3cfg|dockercfg)$/i,
+  /\.kdbx$/i,
+  /^\.vault[-_]pass(word)?(\.txt)?$/i,
   /^\.envrc$/i,                            // direnv
-  /^\.?(credentials|secrets?)(\.(json|ya?ml|toml|ini|txt|env))?$/i,
-  /\.(pem|key|p12|pfx|jks|keystore|ppk)$/i,
+  /^\.?(credentials|secrets?)\.(json|ya?ml|toml|ini|txt|env)$/i,   // bare "secrets" is a word, not a file
+  /^\.credentials$/i,
+  KEY_FILE,
   /^id_(rsa|dsa|ecdsa|ed25519)(_sk)?$/i,
   /^\.(netrc|_netrc|npmrc|pypirc|git-credentials|pgpass|htpasswd)$/i,
   /^\.my\.cnf$/i,
@@ -28,12 +39,14 @@ const SECRET_NAMES: RegExp[] = [
 /** Look-alike names that are templates, not secrets. */
 const NOT_SECRET_NAMES: RegExp[] = [
   /^\.env\.(example|sample|template|dist|defaults?|schema)$/i,
+  /\.(example|sample|template)$/i,          // prod.tfvars.example, secrets.yaml.sample
   /\.pub$/i,
   /^known_hosts(\.old)?$/i,
+  /^authorized_keys2?$/i,
 ];
 /** Folders whose files hold secrets (the path, with "/" separators, contains one of these). */
 const SECRET_DIRS: RegExp[] = [
-  /(^|\/)\.ssh\//,
+  /(^|\/)\.ssh\/(?!config$|known_hosts|authorized_keys|[^/]*\.pub$)./,
   /(^|\/)\.aws\/(credentials|sso\/cache\/)/,
   /(^|\/)\.config\/gcloud\//,
   /(^|\/)\.azure\//,
@@ -43,6 +56,7 @@ const SECRET_DIRS: RegExp[] = [
   /(^|\/)\.config\/gh\/hosts\.ya?ml$/,
   /(^|\/)\.claude\/\.credentials\.json$/,
   /(^|\/)\.taintwall\/secrets\.enc\.json$/,
+  /^\/proc\/[^/]+\/environ$/,
 ];
 
 export interface SecretPathOptions {
@@ -51,6 +65,9 @@ export interface SecretPathOptions {
   /** Regular expressions for paths that never count, even if they look like a secret file. */
   allow?: readonly string[];
   home?: string;
+  /** The working folder. In a shell command, a bare word that looks like a key file ("a.key" in `node -e`) counts only
+   *  if it is a path or the file exists here. */
+  cwd?: string;
 }
 
 /** The path with "~" and $HOME expanded and "\" turned into "/". Relative paths stay relative. */
@@ -60,12 +77,17 @@ export function normalizePath(p: string, home = homedir()): string {
   return s.replace(/\\/g, "/");
 }
 
-/** True when the path names a file that holds secrets. */
+const compiled = new Map<string, RegExp>();
+const re = (src: string): RegExp => { let r = compiled.get(src); if (!r) { r = new RegExp(src); compiled.set(src, r); } return r; };
+
+/** True when the path names a file that holds secrets. A shell glob (".env*", "*.env", "id_?sa") counts when the
+ *  name without its wildcards is a secret file. */
 export function isSecretPath(p: unknown, o: SecretPathOptions = {}): boolean {
   if (typeof p !== "string" || !p.trim()) return false;
   const s = normalizePath(p, o.home);
-  if (o.allow?.some((r) => new RegExp(r).test(s))) return false;
-  if (o.extra?.some((r) => new RegExp(r).test(s))) return true;
+  if (/[*?[\]]/.test(s) && isSecretPath(s.replace(/\[[^\]]*\]|[*?]/g, ""), o)) return true;
+  if (o.allow?.some((r) => re(r).test(s))) return false;
+  if (o.extra?.some((r) => re(r).test(s))) return true;
   const name = s.split("/").filter(Boolean).pop() ?? "";
   if (NOT_SECRET_NAMES.some((r) => r.test(name))) return false;
   return SECRET_NAMES.some((r) => r.test(name)) || SECRET_DIRS.some((r) => r.test(s));
@@ -77,8 +99,8 @@ export const secretFileLabel = (p: string): string => basename(normalizePath(p))
 // ---------- secret-named variables ----------
 
 /** Environment variable names that hold secrets. PWD and OLDPWD (folders) and *_PATH/_DIR/_FILE names are not. */
-const SECRET_VAR = /(SECRET|TOKEN|PASSW(OR)?D|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH|_KEY$|^KEY$|_DSN$|^DSN$|DATABASE_URL|CONN(ECTION)?_?STR(ING)?|WEBHOOK|COOKIE|SESSION)/i;
-const NOT_SECRET_VAR = /^(OLD)?PWD$|_(PATH|DIR|FILE|HOME|URL_PATH)$|^(SSH_AUTH_SOCK|GPG_AGENT_INFO|XAUTHORITY|TERM_SESSION_ID|.*_SESSION_TYPE|DBUS_SESSION_BUS_ADDRESS)$/i;
+const SECRET_VAR = /(SECRET|TOKEN|PASSW(OR)?D|PASSPHRASE|(^|_)PASS(_|$)|PWD$|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH(?!OR)|_KEY$|^KEY$|_DSN$|^DSN$|DATABASE_URL|CONN(ECTION)?_?STR(ING)?|WEBHOOK|COOKIE_SECRET|SESSION_(SECRET|KEY|TOKEN))/i;
+const NOT_SECRET_VAR = /^(OLD)?PWD$|_(PATH|DIR|FILE|HOME|URL_PATH|KEY_ID|KEY_NAME)$|^(PUBLIC|PRIMARY|SORT|PARTITION|FOREIGN|CACHE|IDEMPOTENCY)_KEY$|_PUBLIC_KEY$|^(SSH_AUTH_SOCK|GPG_AGENT_INFO|XAUTHORITY|TERM_SESSION_ID|.*_SESSION_TYPE|DBUS_SESSION_BUS_ADDRESS)$/i;
 export const isSecretVarName = (name: string): boolean => SECRET_VAR.test(name) && !NOT_SECRET_VAR.test(name);
 
 // ---------- shell commands ----------
@@ -92,25 +114,44 @@ export interface CommandSecretUse {
   dumpsEnv: boolean;
 }
 
-const MAX_COMMAND = 20_000;
+/** Longest command read in full; a longer one counts as using secrets (it cannot be checked). */
+const MAX_COMMAND = 1_000_000;
 const DUMP_ENV = [
   /(^|[;&|(`]|\$\()\s*(env|printenv|set|export\s+-p|declare\s+-x|declare\s+-p)\s*($|[;&|)`>])/m,
   /(^|[;&|(`]|\$\()\s*(env|printenv)\s+\|/m,
   /\/proc\/(self|\d+|\$\$)\/environ\b/,
   /\b(Get-ChildItem|gci|dir|ls)\s+env:/i,
   /\[(System\.)?Environment\]::GetEnvironmentVariables\(/i,
+  /\bos\.environ\b(?!\.get\b|\[)/,                 // Python: print(os.environ), dict(os.environ)
+  /\bprocess\.env\b(?![.[])/,                       // Node: console.log(process.env)
+  /\bENV\.(to_h|to_a|each|inspect)\b|\bp\s+ENV\b/,  // Ruby
+  /%ENV\b/,                                         // Perl
+  /\bcompgen\s+-e\b|\benv\s+-0\b/,
+  /(^|[;&|(`]|\$\()\s*export\s*($|[;&|)`>])/m,       // bare export lists every exported variable
 ];
+
+/** Commands that name a file without reading what is in it. */
+const NAMES_ONLY = /^\s*(?:sudo\s+)?(?:ls|stat|file|test|\[|\[\[|rm|rmdir|touch|chmod|chown|mkdir|echo|printf|which|realpath|basename|dirname|git\s+(?:add|rm|check-ignore|status|mv|update-index))\b/;
 
 /** The secret files, secret variables and environment dumps in a shell command. Splits on spaces, quotes and shell
  *  punctuation, so `cat .env`, `source ./.env.local`, `grep KEY ~/.aws/credentials` and `curl -d @.env` are all found.
  *  A command that builds a path some other way ("." + "env") is not. */
 export function commandSecretUse(command: unknown, o: SecretPathOptions = {}): CommandSecretUse {
   if (typeof command !== "string") return { files: [], vars: [], dumpsEnv: false };
-  const text = command.slice(0, MAX_COMMAND);
+  if (command.length > MAX_COMMAND) return { files: [], vars: [], dumpsEnv: true };   // too long to check: assume the worst
+  const text = command;
   const files = new Set<string>();
-  for (const raw of text.split(/[\s"'`;&|<>()=,]+/)) {
-    const tok = raw.replace(/^@/, "");   // curl -d @file
-    if (tok && isSecretPath(tok, o)) files.add(tok);
+  // Each simple command on its own: one that only names a file without reading it (ls .env, echo .env >> .gitignore,
+  // git rm --cached .env, chmod 600 .env) is skipped.
+  for (const segment of text.split(/\|\||&&|[;|&\n]/)) {
+    if (NAMES_ONLY.test(segment)) continue;
+    // ":" too, so `git show HEAD:.env` and `scp host:.env .` are seen.
+    for (const raw of segment.split(/[\s"'`<>()=,:]+/)) {
+      const tok = raw.replace(/^@/, "");   // curl -d @file
+      if (!tok || !isSecretPath(tok, o)) continue;
+      if (!/[\\/]/.test(tok) && KEY_FILE.test(tok) && !(o.cwd && existsSync(resolve(o.cwd, tok)))) continue;   // obj.key, not a file
+      files.add(tok);
+    }
   }
   const vars = new Set<string>();
   for (const m of text.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]{0,80})/g)) if (isSecretVarName(m[1]!)) vars.add(m[1]!);
@@ -134,13 +175,17 @@ const MAX_VALUES = 300;
 const MAX_ENV_FILE = 256 * 1024;
 const SKIP_VALUES = /^(true|false|yes|no|null|none|undefined|localhost|development|production|staging|test|debug|info|warn|error|enabled|disabled|changeme|password|secret|example|xxxxxxxx+|\*+)$/i;
 
-/** A value worth looking for: long enough, not a common word, a number, a folder or a web address without a password. */
-export function isSecretValue(v: string): boolean {
+/** A value worth looking for: long enough, not a common word, a number, a folder or a web address without a password.
+ *  With `strict` (a value whose name does not say it is a secret) it must also look random: 16 or more characters,
+ *  three kinds of character, no spaces. */
+export function isSecretValue(v: string, strict = false): boolean {
   if (v.length < MIN_VALUE || v.length > 10_000 || SKIP_VALUES.test(v)) return false;
+  if (/\s/.test(v) && v.length < 24) return false;                          // names and phrases, not keys
   if (/^\d{1,11}$/.test(v)) return false;                                    // ports, counts, ids
   if (/^(\/|\.{1,2}\/|~\/|[A-Za-z]:\\)/.test(v) && !/\s/.test(v)) return false;   // a path
   if (/^[a-z][a-z0-9+.-]*:\/\/[^\s/@]*$|^[a-z][a-z0-9+.-]*:\/\/[^@\s]*$/i.test(v) && !/:\/\/[^/\s]*:[^/\s]*@/.test(v)) return false;   // a URL, no password
   const kinds = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((r) => r.test(v)).length;
+  if (strict) return v.length >= 16 && kinds >= 3 && !/\s/.test(v);
   return kinds >= 2 || v.length >= 20;
 }
 
@@ -162,6 +207,8 @@ export function parseEnvFile(text: string): [string, string][] {
 export interface LoadSecretsOptions {
   /** Folder whose top-level .env files are read. */
   projectDir?: string;
+  /** More folders whose top-level .env files are read (the working folder, the repository root). */
+  moreDirs?: readonly string[];
   env?: NodeJS.ProcessEnv;
   paths?: SecretPathOptions;
 }
@@ -171,12 +218,13 @@ export interface LoadSecretsOptions {
  *  skipped quietly. At most 300 values, longest first. */
 export function loadSecretValues(o: LoadSecretsOptions = {}): SecretValue[] {
   const seen = new Map<string, string>();
-  const add = (label: string, v: string | undefined) => {
-    if (typeof v === "string" && isSecretValue(v) && !seen.has(v)) seen.set(v, label);
+  const add = (label: string, v: string | undefined, strict: boolean) => {
+    if (typeof v === "string" && isSecretValue(v, strict) && !seen.has(v)) seen.set(v, label);
   };
-  for (const [k, v] of Object.entries(o.env ?? process.env)) if (isSecretVarName(k)) add(k, v);
-  const dir = o.projectDir && isAbsolute(o.projectDir) ? o.projectDir : o.projectDir ? resolve(o.projectDir) : "";
-  if (dir && existsSync(dir)) {
+  for (const [k, v] of Object.entries(o.env ?? process.env)) if (isSecretVarName(k)) add(k, v, false);
+  const dirs = [...new Set([o.projectDir, ...(o.moreDirs ?? [])].filter((d): d is string => !!d).map((d) => isAbsolute(d) ? d : resolve(d)))];
+  for (const dir of dirs) {
+    if (!existsSync(dir)) continue;
     let names: string[] = [];
     try { names = readdirSync(dir).filter((n) => /^\.env(\..+)?$|^\.envrc$/i.test(n)).slice(0, 50); } catch { /* unreadable folder */ }
     for (const n of names.sort()) {
@@ -185,7 +233,7 @@ export function loadSecretValues(o: LoadSecretsOptions = {}): SecretValue[] {
         if (!isSecretPath(p, o.paths)) continue;
         const st = lstatSync(p);
         if (!st.isFile() || st.size > MAX_ENV_FILE) continue;
-        for (const [k, v] of parseEnvFile(readFileSync(p, "utf8"))) add(`${k} in ${n}`, v);
+        for (const [k, v] of parseEnvFile(readFileSync(p, "utf8"))) add(`${k} in ${n}`, v, !isSecretVarName(k));
       } catch { /* unreadable file */ }
     }
   }
@@ -199,7 +247,15 @@ export function loadSecretValues(o: LoadSecretsOptions = {}): SecretValue[] {
 export function encodings(v: string): string[] {
   const b = Buffer.from(v, "utf8");
   const b64 = b.toString("base64");
-  const forms = new Set([v, b64, b64.replace(/=+$/, ""), b.toString("base64url"), encodeURIComponent(v), b.toString("hex")]);
+  const hex = b.toString("hex");
+  const forms = new Set([v, b64.replace(/=+$/, ""), b.toString("base64url").replace(/=+$/, ""), encodeURIComponent(v), encodeURIComponent(v).replace(/%20/g, "+"), hex, hex.toUpperCase()]);
+  // The value may start anywhere inside a longer base64 run ("token=" + value): encode it after 1 and 2 leading
+  // bytes, drop the first and last block (they mix with the neighbours), and look for the stable middle.
+  for (const lead of [0, 1, 2]) {
+    const e = Buffer.concat([Buffer.alloc(lead), b]).toString("base64").replace(/=+$/, "");
+    const core = e.slice(lead ? 4 : 0, -4);
+    if (core.length >= 12) { forms.add(core); forms.add(core.replace(/\+/g, "-").replace(/\//g, "_")); }
+  }
   return [...forms].filter((f) => f.length >= MIN_VALUE);
 }
 
@@ -208,14 +264,15 @@ export interface SecretFinding {
   what: string[];
 }
 
-const MAX_SCAN = 200_000;
+/** Most text checked for secrets; a longer input is reported as too long to check. */
+export const MAX_SCAN = 4_000_000;
 
-/** Every string in a JSON value, joined with new lines (keys too), cut to 200,000 characters. */
-export function stringsOf(v: unknown, max = MAX_SCAN): string {
+/** Every string in a JSON value, joined with new lines (keys too), cut to `max` characters. */
+export function stringsOf(v: unknown, max = MAX_SCAN + 1): string {
   const out: string[] = [];
   let size = 0;
   const walk = (x: unknown, depth: number) => {
-    if (size >= max || depth > 32) return;
+    if (size >= max || depth > 64) return;
     if (typeof x === "string") { out.push(x); size += x.length + 1; }
     else if (Array.isArray(x)) for (const y of x) walk(y, depth + 1);
     else if (x && typeof x === "object") for (const [k, y] of Object.entries(x)) { out.push(k); walk(y, depth + 1); }
@@ -225,14 +282,33 @@ export function stringsOf(v: unknown, max = MAX_SCAN): string {
   return out.join("\n").slice(0, max);
 }
 
-/** The secrets in a text: known values (in any of their encodings) and high-confidence secret shapes. */
-export function findSecrets(text: string, values: readonly SecretValue[]): SecretFinding {
-  const s = text.slice(0, MAX_SCAN);
+export interface FindOptions {
+  /** Which secret shapes count: all (default), or only private keys (for text Claude read, where docs and examples
+   *  are full of JWTs and user:pass@host URLs). */
+  shapes?: "all" | "keys";
+}
+
+/** The secrets in a text: known values (in any of their encodings) and high-confidence secret shapes. A text longer
+ *  than MAX_SCAN is reported as too long to check. One pass over the text, indexed by each form's first 8 characters. */
+export function findSecrets(text: string, values: readonly SecretValue[], o: FindOptions = {}): SecretFinding {
   const what: string[] = [];
-  for (const sv of values) {
-    if (what.length >= 5) break;
-    if (encodings(sv.value).some((f) => s.includes(f))) what.push(`the value of ${sv.label.replace(/[^A-Za-z0-9_. -]/g, "").slice(0, 80)}`);
+  if (text.length > MAX_SCAN) what.push("an input too long for taintwall to check");
+  const s = text.slice(0, MAX_SCAN);
+  const byPrefix = new Map<string, { form: string; label: string }[]>();
+  for (const sv of values) for (const form of encodings(sv.value)) {
+    const k = form.slice(0, MIN_VALUE);
+    const list = byPrefix.get(k) ?? [];
+    list.push({ form, label: sv.label });
+    byPrefix.set(k, list);
   }
-  for (const shape of secretShapes(s)) if (what.length < 6) what.push(shape);
-  return { what };
+  const hit = new Set<string>();
+  if (byPrefix.size) {
+    for (let i = 0; i + MIN_VALUE <= s.length && hit.size < 5; i++) {
+      const list = byPrefix.get(s.substr(i, MIN_VALUE));
+      if (list) for (const c of list) if (!hit.has(c.label) && s.startsWith(c.form, i)) hit.add(c.label);
+    }
+  }
+  for (const label of hit) what.push(`the value of ${label.replace(/[^A-Za-z0-9_. -]/g, "").slice(0, 80)}`);
+  for (const shape of secretShapes(s)) if (o.shapes !== "keys" || shape === "a private key") what.push(shape);
+  return { what: what.slice(0, 7) };
 }

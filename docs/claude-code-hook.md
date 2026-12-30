@@ -114,21 +114,28 @@ Separate from taint, and on from the first call of a session:
 | :- | :- | :- |
 | Read a secret file with `Read` or `Grep`, or run a shell command that reads one or prints secrets (`cat .env`, `printenv`, `echo $API_KEY`) | ask | `secretReads`: `ask`, `allow` or `deny` |
 | Send a secret out or write it into a file: a tool input (Bash, WebFetch, WebSearch, MCP, Write, Edit) holding a secret value or a known key shape, or a network command that uses a secret file or variable (`curl -d @.env`, `curl -H "Bearer $TOKEN"`) | ask | `secretsOut`: `ask`, `deny` or `off` |
-| Make a call that can reach the network (WebFetch, WebSearch, MCP tools, network commands in Bash) in a session that has read secrets | ask | `secretsOut` |
+| Make a call that can send data out (WebFetch, WebSearch, MCP tools not in `trustedTools`, network commands in Bash, and `git push`, `npm publish`, `docker push`, `gh`, mail, raw sockets) in a session that has read secrets | ask | `askAfterSecretRead`: `true` or `false` (and `secretsOut`) |
 
-- **Secret files:** `.env` and `.env.*` (not `.env.example`, `.sample`, `.template`), `.envrc`, `~/.ssh/` (not `.pub`
-  or `known_hosts`), `~/.aws/credentials`, `~/.config/gcloud/`, `~/.azure/`, `~/.kube/config`, `~/.docker/config.json`,
+- **Secret files:** `.env`, `.env.*` and `*.env` (not `.env.example`, `.sample`, `.template`), `.envrc`, `.dev.vars`,
+  `~/.ssh/` (not `.pub`, `config`, `known_hosts` or `authorized_keys`), `/proc/<pid>/environ`, `~/.aws/credentials`, `~/.config/gcloud/`, `~/.azure/`, `~/.kube/config`, `~/.docker/config.json`,
   `~/.gnupg/`, `.pem`, `.key`, `.p12`, `.pfx`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `credentials.json`,
-  `secrets.yaml`, service account JSON, `.tfvars` and Terraform state. Add your own with `secretPaths`; exempt paths
+  `secrets.yaml`, service account and Firebase admin JSON, `.tfvars` and Terraform state. Shell globs count
+  (`cat .env*`). A shell command that only names a file (`ls .env`, `echo .env >> .gitignore`, `git rm --cached .env`,
+  `chmod 600 .env`) is not a read, and a bare word like `a.key` in a script counts only if that file exists. Add your own with `secretPaths`; exempt paths
   (test fixtures) with `allowSecretPaths`. Both are regular expressions tested on the path with `/` separators.
-- **Secret values:** every value in the project folder's top-level `.env` files, and environment variables whose
-  names hold secrets (`*_TOKEN`, `*_KEY`, `*PASSWORD*`, `*SECRET*`, `DATABASE_URL`, ...). Short and ordinary values
-  (`true`, `8080`, `localhost`, a plain URL) are skipped. They are read fresh on each call and kept in memory only. A
-  value is found as written, base64, base64url, URL-encoded or hex.
+- **Secret values:** values in the top-level `.env` files of the project folder, the working folder and the
+  repository root, and environment variables whose names hold secrets (`*_TOKEN`, `*_KEY`, `*_PASS`, `*PASSWORD*`,
+  `*SECRET*`, `DATABASE_URL`, ...; not `PUBLIC_KEY`, `*_KEY_ID`, `GIT_AUTHOR_*`). A `.env` value whose name does not say
+  it is a secret counts only if it looks random (16 or more characters, three kinds of character, no spaces), so
+  `AWS_REGION=us-east-1` and `APP_NAME=My App` are skipped. Values are read fresh on each call and kept in memory
+  only. A value is found as written, base64 and base64url (also inside a longer run), URL-encoded, or hex. An input
+  longer than 4,000,000 characters asks, since it cannot be checked.
+- **Edit and Write** are checked on what they write (`content`, `new_string`), not on what they remove.
 - **Known key shapes:** private keys, AWS, Google, GitHub, GitLab, Slack, OpenAI and Stripe keys, JWTs, and a
-  password in a web address.
-- **A session has read secrets** after a `Read`, `Grep` or shell command on a secret file, or a tool result that holds
-  a known secret value. It is recorded next to the taint record and shown by `--status`; `--clear` and `--clear-all`
+  password in a web address (not a variable like `${DB_PASS}`, a placeholder or a stock word like `pass`).
+- **A session has read secrets** after a `Read`, `Grep`, MCP or shell command on a secret file (a link to one counts),
+  or a tool result that holds a known secret value or a private key (JWTs and URLs in what Claude reads do not count,
+  since docs are full of them). Turn the follow-up prompts off with `"askAfterSecretRead": false`. It is recorded next to the taint record and shown by `--status`; `--clear` and `--clear-all`
   forget it. A record that cannot be read counts as read.
 - **Prompts name the file, variable or kind, never the value** (for example "the value of DB_PASS in .env"). So does
   the audit log.
@@ -138,7 +145,10 @@ Separate from taint, and on from the first call of a session:
 ```
 
 `secretReads: "allow"` lets Claude read secrets without a prompt; the session is still recorded as having read
-secrets, so network calls ask afterwards unless `secretsOut` is `off`.
+secrets, so network calls ask afterwards unless `askAfterSecretRead` is `false` or `secretsOut` is `off`.
+
+Cost: with `Read` and `Grep` in the matchers, Claude Code starts the hook for each of those calls too (about 0.05 s
+each with a global install).
 
 ## When a taint record cannot be written
 
@@ -201,7 +211,8 @@ whole tool name; `*` matches any run of characters.
 | `secretsOut` | `ask` | Sending a secret out, writing it into a file, or a network call after secrets were read: `ask`, `deny` or `off` |
 | `secretPaths` | none | Extra secret files (regular expressions on the path) |
 | `allowSecretPaths` | none | Paths that never count as secret files |
-| `secretScanTools` | `Bash`, `PowerShell`, `WebFetch`, `WebSearch`, `mcp__*`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit` | Tools whose input is checked for secrets |
+| `secretScanTools` | `Bash`, `PowerShell`, `WebFetch`, `WebSearch`, `mcp__*`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Task`, `Agent` | Tools whose input is checked for secrets |
+| `askAfterSecretRead` | `true` | Once a session has read secrets, calls that can send data out ask |
 
 A config that cannot be read makes every hook call fail closed (prompt on every matched call, taint on every
 PostToolUse) until you fix it. `--status` and `--clear` print the error.
@@ -246,6 +257,10 @@ machine.
     secret only in a file that is not a top-level `.env` and not in a secret-named variable.
   - A command that reads a secret file through a path built at run time (`cat .$(echo env)`) or a script that reads it
     for you (`node print-config.js`) is not seen as a read. Its result is still checked for known secret values.
+  - It works on words, so it has false alarms. Exempt a path with `allowSecretPaths` (for example
+    `["/test/fixtures/"]`) rather than switching the guard off.
+  - `grep -r KEY .` and other recursive reads are not seen as reads before they run; their output is checked for
+    known secret values afterwards.
   - Use Claude Code deny rules (`Read(./.env)`) or a sandbox where a secret must never be read.
 
 See also: [MCP proxy](mcp-proxy.md), [taint rules](taint-rules.md).

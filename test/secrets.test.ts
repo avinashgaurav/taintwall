@@ -12,7 +12,7 @@ const tmp = () => { const d = mkdtempSync(join(tmpdir(), "taintwall-secrets-"));
 
 describe("isSecretPath", () => {
   it.each([
-    ".env", ".env.local", "/app/.env.production", "./config/.envrc", "~/.ssh/id_rsa", "~/.ssh/id_ed25519", "/home/u/.ssh/config",
+    ".env", ".env.local", "/app/.env.production", "./config/.envrc", "~/.ssh/id_rsa", "~/.ssh/id_ed25519",
     "~/.aws/credentials", "$HOME/.config/gcloud/application_default_credentials.json", "key.pem", "certs/server.key",
     "store.p12", ".npmrc", ".netrc", ".git-credentials", "~/.kube/config", "~/.docker/config.json", "secrets.yaml",
     "credentials.json", "my-service-account.json", "prod.tfvars", "terraform.tfstate", "C:\\Users\\u\\.ssh\\id_rsa",
@@ -20,7 +20,8 @@ describe("isSecretPath", () => {
   ])("%s is a secret file", (p) => expect(isSecretPath(p, { home: "/home/u" })).toBe(true));
 
   it.each([
-    ".env.example", ".env.sample", ".env.template", "~/.ssh/id_rsa.pub", "~/.ssh/known_hosts", "src/env.ts", "README.md",
+    ".env.example", ".env.sample", ".env.template", "~/.ssh/id_rsa.pub", "~/.ssh/known_hosts", "~/.ssh/config", "~/.ssh/authorized_keys",
+    ".key", "secrets", "credentials", "prod.tfvars.example", "ca.pem.sample", "src/env.ts", "README.md",
     "environment.yml", "keyboard.ts", "~/.aws/config", "package.json", "", "docs/secrets-guide.md",
   ])("%s is not", (p) => expect(isSecretPath(p, { home: "/home/u" })).toBe(false));
 
@@ -91,5 +92,47 @@ describe("findSecrets", () => {
   });
   it("reads every string in a tool input", () => {
     expect(stringsOf({ a: ["x", { b: "y" }], n: 1 })).toBe("a\nx\nb\ny\nn\n1");
+  });
+});
+
+describe("review fixes: fewer false alarms, fewer misses", () => {
+  it("does not count commands that only name a file, or words that look like file names", () => {
+    for (const c of ["jq .key package.json", 'node -e "console.log(a.key)"', "kubectl get secrets", "gh secret set FOO", 'echo ".env" >> .gitignore', "ls -la .env", "git rm --cached .env", "chmod 600 .env", "test -f .env && echo yes", "git add .env.example"]) {
+      expect(commandSecretUse(c).files, c).toEqual([]);
+    }
+  });
+  it("still catches globs, other .env names, git and scp forms, and interpreter dumps", () => {
+    expect(commandSecretUse("cat .env*").files).toEqual([".env*"]);
+    expect(commandSecretUse("cat config/prod.env").files).toEqual(["config/prod.env"]);
+    expect(commandSecretUse("git show HEAD:.env").files).toEqual([".env"]);
+    expect(commandSecretUse("scp host:.env .").files).toEqual([".env"]);
+    expect(commandSecretUse("ls && cat .env").files).toEqual([".env"]);
+    for (const c of ["python3 -c 'import os; print(os.environ)'", "node -e 'console.log(process.env)'", "export", "compgen -e"]) expect(commandSecretUse(c).dumpsEnv, c).toBe(true);
+    expect(commandSecretUse(`: ${"x".repeat(1_000_001)}; cat .env`).dumpsEnv).toBe(true);   // too long to check
+    expect(isSecretPath("/proc/self/environ")).toBe(true);
+    expect(isSecretPath("app-adminsdk-x1.json")).toBe(true);
+  });
+  it("keeps author names, ids and public keys out of secret variable names", () => {
+    for (const n of ["GIT_AUTHOR_NAME", "GITHUB_AUTHOR", "SESSION_ID", "DESKTOP_SESSION", "PUBLIC_KEY", "AWS_ACCESS_KEY_ID", "SORT_KEY"]) expect(isSecretVarName(n), n).toBe(false);
+    for (const n of ["DB_PASS", "SMTP_PASS", "SESSION_SECRET", "AUTH_TOKEN", "OAUTH_CLIENT_SECRET"]) expect(isSecretVarName(n), n).toBe(true);
+  });
+  it("loads only secret-named or random-looking .env values", () => {
+    const d = tmp();
+    writeFileSync(join(d, ".env"), "AWS_REGION=us-east-1\nAPP_NAME=My Awesome App\nDB_HOST=db.internal.example\nBIND=127.0.0.1\nMYSTERY=aZ9-qL2-xW7-pR4-mN8\n");
+    expect(loadSecretValues({ projectDir: d, env: {} }).map((v) => v.label)).toEqual(["MYSTERY in .env"]);
+    expect(loadSecretValues({ projectDir: d, env: { GIT_AUTHOR_NAME: "Jane Doe Smith" } }).map((v) => v.label)).toEqual(["MYSTERY in .env"]);
+  });
+  it("finds a value inside a longer base64 run, in upper-case hex, and flags inputs too long to check", () => {
+    const values = [{ label: "K", value: "Qw8-long-secret-value-77" }];
+    for (const prefix of ["", "t", "to", "tok"]) expect(findSecrets(Buffer.from(`${prefix}Qw8-long-secret-value-77&x=1`).toString("base64"), values).what, prefix).toEqual(["the value of K"]);
+    expect(findSecrets(Buffer.from("Qw8-long-secret-value-77").toString("hex").toUpperCase(), values).what).toEqual(["the value of K"]);
+    expect(findSecrets("a".repeat(4_000_001), []).what).toEqual(["an input too long for taintwall to check"]);
+  });
+  it("does not count variables or stock words as a password in a web address", () => {
+    for (const t of ["postgres://user:${DB_PASS}@host/db", "git clone https://u:$TOKEN@github.com/x", "https://user:pass@example.com/", "mysql://root:<password>@db"]) expect(secretShapes(t), t).toEqual([]);
+    expect(secretShapes("redis://:pw12345@cache:6379")).toEqual(["a password in a web address"]);
+  });
+  it("can limit shapes to private keys, for text Claude read", () => {
+    expect(findSecrets("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U", [], { shapes: "keys" }).what).toEqual([]);
   });
 });
