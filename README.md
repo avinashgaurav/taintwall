@@ -15,6 +15,7 @@
 [![awesome-mcp-servers by TensorBlock](https://img.shields.io/badge/awesome--mcp--servers_%28TensorBlock%29-security-1C3FAA)](https://github.com/TensorBlock/awesome-mcp-servers/blob/main/docs/security.md)
 [![awesome-mcp-servers by Sagargupta16](https://img.shields.io/badge/awesome--mcp--servers_%28Sagargupta16%29-security-1C3FAA)](https://github.com/Sagargupta16/awesome-mcp-servers#security)
 [![awesome-ai-security-tools](https://img.shields.io/badge/awesome--ai--security--tools-watchlist-1C3FAA)](https://github.com/scadastrangelove/awesome-ai-security-tools/blob/main/WATCHLIST.md)
+[![awesome-ai-plugins (HOL Registry)](https://img.shields.io/badge/awesome--ai--plugins_%28HOL%29-tools-1C3FAA)](https://github.com/hashgraph-online/awesome-ai-plugins#tools--integrations)
 
 **A guard that stops an AI agent from acting on instructions hidden in an email or web page.**
 
