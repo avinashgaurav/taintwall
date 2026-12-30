@@ -37,19 +37,24 @@ does not import their framework, and frameworks with no taintwall adapter.
 
 ## What it looks for
 
-**MCP servers in client configs.** It reads `.mcp.json` (Claude Code), `.cursor/mcp.json`, `.vscode/mcp.json`,
-`.vscode/settings.json` (`mcp.servers`), `claude_desktop_config.json`, `.claude/settings.json`,
-`.gemini/settings.json` and `.codex/config.toml` anywhere in the folder. With `--user-configs` it also reads your own
-configs in their usual places: Claude Desktop (macOS, Windows, Linux), `~/.claude.json` (Claude Code),
-`~/.claude/settings.json`, `~/.cursor/mcp.json`, `~/.gemini/settings.json`, `~/.codex/config.toml` and the VS Code
-user `mcp.json` and `settings.json`. From `~/.claude.json` it reports only the servers of the folder you check; add
+**MCP servers in client configs.** It reads `.mcp.json` (Claude Code, GitHub Copilot CLI), `.github/mcp.json`
+(GitHub Copilot CLI), `.cursor/mcp.json`, `.vscode/mcp.json`, `.vscode/settings.json` (`mcp.servers`),
+`claude_desktop_config.json`, `.claude/settings.json`, `.gemini/settings.json` and `.codex/config.toml` anywhere in
+the folder. In `.mcp.json` and `.github/mcp.json` it reads `mcpServers`, or, when that key is missing, Copilot CLI's
+bare form where each top-level key is a server. With `--user-configs` it also reads your own configs in their usual
+places: Claude Desktop (macOS, Windows, Linux), `~/.claude.json` (Claude Code), `~/.claude/settings.json`,
+`~/.cursor/mcp.json`, `~/.gemini/settings.json`, `~/.codex/config.toml`, the VS Code user `mcp.json` and
+`settings.json`, and GitHub Copilot CLI's `~/.copilot/mcp-config.json` (or `$COPILOT_HOME/mcp-config.json` when
+`COPILOT_HOME` is set). From `~/.claude.json` it reports only the servers of the folder you check; add
 `--all-projects` for every project.
 
 - A server that runs a local command is a gap unless it runs `taintwall-mcp` exactly: `npx -y taintwall-mcp ...`,
   `npx -y -p taintwall taintwall-mcp ...` (an `@version` is fine), the same through `pnpm dlx`, `yarn dlx`, `bunx` or
   `cmd /c`, a bare `taintwall-mcp` found on PATH, `.../node_modules/.bin/taintwall-mcp`, or
   `node .../node_modules/taintwall/dist/mcp/bin.js`, where that `node_modules` is inside the folder you check or in
-  the global npm prefix (anywhere else it is an "unverified binary"). It must be followed by `--` and the server command. A look-alike
+  the global npm prefix (anywhere else it is an "unverified binary"). It must be followed by `--` and the server command;
+  before `--` only the proxy's own options are allowed (`--config`, `--preset` with a built-in preset name such as
+  `filesystem`, `github`, `slack` or `postgres`, `--dir`, `--env-secret`, `--secret-store`, `--secret-dir`, `--quiet`). A look-alike
   name (`evil-taintwall-mcp`) or a shell line that mentions it is a gap. A path outside `node_modules`
   (`/tmp/x/taintwall-mcp`) is listed as "unverified binary", and `PATH` or `NODE_OPTIONS` in the server's env as an
   "env override", since either could make something else run.

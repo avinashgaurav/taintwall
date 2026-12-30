@@ -1,0 +1,32 @@
+{
+  "mcpServers": {
+    "playwright": {
+      "type": "local",
+      "command": "npx",
+      "args": ["@playwright/mcp@latest"],
+      "tools": ["*"]
+    },
+    "github-remote": {
+      "type": "http",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": { "Authorization": "Bearer FAKE_HEADER_SECRET" }
+    },
+    "github": {
+      "type": "local",
+      "command": "npx",
+      "args": ["-y", "taintwall-mcp@0.6.0", "--preset", "github", "--env-secret", "GITHUB_PERSONAL_ACCESS_TOKEN=github", "--", "docker", "run", "-i", "--rm", "ghcr.io/github/github-mcp-server"],
+      "tools": ["*"]
+    },
+    "pg": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "-p", "taintwall@0.6.0", "taintwall-mcp", "--preset=postgres", "--", "npx", "-y", "@modelcontextprotocol/server-postgres"],
+      "env": { "PGPASSWORD": "FAKE_ENV_SECRET" }
+    },
+    "typo-preset": {
+      "type": "local",
+      "command": "npx",
+      "args": ["-y", "taintwall-mcp", "--preset", "githubb", "--", "npx", "-y", "@modelcontextprotocol/server-github"]
+    }
+  }
+}

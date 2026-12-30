@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "copilot-fs": {
+      "type": "local",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/someone"],
+      "env": { "TOKEN": "FAKE_HOME_SECRET" }
+    },
+    "copilot-remote": { "type": "sse", "url": "https://sse.example.com/sse?key=FAKE_QUERY_SECRET" },
+    "copilot-guarded": {
+      "type": "local",
+      "command": "npx",
+      "args": ["-y", "taintwall-mcp@0.6.0", "--preset", "filesystem", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "/Users/someone"]
+    }
+  }
+}

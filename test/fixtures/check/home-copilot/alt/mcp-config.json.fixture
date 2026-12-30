@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "alt-server": { "type": "local", "command": "uvx", "args": ["mcp-server-fetch"] }
+  }
+}

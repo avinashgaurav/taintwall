@@ -12,6 +12,9 @@ import { mcpVerdict, parseMcpConfig, safeCommandLine, stripJsonc } from "../src/
 import { blank } from "../src/check/facts.js";
 import { runCli } from "../src/cli/main.js";
 
+// User-config tests pass their own folders; a real $COPILOT_HOME must not point them at this machine's config.
+delete process.env.COPILOT_HOME;
+
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const FIXTURE_SRC = join(ROOT, "test", "fixtures", "check");
 
@@ -321,6 +324,59 @@ describe("MCP configs", () => {
     expect(v("npx", ["--registry", "https://evil.example", "-y", "taintwall-mcp", "--", "x"])).toBe("unverified-registry");
     expect(v("npx", ["--registry=https://evil.example", "taintwall-mcp", "--", "x"])).toBe("unverified-registry");
     expect(v("npx", ["-y", "taintwall-mcp", "--", "x"], { npm_config_registry: "https://evil.example" })).toBe("unverified-registry");
+  });
+
+  it("accepts the proxy's own options and pinned versions, and only built-in presets", () => {
+    const v = mcpVerdict;
+    expect(v("npx", ["-y", "taintwall-mcp@0.6.0", "--preset", "github", "--", "npx", "-y", "@modelcontextprotocol/server-github"])).toBe("covered");
+    expect(v("npx", ["-y", "-p", "taintwall@0.6.0", "taintwall-mcp", "--preset=postgres", "--", "x"])).toBe("covered");
+    for (const p of ["filesystem", "github", "slack", "postgres"]) expect(v("npx", ["-y", "taintwall-mcp", "--preset", p, "--", "x"])).toBe("covered");
+    expect(v("npx", ["-y", "taintwall-mcp", "--preset", "slack", "--env-secret", "SLACK_BOT_TOKEN=slack", "--secret-store", "file", "--secret-dir=/s", "--", "x"])).toBe("covered");
+    // An unknown preset makes the proxy refuse to start, so the entry guards nothing it can be trusted with.
+    expect(v("npx", ["-y", "taintwall-mcp", "--preset", "githubb", "--", "x"])).toBe("gap");
+    expect(v("npx", ["-y", "taintwall-mcp", "--preset", "__proto__", "--", "x"])).toBe("gap");
+    expect(v("npx", ["-y", "taintwall-mcp", "--preset", "--", "x"])).toBe("gap");
+    expect(v("npx", ["-y", "taintwall-mcp", "--env-secret", "--", "x"])).toBe("gap");
+    expect(v("npx", ["-y", "taintwall-mcp", "--unknown", "--", "x"])).toBe("gap");
+    expect(v("npx", ["-y", "taintwall-mcp@0.6.0evil", "--preset", "github", "--", "x"])).toBe("gap");
+  });
+
+  it("GitHub Copilot CLI: .github/mcp.json in a project", async () => {
+    const r = await runCheck(join(FX, "copilot"));
+    expect(r.scanned.mcpConfigs).toBe(1);
+    expect(r.gaps.map((g) => [g.file, g.name, g.kind])).toEqual([
+      [".github/mcp.json", "playwright", "mcp-stdio"],
+      [".github/mcp.json", "github-remote", "mcp-remote"],
+      [".github/mcp.json", "typo-preset", "mcp-stdio"],
+    ]);
+    expect(r.gaps[0]!.line).toBe(3);
+    expect(r.covered.map((c) => c.name).sort()).toEqual(["github", "pg"]);
+    const out = formatReport(r) + JSON.stringify(r);
+    for (const s of SECRETS) expect(out).not.toContain(s);
+    expect(out).not.toContain("GITHUB_PERSONAL_ACCESS_TOKEN=github");
+  });
+
+  it("GitHub Copilot CLI: a bare .mcp.json (no mcpServers key) is read too", async () => {
+    const r = await runCheck(join(FX, "copilot-bare"));
+    expect(r.gaps.map((g) => [g.file, g.name, g.line])).toEqual([[".mcp.json", "fs", 3]]);
+    expect(r.covered.map((c) => c.name)).toEqual(["slack"]);
+    expect(r.incomplete).toEqual([]);
+  });
+
+  it("--user-configs reads Copilot CLI's ~/.copilot/mcp-config.json, or $COPILOT_HOME's", async () => {
+    const home = join(FX, "home-copilot");
+    const r = await runCheck(join(FX, "clean"), { userConfigs: true, homeDir: home, appData: join(home, "none") });
+    expect(r.scanned.mcpConfigs).toBe(1);
+    expect(r.gaps.map((g) => [g.file, g.name, g.kind])).toEqual([
+      ["~/.copilot/mcp-config.json", "copilot-fs", "mcp-stdio"],
+      ["~/.copilot/mcp-config.json", "copilot-remote", "mcp-remote"],
+    ]);
+    expect(r.covered.map((c) => c.name)).toEqual(["copilot-guarded"]);
+    const out = formatReport(r) + JSON.stringify(r);
+    for (const s of SECRETS) expect(out).not.toContain(s);
+    // COPILOT_HOME replaces ~/.copilot as a whole.
+    const alt = await runCheck(join(FX, "clean"), { userConfigs: true, homeDir: home, appData: join(home, "none"), copilotHome: join(home, "alt") });
+    expect(alt.gaps.map((g) => [g.file, g.name])).toEqual([["~/alt/mcp-config.json", "alt-server"]]);
   });
 
   it("a flag's value never reaches the report", async () => {

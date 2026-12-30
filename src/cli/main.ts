@@ -18,7 +18,7 @@ tools and can flag ones that are guarded.
 Options:
   --json           Machine-readable output.
   --user-configs   Also read your user-level MCP configs (Claude Desktop, Claude Code, Cursor, VS Code,
-                   Gemini CLI, Codex).
+                   Gemini CLI, Codex, GitHub Copilot CLI).
   --all-projects   With --user-configs: report every project's servers in ~/.claude.json, not just this one.
   --lenient        Count a tool as covered when only another file calls the adapter.
   -h, --help       This help.
