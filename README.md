@@ -167,7 +167,7 @@ Version 0.1 went through several rounds of independent review before release: no
 
 On [AgentDojo](https://github.com/ethz-spylab/agentdojo), with a scripted agent that obeys every attack as soon as it reads one, **the attacker's action ran in 609 of 609 runs with no defense and in 0 of 609 with taintwall**. (The other 340 of AgentDojo's 949 runs are attacks a script can't carry out, mostly ones judged on the reply text.) The cost is approvals: about one per task with a person approving, while with no one approving 57 of 97 tasks can't finish. Details, caveats and how to rerun: [bench/agentdojo](https://github.com/avinashgaurav/taintwall/blob/main/bench/agentdojo/README.md). A run with a real model is next; its results will be added here.
 
-**Redaction on Indian data:** in [indian-pii-bench](https://github.com/avinashgaurav/indian-pii-bench), a public test by the same author, taintwall 0.3.1 hid 80.7% of values in the 7 types it covers, and 49.2% across all 14 types tested.
+**Redaction on Indian data:** in [indian-pii-bench](https://github.com/avinashgaurav/indian-pii-bench), a public test on made-up messages by the same author, taintwall 0.3.1 hid 80.7% of values in the 7 types it covers, and 49.2% across all 14 types tested.
 
 ## Status
 
