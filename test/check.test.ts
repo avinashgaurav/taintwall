@@ -654,4 +654,19 @@ describe("the built bin", () => {
     expect(bad.status).toBe(2);
     expect(bad.stderr).toMatch(/unknown option/);
   });
+
+  it("runs the Claude Code hook over stdin: nothing before taint, ask after WebFetch", () => {
+    const dir = mkdtempSync(join(tmpdir(), "taintwall-cc-bin-"));
+    try {
+      const run = (input: object) => spawnSync(process.execPath, [BIN, "hook", "claude-code", "--dir", dir], { encoding: "utf8", input: JSON.stringify(input), env: { ...process.env, TAINTWALL_DIR: "", TAINTWALL_CC_FALLBACK_DIR: join(dir, "fallback") } });
+      const common = { session_id: "bin-1", cwd: dir, transcript_path: join(dir, "t.jsonl"), permission_mode: "default" };
+      const before = run({ ...common, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "ls" } });
+      expect(before.status).toBe(0);
+      expect(before.stdout).toBe("");
+      expect(run({ ...common, hook_event_name: "PostToolUse", tool_name: "WebFetch", tool_input: { url: "https://a.example/" }, tool_response: "hello" }).status).toBe(0);
+      const after = run({ ...common, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "ls" } });
+      expect(after.status).toBe(0);
+      expect(JSON.parse(after.stdout).hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "ask" });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
 });
