@@ -18,7 +18,7 @@ import {
 } from "./secrets.js";
 import { redactText } from "../redact.js";
 import { McpProxy } from "./proxy.js";
-import { checkGithubToken, checkSlackToken, cloudKeyNotes, describeFinding, describeSlack, enterpriseHost, findGithubToken, findToken, holdWrites, isGithubServer, isSlackServer, provenClean, slackProvenClean, SLACK_TOKEN_VARS, type TokenCheckMode } from "./token-scope.js";
+import { INVALID_HOST, checkGithubToken, checkSlackToken, cloudKeyNotes, describeFinding, describeSlack, enterpriseHost, findGithubToken, findToken, holdWrites, isGithubServer, isSlackServer, provenClean, slackProvenClean, SLACK_TOKEN_VARS, type TokenCheckMode } from "./token-scope.js";
 import { TELEGRAM_TOKEN_SECRET } from "./telegram.js";
 import { checkHeaderSet, checkRemoteUrl, fillHeaders, parseHeader, remoteFingerprint, type HeaderSpec, type ServerRequestKind } from "./remote.js";
 
@@ -242,8 +242,9 @@ async function main(argv: string[]): Promise<number> {
   if (tokenMode !== "off" && isGithubServer(p.preset, command, args)) {
     // GitHub Enterprise Server: the token is checked against that server's own API, never api.github.com.
     const ghes = enterpriseHost(args, secretEnv, serverVars);
-    const found = findGithubToken(secretEnv, serverVars);
-    if (!found) say(tokenMode === "hold", `token check: no GitHub token found in the server's environment.${heldNote}`);
+    const found = ghes === INVALID_HOST ? null : findGithubToken(secretEnv, serverVars);
+    if (ghes === INVALID_HOST) say(true, `token check skipped: the GitHub Enterprise host setting (GITHUB_HOST or --gh-host) is not a plain host name.${heldNote}`);
+    else if (!found) say(tokenMode === "hold", `token check: no GitHub token found in the server's environment.${heldNote}`);
     let clean = false;
     if (found) {
       const finding = await checkGithubToken(found.variable, found.token, ghes ? { apiBase: `https://${ghes}/api/v3` } : {});
@@ -264,8 +265,8 @@ async function main(argv: string[]): Promise<number> {
     }
     if (tokenMode === "hold" && !clean) config = holdWrites(config);
   }
-  // Long-lived cloud keys the server is given: checked offline, for every server.
-  if (tokenMode !== "off") for (const line of cloudKeyNotes(secretEnv, serverVars)) say(false, line);
+  // Long-lived cloud keys that taintwall itself gives the server from the secret store: checked offline.
+  if (tokenMode !== "off" && secretEnv) for (const line of cloudKeyNotes(secretEnv)) say(false, line);
   const tg = await telegramSetup(p, config, log);
   if (typeof tg === "number") return tg;
   const telegram = tg;
@@ -350,14 +351,19 @@ async function remoteMain(p: Parsed, config: ProxyConfig, dir: string, log: (m: 
     }
     if (names.length) log(`sending ${names.length} secret(s) in headers to ${url.origin} only`);
   }
-  // GitHub's remote MCP server (api.githubcopilot.com): check the token sent in Authorization, against api.github.com.
+  // GitHub's remote MCP server (api.githubcopilot.com): check the token sent in Authorization against GitHub's own
+  // API. This is the one place a header secret goes to a second address (always https://api.github.com, the same
+  // issuer); the log says so, and --token-check off stops it.
   const tokenMode = (p.tokenCheck ?? "warn") as TokenCheckMode;
   if (tokenMode !== "off" && /(^|\.)githubcopilot\.com$/.test(url.hostname)) {
     const auth = Object.entries(headers ?? {}).find(([k]) => k.toLowerCase() === "authorization")?.[1];
     const token = auth?.match(/^(?:Bearer|token)\s+(\S+)$/i)?.[1];
     let clean = false;
     if (token) {
-      const finding = await checkGithubToken("the Authorization header", token);
+      log("token check: asking api.github.com (GitHub's own API) which scopes the remote server's token has.");
+      let finding = await checkGithubToken("the Authorization header", token);
+      // A Copilot-only token is not a GitHub API token: a 401 here means "could not check", not "invalid".
+      if (finding.error === "GitHub says the token is not valid") finding = { ...finding, error: "GitHub's API does not accept this token (it may be a Copilot-only token), so its scopes are unknown" };
       const d = describeFinding(finding, tokenMode);
       for (const line of d.lines) (d.warning ? process.stderr.write(`[taintwall-mcp] ${redactText(line).text}\n`) : log(redactText(line).text));
       clean = provenClean(finding);

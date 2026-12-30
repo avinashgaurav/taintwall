@@ -65,6 +65,8 @@ describe("token scope check", () => {
     expect(enterpriseHost(["stdio", "--gh-host", "https://ghe.corp.example"])).toBe("ghe.corp.example");
     expect(enterpriseHost([], { GITHUB_HOST: "ghe.corp.example" })).toBe("ghe.corp.example");
     expect(enterpriseHost([], { GITHUB_HOST: "github.com" })).toBeNull();
+    for (const bad of ["evil.com#.github.com", "evil.com?x", "u:p@evil.com", "ghe.example/path"]) expect(enterpriseHost([], { GITHUB_HOST: bad }), bad).toBe("(invalid)");
+    expect(enterpriseHost([], { GITHUB_HOST: "ghe.example:8443" })).toBe("ghe.example:8443");
   });
 
   it("knows token kinds and risky scopes", () => {
@@ -86,14 +88,14 @@ describe("token scope check", () => {
 describe("Slack, GitHub Enterprise and cloud keys", () => {
   it("reads a Slack token's scopes from auth.test and flags admin and impersonation scopes", async () => {
     const { checkSlackToken, describeSlack, slackProvenClean } = await import("../src/mcp/token-scope.js");
-    const f = (async (url: string) => { expect(url).toBe("https://slack.com/api/auth.test"); return new Response('{"ok":true}', { status: 200, headers: { "x-oauth-scopes": "channels:read,chat:write,chat:write.customize,admin.users:write" } }); }) as unknown as typeof fetch;
+    const f = (async (url: string) => { expect(url).toBe("https://slack.com/api/auth.test"); return new Response('{"ok":true}', { status: 200, headers: { "x-oauth-scopes": "channels:read,chat:write,files:write,chat:write.customize,admin.users:write" } }); }) as unknown as typeof fetch;
     const r = await checkSlackToken("SLACK_BOT_TOKEN", "xoxb-" + "1".repeat(30), { fetch: f });
     expect(r.kind).toBe("bot");
     expect(r.risky.map((x) => x.scope)).toEqual(["chat:write.customize", "admin.users:write"]);
     expect(describeSlack(r, "warn").lines[0]).toMatch(/post as any name and picture/);
     expect(slackProvenClean(r)).toBe(false);
     const bad = (async () => new Response('{"ok":false,"error":"invalid_auth"}', { status: 200 })) as unknown as typeof fetch;
-    expect((await checkSlackToken("SLACK_BOT_TOKEN", "xoxb-x", { fetch: bad })).error).toMatch(/did not accept/);
+    expect((await checkSlackToken("SLACK_BOT_TOKEN", "xoxb-x", { fetch: bad })).error).toMatch(/did not accept the token \(invalid_auth\)/);
   });
 
   it("knows Slack servers", async () => {

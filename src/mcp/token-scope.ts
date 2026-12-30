@@ -5,7 +5,7 @@
 // token tells us. The token goes only to GitHub, which the server will send it to anyway. A fine-grained token
 // (github_pat_...) reports no scopes; its permissions are set per repository when it is made, so it is noted, not
 // flagged. No other service is contacted.
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import type { ProxyConfig } from "./config.js";
 
 /** Environment variable names that hold a GitHub token for an MCP server. */
@@ -149,13 +149,21 @@ export function isGithubServer(preset: string | undefined, command: string, args
   return args.some((a) => /^@modelcontextprotocol\/server-github(@[^/]*)?$|^(ghcr\.io\/)?github\/github-mcp-server(:[^/]*)?$|^github-mcp-server$/.test(a));
 }
 
-/** A GitHub Enterprise Server host the server is set up for, or null for github.com. */
+/** Returned by enterpriseHost for a host value that is not a plain host[:port]; the check is then skipped. */
+export const INVALID_HOST = "(invalid)";
+
+/** A GitHub Enterprise Server host the server is set up for, null for github.com, or INVALID_HOST. */
 export function enterpriseHost(args: readonly string[], ...envs: (NodeJS.ProcessEnv | Map<string, string> | undefined)[]): string | null {
   const i = args.findIndex((a) => a === "--gh-host" || a.startsWith("--gh-host="));
   const fromArg = i < 0 ? undefined : args[i]!.includes("=") ? args[i]!.split("=")[1] : args[i + 1];
   const fromEnv = envs.map((e) => (e instanceof Map ? e.get("GITHUB_HOST") : e?.GITHUB_HOST)).find((v) => typeof v === "string" && v.trim());
-  const host = (fromArg ?? fromEnv ?? "").trim().replace(/^https?:\/\//, "").replace(/\/.*$/, "").toLowerCase();
-  return host && host !== "github.com" && host !== "api.github.com" ? host : null;
+  const raw = (fromArg ?? fromEnv ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase();
+  if (!raw) return null;
+  // A plain host[:port] only: no user, path, query or fragment, so "evil.com#.github.com" cannot steer the token.
+  let u: URL;
+  try { u = new URL(`https://${raw}`); } catch { return INVALID_HOST; }
+  if (u.username || u.password || u.pathname !== "/" || u.search || u.hash || u.host !== raw) return INVALID_HOST;
+  return u.host !== "github.com" && u.host !== "api.github.com" ? u.host : null;
 }
 
 /** With "hold": every listed tool that is not read-only needs a person's OK on every call. Unlisted tools already
@@ -187,8 +195,8 @@ export const RISKY_SLACK_SCOPES: Record<string, string> = {
   "users.profile:write": "edit people's profiles",
   "usergroups:write": "change user groups",
   "chat:write.customize": "post as any name and picture (impersonation)",
-  "files:write": "upload files to channels",
-  "team:write": "change the workspace's name and settings",
+  "channels:write": "manage public channels and invite people (legacy user scope)",
+  client: "act as you in every channel, the full legacy client scope",
 };
 
 export interface SlackFinding { variable: string; kind: "bot" | "user" | "other"; scopes: string[]; risky: { scope: string; allows: string }[]; error?: string; scopesListed?: boolean }
@@ -205,9 +213,9 @@ export async function checkSlackToken(variable: string, token: string, o: CheckO
       method: "POST", headers: { authorization: `Bearer ${token}`, "user-agent": "taintwall-token-check" }, signal: ctrl.signal, redirect: "error",
     });
     const header = r.headers.get("x-oauth-scopes");
-    let ok = false;
-    try { ok = ((await r.json()) as { ok?: boolean }).ok === true; } catch { /* not JSON */ }
-    if (!r.ok || !ok) return { ...base, error: `Slack did not accept the token (HTTP ${r.status})` };
+    let ok = false, slackError = "";
+    try { const j = (await r.json()) as { ok?: boolean; error?: string }; ok = j.ok === true; slackError = String(j.error ?? "").replace(/[^a-z_]/g, "").slice(0, 40); } catch { /* not JSON */ }
+    if (!r.ok || !ok) return { ...base, error: `Slack did not accept the token (${slackError || `HTTP ${r.status}`})` };
     if (header === null) return { ...base, error: "Slack did not list this token's scopes" };
     const scopes = header.split(",").map((s) => s.trim()).filter(Boolean);
     return { ...base, scopes, scopesListed: true, risky: scopes.filter((s) => RISKY_SLACK_SCOPES[s] || /^admin\./.test(s)).map((s) => ({ scope: s, allows: RISKY_SLACK_SCOPES[s] ?? "use a Slack admin API" })) };
@@ -249,6 +257,8 @@ export function cloudKeyNotes(...envs: (Map<string, string> | NodeJS.ProcessEnv 
   const gcp = get("GOOGLE_APPLICATION_CREDENTIALS");
   if (gcp) {
     try {
+      const st = statSync(gcp);
+      if (!st.isFile() || st.size > 64 * 1024) throw new Error("not a small file");
       const j = JSON.parse(readFileSync(gcp, "utf8")) as { type?: string };
       if (j.type === "service_account") out.push("the server is given a Google service account key file, which never expires. Prefer workload identity or gcloud user credentials, and give the account only the roles it needs.");
     } catch { /* not readable here */ }

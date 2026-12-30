@@ -497,21 +497,26 @@ tokens list their scopes. A fine-grained token (`github_pat_...`) or GitHub App 
 not flagged: check its permissions at github.com/settings/tokens. If GitHub answers with an error or does not answer
 in 5 seconds, the server starts and the log says the check could not be made. A server set up for GitHub Enterprise
 Server (`GITHUB_HOST`, `--gh-host`) is checked against that server's own API (`https://<host>/api/v3`), so its token
-never goes to github.com. GitHub's remote MCP server (`--remote https://api.githubcopilot.com/mcp/`) is checked too,
-with the token from its `Authorization` header.
+never goes to github.com; a host value that is not a plain `host[:port]` skips the check. GitHub's remote MCP server
+(`--remote https://api.githubcopilot.com/mcp/`) is checked too, with the token from its `Authorization` header. That
+is the one exception to "a header secret goes only to the server it is allowed for": the token is also sent to
+`https://api.github.com` (GitHub's own API, the same issuer), and the log says so. Use `--token-check off` to stop it.
+GitHub Enterprise Cloud hosts (`*.ghe.com`) and other remote servers are not checked.
 
 **Slack.** For a Slack server (`--preset slack`, `@modelcontextprotocol/server-slack`, `@zencoderai/slack-mcp-server`
-or `slack-mcp-server`), the token in `SLACK_BOT_TOKEN`, `SLACK_USER_TOKEN` or `SLACK_TOKEN` is checked with one
-`POST https://slack.com/api/auth.test` (Slack lists the scopes in a header). Flagged: `admin` and `admin.*`,
-`channels:manage`, `groups:write`, `users:write`, `users.profile:write`, `usergroups:write`, `chat:write.customize`
-(posting as any name and picture), `files:write` and `team:write`. Reading channels and `chat:write` are not flagged:
-that is what a Slack agent is for. `--token-check` works the same way as for GitHub.
+or `slack-mcp-server`), the token in `SLACK_BOT_TOKEN`, `SLACK_USER_TOKEN`, `SLACK_TOKEN`, `SLACK_MCP_XOXP_TOKEN` or
+`SLACK_MCP_XOXB_TOKEN` is checked with one `POST https://slack.com/api/auth.test` (Slack lists the scopes in a header).
+Flagged: `admin` and `admin.*`, `channels:manage`, `channels:write`, `groups:write`, `users:write`,
+`users.profile:write`, `usergroups:write`, `chat:write.customize` (posting as any name and picture) and the legacy
+`client` scope. Reading channels, `chat:write` and `files:write` are not flagged: that is what a Slack agent is for.
+Browser tokens (`SLACK_MCP_XOXC_TOKEN` with a cookie) cannot be checked. The `slack` preset's tool rules fit the
+official-style servers; other Slack servers name their tools differently. `--token-check` works as for GitHub.
 
-**Cloud keys (offline, every server).** A server given a long-lived AWS access key (`AWS_ACCESS_KEY_ID` starting with
-`AKIA`), a Google service account key file (`GOOGLE_APPLICATION_CREDENTIALS`) or an Azure client secret
-(`AZURE_CLIENT_SECRET`) gets a note in the log, with the safer option. Nothing is sent anywhere for this, and it does
-not change what runs. Note that a server started without secrets gets your whole environment, so keys in your shell
-reach it too.
+**Cloud keys (offline).** When taintwall gives a server, from the secret store, a long-lived AWS access key
+(`AWS_ACCESS_KEY_ID` starting with `AKIA`), a Google service account key file (`GOOGLE_APPLICATION_CREDENTIALS`) or an
+Azure client secret (`AZURE_CLIENT_SECRET`), the log notes it with the safer option. Nothing is sent anywhere for
+this, and it does not change what runs. A server started without secrets gets your whole environment, so keys in your
+shell reach it too; that is not checked.
 
 The fix is a narrower token: a fine-grained token limited to the repositories the agent works on, with only the
 permissions its tools need.
