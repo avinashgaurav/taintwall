@@ -206,7 +206,8 @@ export function telegramApprover(o: TelegramApproverOptions): TelegramApprover {
   const tokens = o.tokens ?? memoryTokenStore();
   const pollTimeout = Math.max(0, Math.min(50, Math.floor(o.pollTimeoutSec ?? 25)));
   const retryMs = o.retryMs ?? 5000;
-  const base = (o.apiBase ?? "https://api.telegram.org").replace(/\/+$/, "");
+  let base = o.apiBase ?? "https://api.telegram.org";
+  while (base.endsWith("/")) base = base.slice(0, -1); // a loop, not /\/+$/, which is slow on long runs of "/"
   let u: URL;
   try { u = new URL(base); } catch { throw new Error("taintwall: telegramApprover apiBase is not a web address"); }
   if (u.protocol !== "https:" && !(u.protocol === "http:" && isLocal(u.hostname))) throw new Error("taintwall: telegramApprover apiBase must use https (plain http only for localhost)");
