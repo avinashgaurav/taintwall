@@ -158,7 +158,8 @@ export function validateConfig(c: unknown): ProxyConfig {
   return c as ProxyConfig;
 }
 
-/** Built-in tool lists for well-known servers, for setups that can't ship a config file (`--preset filesystem`).
+/** Built-in tool lists for well-known servers, for setups that can't ship a config file (`--preset filesystem`,
+ *  `github`, `slack`, `postgres`).
  *  Tools a preset doesn't list keep the proxy's default: critical, and their output is outside text. */
 export const PRESETS: Record<string, Record<string, ToolPolicy>> = {
   // @modelcontextprotocol/server-filesystem. Reads run freely and taint the session: the files are yours, but they can
@@ -183,7 +184,149 @@ export const PRESETS: Record<string, Record<string, ToolPolicy>> = {
     create_directory: { level: "write", pathArgs: ["path"] },
     move_file: { level: "critical", pathArgs: ["source", "destination"] },
   },
+  // github/github-mcp-server v2.4.2, its default toolsets (context, repos, issues, pull_requests, users), plus the
+  // archived @modelcontextprotocol/server-github 2025.4.8 (get_issue, create_issue, update_issue, the get_pull_request_*
+  // tools, create_pull_request_review); names both share mean the same thing. Every read taints: issues, pull
+  // requests, comments, code, commit messages and user names are written by other people. get_me taints too: it is
+  // your own profile, but its bio and status are free text. Opening, editing and commenting run until the session is tainted, then need approval, because a
+  // comment or a new public repo can carry private text out. Changing code directly (push_files,
+  // create_or_update_file, delete_file), merging, deleting a repository and approving a pull request always need
+  // approval: they change what ships and what CI runs, and approval can satisfy branch protection.
+  github: {
+    get_me: { level: "read", taints: true },
+    get_teams: { level: "read", taints: true },
+    get_team_members: { level: "read", taints: true },
+    ui_get: { level: "read", taints: true },
+    get_file_contents: { level: "read", taints: true },
+    get_commit: { level: "read", taints: true },
+    get_file_blame: { level: "read", taints: true },
+    get_latest_release: { level: "read", taints: true },
+    get_release_by_tag: { level: "read", taints: true },
+    get_tag: { level: "read", taints: true },
+    list_branches: { level: "read", taints: true },
+    list_commits: { level: "read", taints: true },
+    list_releases: { level: "read", taints: true },
+    list_repository_collaborators: { level: "read", taints: true },
+    list_tags: { level: "read", taints: true },
+    search_code: { level: "read", taints: true },
+    search_commits: { level: "read", taints: true },
+    search_repositories: { level: "read", taints: true },
+    get_label: { level: "read", taints: true },
+    issue_read: { level: "read", taints: true },
+    list_issue_fields: { level: "read", taints: true },
+    list_issue_types: { level: "read", taints: true },
+    list_issues: { level: "read", taints: true },
+    search_issues: { level: "read", taints: true },
+    get_issue: { level: "read", taints: true },
+    list_pull_requests: { level: "read", taints: true },
+    pull_request_read: { level: "read", taints: true },
+    search_pull_requests: { level: "read", taints: true },
+    get_pull_request: { level: "read", taints: true },
+    get_pull_request_files: { level: "read", taints: true },
+    get_pull_request_status: { level: "read", taints: true },
+    get_pull_request_comments: { level: "read", taints: true },
+    get_pull_request_reviews: { level: "read", taints: true },
+    search_users: { level: "read", taints: true },
+    create_branch: { level: "write" },
+    fork_repository: { level: "write" },
+    create_repository: { level: "write" },
+    issue_write: { level: "write" },
+    create_issue: { level: "write" },
+    update_issue: { level: "write" },
+    sub_issue_write: { level: "write" },
+    update_issue_status: { level: "write" },
+    add_issue_comment: { level: "write" },
+    update_issue_comment: { level: "write" },
+    create_pull_request: { level: "write" },
+    update_pull_request: { level: "write" },
+    update_pull_request_branch: { level: "write" },
+    add_comment_to_pending_review: { level: "write" },
+    add_reply_to_pull_request_comment: { level: "write" },
+    pull_request_review_write: { level: reviewLevel, taints: false },
+    create_pull_request_review: { level: reviewLevel, taints: false },
+    create_or_update_file: { level: "critical" },
+    push_files: { level: "critical" },
+    delete_file: { level: "critical" },
+    merge_pull_request: { level: "critical" },
+    delete_repository: { level: "critical" },
+  },
+  // @modelcontextprotocol/server-slack 2025.4.25 (archived) and its maintained fork @zencoderai/slack-mcp-server 0.0.1,
+  // which have the same eight tools. Channel names and topics, messages, user names and profiles are written by
+  // other people, so every read taints. Posting a message or a thread reply always needs approval: anyone in the
+  // channel reads it. A reaction is visible to others and can signal, so it needs approval once the session is
+  // tainted.
+  slack: {
+    slack_list_channels: { level: "read", taints: true },
+    slack_get_channel_history: { level: "read", taints: true },
+    slack_get_thread_replies: { level: "read", taints: true },
+    slack_get_users: { level: "read", taints: true },
+    slack_get_user_profile: { level: "read", taints: true },
+    slack_add_reaction: { level: "write" },
+    slack_post_message: { level: "critical" },
+    slack_reply_to_thread: { level: "critical" },
+  },
+  // @modelcontextprotocol/server-postgres 0.6.2 (archived). Its one tool, query, wraps the SQL in a read-only
+  // transaction, but it sends the text as is, so "COMMIT; DROP TABLE ..." ends that transaction and writes (reported
+  // by Datadog Security Labs in 2025; the archived package is not fixed). So query runs freely only for a single
+  // read statement that writes nothing and calls only a few known-safe functions (see sqlLevel); anything else
+  // always needs approval. Rows can hold text other people wrote, so results taint.
+  postgres: {
+    query: { level: sqlLevel, taints: true },
+  },
 };
+
+/** Approving a pull request always needs a person: it can satisfy branch protection. Other review actions are
+ *  writes. github-mcp-server decodes arguments with mapstructure, which matches key names in any case, so every key
+ *  that is "event" or "method" in any case is checked. Held: an event that mentions approve or is not text, and
+ *  method submit_pending (it submits a review that was created earlier, possibly as an approval) or a method that is
+ *  not text. */
+export function reviewLevel(args: unknown): Level {
+  if (args === null || typeof args !== "object" || Array.isArray(args)) return "critical";
+  for (const [k, v] of Object.entries(args)) {
+    if (/^event$/i.test(k) && v !== undefined && v !== null && (typeof v !== "string" || /approve/i.test(v))) return "critical";
+    if (/^method$/i.test(k) && v !== undefined && v !== null && (typeof v !== "string" || /submit/i.test(v))) return "critical";
+  }
+  return "write";
+}
+
+const READ_START = /^(select|with|explain|show|table|values)\b/i;
+// Words that write, run other code or change the session. Held wherever they appear outside a string literal, even
+// inside a CTE or after EXPLAIN (EXPLAIN ANALYZE runs the statement).
+const SQL_WRITE_WORDS = /\b(insert|update|delete|merge|truncate|into|analyze|analyse|copy|grant|revoke|alter|create|drop|call|do|lock|vacuum|refresh|notify|listen|set|reset|discard|commit|rollback|begin|savepoint|prepare|execute)\b/i;
+// A few built-in functions that only compute a value. Any other call needs a person: many functions act outside the
+// read-only transaction (dblink, large objects, server files, locks, WAL, replication slots, sleeping) or run SQL
+// held in a string (query_to_xml).
+const SQL_SAFE_FUNCTIONS = new Set(["count", "sum", "avg", "min", "max", "lower", "upper", "length", "coalesce", "nullif", "greatest", "least", "now", "date_trunc", "round", "abs"]);
+// Words that can come before "(" without being a function call: subqueries, lists, casts, window clauses.
+const SQL_PAREN_KEYWORDS = new Set(["select", "with", "as", "from", "join", "lateral", "on", "using", "where", "and", "or", "not", "in", "exists",
+  "any", "all", "some", "values", "over", "filter", "group", "cast", "case", "when", "then", "else", "is", "between", "like", "ilike", "distinct",
+  "union", "except", "intersect", "having", "by", "array", "explain", "limit", "offset"]);
+
+/** "read" for one statement that passes every rule below; "critical" otherwise. It fails closed rather than parse
+ *  SQL, so some harmless queries are held.
+ *  - It starts with SELECT, WITH, EXPLAIN, SHOW, TABLE or VALUES, and has no ; except one at the end.
+ *  - No double quote (quoted names), U& (escaped names), $ (dollar quoting), backslash, or comment (-- or slash-star):
+ *    those can spell a name the checks below cannot see. Single-quoted strings must be balanced.
+ *  - Outside single-quoted strings: no word from SQL_WRITE_WORDS, and every "name(" is a keyword from
+ *    SQL_PAREN_KEYWORDS or a function from SQL_SAFE_FUNCTIONS, not schema-qualified. */
+export function sqlLevel(args: unknown): Level {
+  const sql = (args as Record<string, unknown> | null)?.sql;
+  if (typeof sql !== "string") return "critical";
+  const s = sql.trim().replace(/;\s*$/, "");
+  if (s === "" || s.includes(";") || !READ_START.test(s)) return "critical";
+  if (/["$\\]|u&|--|\/\*/i.test(s)) return "critical";
+  // Blank out string literals ('it''s' included). A quote left over means the text is not what it seems.
+  const code = s.replace(/'(?:[^']|'')*'/g, " ");
+  if (code.includes("'")) return "critical";
+  if (SQL_WRITE_WORDS.test(code)) return "critical";
+  for (const m of code.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
+    // A qualified call (schema.f, table.f, alias.f, with or without spaces) can reach a function outside the safe list.
+    if (/\.\s*$/.test(code.slice(0, m.index ?? 0))) return "critical";
+    const name = m[1]!.toLowerCase();
+    if (!SQL_SAFE_FUNCTIONS.has(name) && !SQL_PAREN_KEYWORDS.has(name)) return "critical";
+  }
+  return "read";
+}
 
 /** Puts a preset's tools under the config. A tool the config lists replaces the preset's settings for that tool
  *  whole; everything else in the config is kept. An unknown name is an error that lists the presets. */

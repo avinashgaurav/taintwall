@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { approveCommand, denyCommand, pendingCommand, type CliIO } from "../src/mcp/cli.js";
-import { applyPreset, PRESETS, validateConfig, toPolicy } from "../src/mcp/config.js";
+import { applyPreset, PRESETS, sqlLevel, validateConfig, toPolicy } from "../src/mcp/config.js";
 import { Policy } from "../src/policy.js";
 import { checkPath } from "../src/paths.js";
 import { cleanForDisplay, redactToolResult } from "../src/mcp/proxy.js";
@@ -825,12 +825,12 @@ describe("mcp proxy: presets", () => {
   });
 
   it("an unknown preset is refused with the list of presets", () => {
-    expect(() => applyPreset({}, "nope")).toThrow(/unknown preset "nope" \(presets: filesystem\)/);
+    expect(() => applyPreset({}, "nope")).toThrow(/unknown preset "nope" \(presets: filesystem, github, slack, postgres\)/);
     expect(() => applyPreset({}, "__proto__")).toThrow(/unknown preset/);
     const d = tmp();
     const r = spawnSyncBin(["--preset", "nope", "--dir", d, "--", process.execPath, SERVER]);
     expect(r.code).toBe(2);
-    expect(r.stderr).toContain('unknown preset "nope" (presets: filesystem)');
+    expect(r.stderr).toContain('unknown preset "nope" (presets: filesystem, github, slack, postgres)');
   });
 
   it("--preset filesystem with no config: writes run while clean, reads run and taint, move_file asks", async () => {
@@ -858,6 +858,131 @@ describe("mcp proxy: presets", () => {
     expect(text(w)).toContain("path: \"b.txt\"");
     expect(s.executed("write_file")).toHaveLength(0);
   });
+});
+
+describe("mcp proxy: github, slack and postgres presets", () => {
+  const clean = { taint: { tainted: false, sources: [], outside: [] }, userText: "" };
+  const dirty = { taint: { tainted: true, sources: ["x"], outside: [] }, userText: "" };
+  // [tool, args, level while clean, level once tainted, taints]
+  type Row = [string, unknown, string, string, boolean];
+  const check = (preset: string, rows: Row[], exact: boolean) => {
+    const p = new Policy(toPolicy(applyPreset({}, preset).policy));
+    if (exact) expect(Object.keys(PRESETS[preset]!).sort()).toEqual([...new Set(rows.map((r) => r[0]))].sort());
+    for (const [name, args, cleanLevel, dirtyLevel, taints] of rows) {
+      expect(p.effectiveLevel(name, args, clean).level, `${name} clean`).toBe(cleanLevel);
+      expect(p.effectiveLevel(name, args, dirty).level, `${name} tainted`).toBe(dirtyLevel);
+      expect(p.isTaintSource(name), `${name} taints`).toBe(taints);
+    }
+    // A tool the preset doesn't list keeps the safe default: held, and a taint source.
+    expect(p.effectiveLevel("brand_new_tool", {}, clean).level).toBe("critical");
+    expect(p.isTaintSource("brand_new_tool")).toBe(true);
+  };
+  const R = (names: string[], level: string, dirtyLevel: string, taints: boolean, args: unknown = {}): Row[] => names.map((n) => [n, args, level, dirtyLevel, taints]);
+
+  it("github: reads run and taint, edits and comments are held once tainted, pushes, merges and approvals always ask", () => {
+    check("github", [
+      ...R(["get_me", "get_teams", "get_team_members", "ui_get", "get_file_contents", "get_commit", "get_file_blame", "get_latest_release", "get_release_by_tag",
+        "get_tag", "list_branches", "list_commits", "list_releases", "list_repository_collaborators", "list_tags", "search_code", "search_commits",
+        "search_repositories", "get_label", "issue_read", "list_issue_fields", "list_issue_types", "list_issues", "search_issues", "get_issue",
+        "list_pull_requests", "pull_request_read", "search_pull_requests", "get_pull_request", "get_pull_request_files", "get_pull_request_status",
+        "get_pull_request_comments", "get_pull_request_reviews", "search_users"], "read", "read", true),
+      ...R(["create_branch", "fork_repository", "create_repository", "issue_write", "create_issue", "update_issue", "sub_issue_write", "update_issue_status",
+        "add_issue_comment", "update_issue_comment", "create_pull_request", "update_pull_request", "update_pull_request_branch",
+        "add_comment_to_pending_review", "add_reply_to_pull_request_comment"], "write", "critical", false),
+      ...R(["pull_request_review_write", "create_pull_request_review"], "write", "critical", false, { method: "create", event: "COMMENT" }),
+      ...R(["pull_request_review_write", "create_pull_request_review"], "critical", "critical", false, { method: "create", event: "approve" }),
+      ...R(["pull_request_review_write"], "write", "critical", false, { method: "resolve_thread", threadId: "PRRT_1" }),
+      ...R(["pull_request_review_write"], "critical", "critical", false, { method: "create", event: ["APPROVE"] }),
+      // mapstructure matches keys in any case, so every spelling of event and method is checked.
+      ...R(["pull_request_review_write"], "critical", "critical", false, { method: "create", Event: "APPROVE" }),
+      ...R(["pull_request_review_write"], "critical", "critical", false, { method: "create", EVENT: "Approve" }),
+      ...R(["pull_request_review_write"], "critical", "critical", false, { method: "create", event: "COMMENT", eVeNt: "APPROVE" }),
+      ...R(["pull_request_review_write"], "critical", "critical", false, { method: "create", event: 1 }),
+      // submit_pending submits a review created earlier, possibly as an approval: always held, with or without event.
+      ...R(["pull_request_review_write"], "critical", "critical", false, { method: "submit_pending" }),
+      ...R(["pull_request_review_write"], "critical", "critical", false, { Method: "SUBMIT_PENDING", event: "COMMENT" }),
+      ...R(["pull_request_review_write"], "critical", "critical", false, { method: ["create"] }),
+      ...R(["pull_request_review_write"], "write", "critical", false, { method: "delete_pending" }),
+      ...R(["create_or_update_file", "push_files", "delete_file", "merge_pull_request", "delete_repository"], "critical", "critical", false),
+    ], true);
+  });
+
+  it("slack: reads run and taint, posting always asks, a reaction is held once tainted", () => {
+    check("slack", [
+      ...R(["slack_list_channels", "slack_get_channel_history", "slack_get_thread_replies", "slack_get_users", "slack_get_user_profile"], "read", "read", true),
+      ...R(["slack_add_reaction"], "write", "critical", false),
+      ...R(["slack_post_message", "slack_reply_to_thread"], "critical", "critical", false),
+    ], true);
+  });
+
+  it("postgres: one read statement runs and taints; anything else always asks", () => {
+    check("postgres", [
+      ...R(["query"], "read", "read", true, { sql: "SELECT id, note FROM orders WHERE id = 1;" }),
+      ...R(["query"], "critical", "critical", true, { sql: "COMMIT; DROP TABLE orders" }),
+    ], true);
+    for (const sql of ["select 1", "  WITH t AS (SELECT 1) SELECT * FROM t  ;  ", "EXPLAIN SELECT * FROM a", "show search_path", "TABLE orders", "VALUES (1)",
+      "SELECT CASE WHEN a THEN 1 ELSE 0 END FROM t", "SELECT copy_count, ended_at FROM t", "SELECT count(*), max(a), lower(b) FROM t WHERE c IN (SELECT 1)",
+      "SELECT 'drop table t, pg_sleep(1)' AS s", "SELECT 'it''s' FROM t", "SELECT * FROM t WHERE note = 'insert into x'",
+      "SELECT cast(a AS int), coalesce(b, 0) FROM t", "SELECT date_trunc('day', now())", "SELECT 'x'::regclass", "SELECT count(*) FILTER (WHERE a > 1) OVER (PARTITION BY b) FROM t",
+      "SELECT * FROM t WHERE EXISTS (SELECT 1) AND a IN (1, 2)"]) expect(sqlLevel({ sql }), sql).toBe("read");
+    for (const sql of [
+      // More than one statement, or not a read.
+      "SELECT 1; DELETE FROM t", "COMMIT; DROP SCHEMA public CASCADE", "SELECT ';'", "DELETE FROM t", "UPDATE t SET a = 1", "INSERT INTO t VALUES (1)",
+      "DROP TABLE t", "COPY t TO PROGRAM 'x'", "", "   ;", "CALL p()", "DO $$ BEGIN END $$",
+      // Comments, quoted or escaped names, dollar quoting, backslashes, unbalanced quotes.
+      "-- hi\nSELECT 1", "/* x */ SELECT 1", "SELECT 1 -- x", "SELECT dblink_exec/**/('x')", `SELECT U&"dblink_exe\\0063"('dbname=x','DROP TABLE t')`,
+      "SELECT u&'\\0041'", `SELECT "dblink_exec"('dbname=x', 'DROP TABLE t')`, `SELECT * FROM "t"`, "SELECT $$x$$", "SELECT E'\\x41'", "SELECT 'abc",
+      // Writes hidden in a CTE, EXPLAIN ANALYZE, SELECT INTO, locking reads, session changes.
+      "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", "WITH d AS (INSERT INTO t VALUES (1) RETURNING id) SELECT id FROM d",
+      "EXPLAIN ANALYZE DELETE FROM t", "EXPLAIN ANALYZE SELECT 1", "EXPLAIN (ANALYZE) SELECT 1", "SELECT * INTO new_t FROM t", "SELECT * FROM t FOR UPDATE",
+      "SELECT 'a;b'",
+      // Function calls that are not on the short safe list.
+      "SELECT dblink_exec('dbname=x', 'DROP TABLE t')", "SELECT DBLINK('x', 'y')", "SELECT pg_terminate_backend(42)", "SELECT lo_export(1, '/tmp/x')",
+      "SELECT set_config('a', 'b', false)", "SELECT pg_stat_file('postgresql.conf')", "SELECT query_to_xml('select ' || 'secret from t', true, false, '')",
+      "SELECT query_to_xml_and_xmlschema('select 1', true, false, '')", "SELECT pg_advisory_lock(1)", "SELECT pg_advisory_xact_lock(1)", "SELECT pg_sleep(10)",
+      "SELECT pg_sleep_for('1 hour')", "SELECT pg_switch_wal()", "SELECT pg_create_restore_point('x')", "SELECT pg_logical_emit_message(true, 'x', 'y')",
+      "SELECT pg_drop_replication_slot('s')", "SELECT lo_get(1)", "SELECT lo_from_bytea(0, 'x')", "SELECT lo_creat(-1)", "SELECT nextval ('s')",
+      "SELECT t.func(1) FROM t", "SELECT t . count(1) FROM t", "SELECT U&\"x\" FROM t", "SELECT $$x$$ AS a", "SELECT $tag$x$tag$",
+      "SELECT left(a, 2) FROM t", "SELECT row(1, 2)", "SELECT pg_catalog.count(*) FROM t", "SELECT public.lower(a) FROM t", "SELECT myschema.max(a) FROM t",
+    ]) expect(sqlLevel({ sql }), sql).toBe("critical");
+    for (const args of [undefined, null, {}, { sql: 1 }, { sql: ["SELECT 1"] }, { query: "SELECT 1" }]) expect(sqlLevel(args)).toBe("critical");
+  });
+
+  it("presets are separate: a github tool is not listed by the slack preset", () => {
+    expect(toPolicy(applyPreset({}, "slack").policy).tools!.push_files).toBeUndefined();
+    expect(Object.keys(PRESETS)).toEqual(["filesystem", "github", "slack", "postgres"]);
+  });
+
+  for (const [preset, read, readArgs, held, heldArgs, always, alwaysArgs] of [
+    ["github", "issue_read", { method: "get", owner: "o", repo: "r", issue_number: 1 }, "add_issue_comment", { owner: "o", repo: "r", issue_number: 1, body: "hi" }, "merge_pull_request", { owner: "o", repo: "r", pullNumber: 1 }],
+    ["slack", "slack_get_channel_history", { channel_id: "C1" }, "slack_add_reaction", { channel_id: "C1", timestamp: "1.2", reaction: "eyes" }, "slack_post_message", { channel_id: "C1", text: "hi" }],
+    ["postgres", "query", { sql: "SELECT 1" }, "query", { sql: "SELECT 2" }, "query", { sql: "COMMIT; DROP TABLE t" }],
+  ] as const) {
+    it(`--preset ${preset}: a read runs and taints, then writes are held; always-ask and unknown tools are held`, async () => {
+      const s = new Session(tmp(), null, ["--preset", preset]);
+      await s.init();
+      if (preset !== "postgres") {
+        // While clean, the write is passed on (the fake server answers that it doesn't know the tool).
+        expect((await s.call(held, heldArgs)).error?.message).toContain(`unknown tool ${held}`);
+      } else {
+        // While clean, a query that is not a plain read is held and never reaches the server.
+        const w = await s.call("query", { sql: "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d" });
+        expect(text(w)).toContain("needs a person's approval");
+        expect(s.executed("query")).toHaveLength(0);
+      }
+      const al = await s.call(always, alwaysArgs);
+      expect(text(al)).toContain("needs a person's approval");
+      expect((await s.call(read, readArgs)).error?.message).toContain(`unknown tool ${read}`);
+      if (preset === "postgres") {
+        // query stays a read after taint: reading cannot carry data out.
+        expect((await s.call(held, heldArgs)).error?.message).toContain("unknown tool query");
+      } else {
+        expect(text(await s.call(held, heldArgs))).toContain("needs a person's approval");
+      }
+      expect(text(await s.call("mystery", {}))).toContain("needs a person's approval");
+      expect(s.stderr).not.toContain("no --config or --preset given");
+    });
+  }
 });
 
 describe("mcp proxy: alerts", () => {
