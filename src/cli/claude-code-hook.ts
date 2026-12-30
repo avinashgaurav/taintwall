@@ -435,15 +435,15 @@ function hostOf(raw: unknown): string | null {
   try { return new URL(raw).hostname.replace(/[^A-Za-z0-9.:[\]-]/g, "").slice(0, 100) || null; } catch { return null; }
 }
 
-/** Fixed warnings when a call touches taintwall's own records or Claude Code's settings. */
 /** Codex and Copilot hook settings: removing taintwall from them switches it off. */
 export const AGENT_SETTINGS = /\.codex[\\/]+(hooks\.json|config\.toml)|\.github[\\/]+hooks[\\/]|\.copilot[\\/]+(hooks|settings\.json|config\.json)|\.github[\\/]+copilot[\\/]+settings\.json/;
 
+/** Fixed warnings when a call touches taintwall's own records or an agent's hook settings. */
 function selfWarnings(input: unknown, stateDir: string, dir: string): string[] {
   const text = headTail(toText(input ?? ""), 50_000);
   const out: string[] = [];
   if (/taintwall[\s\S]{0,200}--clear/.test(text)) out.push("This call clears taintwall's taint record. Allow it only if you asked for that yourself.");
-  else if ([resolve(stateDir), resolve(dir), ".taintwall", MARKER, "claude-code.json", "codex.json", "copilot.json"].some((s) => text.includes(s))) out.push("This call touches taintwall's own records or config. Allow it only if you asked for that yourself.");
+  else if ([resolve(stateDir), resolve(dir), ".taintwall", MARKER, "claude-code.json", join(dir, "codex.json"), join(dir, "copilot.json")].some((s) => text.includes(s))) out.push("This call touches taintwall's own records or config. Allow it only if you asked for that yourself.");
   if (/\.claude[\\/]+settings(\.local)?\.json|\.claude\.json/.test(text)) out.push("This call touches Claude Code settings, which could remove this hook.");
   if (AGENT_SETTINGS.test(text)) out.push("This call touches a coding agent's hook settings (Codex or Copilot), which could remove this hook.");
   return out;
@@ -935,11 +935,17 @@ export async function runHookCli(argv: string[], io: HookCliIo, env: NodeJS.Proc
   if (pending) {
     if (configError) { io.err(`taintwall hook codex: ${configError}`); return 2; }
     const { pendingHolds } = await import("./agent-hooks.js");
-    const holds = pendingHolds(stateDir);
+    const holds = await pendingHolds(stateDir);
     if (!holds.length) { io.out(`No held Codex calls in ${show(stateDir, 200)}. (Holds last 10 minutes. If Codex runs with another TAINTWALL_DIR, pass --dir.)`); return 0; }
     io.out("Held Codex calls (check each one before you approve it):");
-    for (const h of holds) io.out(`  ${h.code}  ${h.approved ? "[approved, waiting for Codex to retry] " : ""}${h.ageSeconds}s ago  ${h.summary}`);
-    io.out("To let one through once: taintwall hook codex --approve <code>, then tell Codex to try again.");
+    for (const h of holds) {
+      io.out("");
+      io.out(`  ${h.approved ? "[approved, waiting for Codex to retry]" : `code ${h.code}`}  (${h.ageSeconds}s ago)`);
+      for (const line of h.summary.split("\n")) io.out(`    ${line}`);
+    }
+    io.out("");
+    io.out("To let one through once: taintwall hook codex --approve <code>, then tell Codex to try again. Running");
+    io.out("--pending again makes new codes.");
     return 0;
   }
 

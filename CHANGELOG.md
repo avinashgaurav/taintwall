@@ -6,9 +6,10 @@
   hook's taint and secret guard for those agents, with each agent's input and output shapes, their own config
   (`~/.taintwall/codex.json`, `copilot.json`) and state folders. Codex hooks cannot ask (Codex runs the tool on an
   "ask"), so a call that needs your OK is blocked and held; Codex is told only to ask you to run
-  `taintwall hook codex --pending`, which shows the held calls (redacted) with their codes, and
-  `taintwall hook codex --approve <code>` lets that exact call through once, within 10 minutes. Holds are signed and
-  checked; Codex calls that reach taintwall itself are denied outright. Unknown Codex tools are checked as shell
+  `taintwall hook codex --pending`, which shows each held call in full (redacted) with a fresh code (hold files keep
+  only its hash), and `taintwall hook codex --approve <code>` lets that exact call through once, within 10 minutes.
+  Holds are signed and checked, at most 10 waiting per session; a call too long to show in full is refused. Codex
+  commands that plainly reach taintwall are denied (a speed bump; Codex's sandbox is the wall). Unknown Codex tools are checked as shell
   commands, and `apply_patch` file by file. Copilot hook entries pass `--event pre|post|failure` (camelCase payloads
   name no event); PascalCase events are read by name; tool names are mapped, unknown tools need an OK once tainted,
   and the answer carries Copilot's top-level `permissionDecision`. Edits to Codex or Copilot hook settings now get a

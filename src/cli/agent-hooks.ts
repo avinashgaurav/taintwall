@@ -4,10 +4,11 @@
 //
 //   Codex CLI: same JSON as Claude Code (session_id, tool_name, tool_input, tool_response). Its hooks cannot ask the
 //   person ("ask" is parsed but not supported, and the tool runs), so a call that needs an OK is denied and held. The
-//   model is told only to ask the user to run `taintwall hook codex --pending` in their own terminal; the code that
-//   approves the call is shown there, never to the model. An approval is tied to the exact raw call (session, tool,
-//   input, folder), signed with the state folder's key, and used once within 10 minutes. Codex calls that touch
-//   taintwall itself (its approve, pending or clear commands, its folder) are denied outright.
+//   model is told only to ask the user to run `taintwall hook codex --pending` in their own terminal, which shows each
+//   held call in full and makes a fresh code for it; hold files keep only a hash of the code. An approval is tied to
+//   the exact raw call (session, tool, input, folder), signed, and used once within 10 minutes. Codex calls that
+//   plainly reach taintwall (its approve, pending or clear commands, its folder) are denied: a speed bump against a
+//   model that can run any command as you, not a wall (see the same-user limit below).
 //
 //   Copilot CLI: camelCase events (preToolUse: sessionId, toolName, toolArgs; postToolUse: toolResult) or the
 //   PascalCase events (Claude-style fields and tool names). A camelCase payload names no event, so each hook entry
@@ -66,7 +67,7 @@ export function parsePatch(text: string): PatchFile[] {
     } else if (mv) {
       cur = { op: "move", path: mv[1]!.trim(), added: "" };
       files.push(cur);
-    } else if (cur && line.startsWith("+") && !line.startsWith("+++")) {
+    } else if (cur && line.startsWith("+")) {   // Codex patches have no "+++" headers, so every "+" line is content
       cur.added += `${line.slice(1)}\n`;
     }
   }
@@ -209,9 +210,14 @@ const decisionJson = (agent: AgentName, d: "ask" | "deny", reason: string): stri
 
 const APPROVAL_TTL = 10 * 60_000;
 const MAX_PENDING = 50;
+const MAX_PER_SESSION = 10;
+/** Longest call that can be held for approval; a longer one is denied, since the person could not read it all. */
+export const MAX_HELD_CALL = 4000;
+const ID_RE = /^[0-9a-f]{32}$/;
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const CODE_RE = /^[A-HJ-NP-Z2-9]{8}$/;
-interface Hold { version: 1; code: string; callHash: string; createdAt: number; summary: string; approved: boolean; sig: string }
+/** A held call. `id` names the file; `codeHash` is the hash of the code `--pending` last showed (empty until then). */
+interface Hold { version: 2; id: string; codeHash: string; session: string; callHash: string; createdAt: number; summary: string; approved: boolean; sig: string }
 const holdDir = (stateDir: string) => join(stateDir, "holds");
 
 /** The call a hold stands for: the raw input as the agent sent it (session, tool, input, folder). */
@@ -223,18 +229,29 @@ export function callHashOf(stdin: string): string {
 }
 
 const newCode = (): string => Array.from({ length: 8 }, () => ALPHABET[randomInt(ALPHABET.length)]).join("");
-const signHold = (key: string, h: Omit<Hold, "sig">) => createHmac("sha256", key).update(stableStringify({ ...h, sig: undefined })).digest("hex");
+const codeHashOf = (code: string) => sha256Hex(`taintwall-hold-code\n${code}`);
+const signHold = (key: string, h: Omit<Hold, "sig">) => createHmac("sha256", key).update(`taintwall-hold-v2\n${stableStringify({ ...h, sig: undefined })}`).digest("hex");
 
-/** A redacted one-line description of a call, for --pending. */
-export function summarize(stdin: string): string {
+/** A redacted description of a call, for --pending: the whole command, path or input (null if longer than
+ *  MAX_HELD_CALL, so it cannot be shown in full). */
+export function summarize(stdin: string): string | null {
+  const s = describeCall(stdin);
+  return s.length > MAX_HELD_CALL ? null : s;
+}
+
+function describeCall(stdin: string): string {
   try {
     const v = JSON.parse(stdin) as Record<string, unknown>;
     const ti = obj(v.tool_input);
     const tool = String(v.tool_name ?? "(unknown tool)").slice(0, 60);
-    if (tool === "apply_patch") return `apply_patch: ${parsePatch(patchText(v.tool_input)).map((f) => `${f.op} ${f.path}`).join(", ").slice(0, 300) || "(no file headers)"}`;
+    if (tool === "apply_patch") {
+      const files = parsePatch(patchText(v.tool_input));
+      if (!files.length) return redactText(`apply_patch (no file headers):\n${patchText(v.tool_input)}`).text;
+      return redactText(`apply_patch:\n${files.map((f) => `  ${f.op} ${f.path}${f.added ? `\n${f.added.split("\n").map((l) => `    + ${l}`).join("\n")}` : ""}`).join("\n")}`).text;
+    }
     const cmd = commandText(SHELL_ARGS(ti));
-    const detail = typeof cmd === "string" ? cmd : typeof ti.file_path === "string" ? ti.file_path : typeof ti.url === "string" ? ti.url : stableStringify(ti);
-    return show(`${tool}: ${detail}`, 300);
+    const detail = typeof cmd === "string" ? cmd : stableStringify(ti);
+    return redactText(`${tool}: ${detail}`).text;
   } catch { return "(a call taintwall could not read)"; }
 }
 
@@ -247,7 +264,8 @@ function readHolds(dir: string, key: string, now: number): Hold[] {
     try {
       const st = lstatSync(p);
       const h = JSON.parse(readFileSync(p, "utf8")) as Hold;
-      const ok = st.isFile() && h?.version === 1 && typeof h.code === "string" && CODE_RE.test(h.code) && f === `${h.code}.json`
+      const ok = st.isFile() && h?.version === 2 && typeof h.id === "string" && ID_RE.test(h.id) && f === `${h.id}.json`
+        && typeof h.codeHash === "string" && typeof h.session === "string"
         && typeof h.callHash === "string" && typeof h.summary === "string" && typeof h.approved === "boolean"
         && Number.isFinite(h.createdAt) && now - h.createdAt >= 0 && now - h.createdAt <= APPROVAL_TTL
         && typeof h.sig === "string" && safeEqual(h.sig, signHold(key, h));
@@ -258,11 +276,12 @@ function readHolds(dir: string, key: string, now: number): Hold[] {
 }
 
 function writeHold(dir: string, key: string, h: Omit<Hold, "sig">): void {
-  writeFileAtomic(join(dir, `${h.code}.json`), `${JSON.stringify({ ...h, sig: signHold(key, h) })}\n`);
+  writeFileAtomic(join(dir, `${h.id}.json`), `${JSON.stringify({ ...h, sig: signHold(key, h) })}\n`);
 }
+const dropHold = (dir: string, h: Hold) => { try { unlinkSync(join(dir, `${h.id}.json`)); } catch { /* gone */ } };
 
 /** An approved hold for this call: used up and true. Otherwise the call is held (a new hold, or the one waiting). */
-async function takeOrHold(stateDir: string, callHash: string, summary: string, now: number): Promise<boolean> {
+async function takeOrHold(stateDir: string, callHash: string, session: string, summary: string, now: number): Promise<boolean> {
   const dir = holdDir(stateDir);
   ensurePrivateDir(stateDir);
   ensurePrivateDir(dir);
@@ -270,20 +289,32 @@ async function takeOrHold(stateDir: string, callHash: string, summary: string, n
   return withFileLock(join(dir, ".lock"), () => {
     const all = readHolds(dir, key, now);
     const ok = all.find((h) => h.callHash === callHash && h.approved);
-    if (ok) { unlinkSync(join(dir, `${ok.code}.json`)); return true; }
+    if (ok) { dropHold(dir, ok); return true; }
     if (all.some((h) => h.callHash === callHash)) return false;
-    for (const old of all.slice(0, Math.max(0, all.length - MAX_PENDING + 1))) { try { unlinkSync(join(dir, `${old.code}.json`)); } catch { /* gone */ } }
-    writeHold(dir, key, { version: 1, code: newCode(), callHash, createdAt: now, summary, approved: false });
+    // Room for the new hold: only waiting (not approved) holds are dropped, oldest first, at most 10 per session.
+    const waiting = all.filter((h) => !h.approved);
+    const mine = waiting.filter((h) => h.session === session);
+    for (const old of mine.slice(0, Math.max(0, mine.length - MAX_PER_SESSION + 1))) dropHold(dir, old);
+    const rest = readHolds(dir, key, now).filter((h) => !h.approved);
+    for (const old of rest.slice(0, Math.max(0, rest.length - MAX_PENDING + 1))) dropHold(dir, old);
+    writeHold(dir, key, { version: 2, id: randomBytesHex(16), codeHash: "", session, callHash, createdAt: now, summary, approved: false });
     return false;
   });
 }
 
-/** The calls waiting for an OK, newest last. For `taintwall hook codex --pending`. */
-export function pendingHolds(stateDir: string, now = Date.now()): { code: string; summary: string; ageSeconds: number; approved: boolean }[] {
+const randomBytesHex = (n: number) => Array.from({ length: n }, () => randomInt(256).toString(16).padStart(2, "0")).join("");
+
+/** The calls waiting for an OK, newest last, each with a fresh code (only its hash is kept). For
+ *  `taintwall hook codex --pending`. */
+export async function pendingHolds(stateDir: string, now = Date.now()): Promise<{ code: string; summary: string; ageSeconds: number; approved: boolean }[]> {
   const dir = holdDir(stateDir);
   if (!existsSync(dir)) return [];
   const key = loadOrCreateKey(stateDir);
-  return readHolds(dir, key, now).map((h) => ({ code: h.code, summary: h.summary, ageSeconds: Math.round((now - h.createdAt) / 1000), approved: h.approved }));
+  return withFileLock(join(dir, ".lock"), () => readHolds(dir, key, now).map((h) => {
+    const code = h.approved ? "" : newCode();
+    if (!h.approved) { const { sig: _s, ...rest } = h; writeHold(dir, key, { ...rest, codeHash: codeHashOf(code) }); }
+    return { code, summary: h.summary, ageSeconds: Math.round((now - h.createdAt) / 1000), approved: h.approved };
+  }));
 }
 
 /** `taintwall hook codex --approve <code>`: lets one held call through. Returns its summary, or null. */
@@ -294,7 +325,8 @@ export async function approveCode(stateDir: string, code: string, now = Date.now
   if (!existsSync(dir)) return null;
   const key = loadOrCreateKey(stateDir);
   return withFileLock(join(dir, ".lock"), () => {
-    const h = readHolds(dir, key, now).find((x) => x.code === c);
+    const want = codeHashOf(c);
+    const h = readHolds(dir, key, now).find((x) => !x.approved && x.codeHash && safeEqual(x.codeHash, want));
     if (!h) return null;
     const { sig: _sig, ...rest } = h;
     writeHold(dir, key, { ...rest, approved: true });
@@ -308,16 +340,21 @@ export function touchesTaintwall(claudeInput: string, stateDir: string, dir: str
   let v: HookInput;
   try { v = JSON.parse(claudeInput) as HookInput; } catch { return false; }
   const ti = obj(v.tool_input);
-  const places = [resolve(stateDir), resolve(dir), ".taintwall"];
+  const roots = [resolve(stateDir), resolve(dir)];
+  const inRoot = (p: string) => roots.some((r) => p === r || p.startsWith(`${r}/`) || p.startsWith(`${r}\\`));
+  const TW_DIR = /(^|[\s"'=:/\\])\.taintwall([/\\\s"']|$)/;
   if (v.tool_name === "Bash" || v.tool_name === "PowerShell") {
     const cmd = String(ti.command ?? "");
-    return /--(approve|pending|clear(-all)?)\b/.test(cmd) || /\bhook\s+(codex|claude-code|copilot)\b/.test(cmd) || places.some((p) => cmd.includes(p));
+    const flag = /--(approve|pending|clear(-all)?)(?=[=\s"']|$)/.test(cmd);
+    const names = /taintwall|\bhook\s+(codex|claude-code|copilot)\b/.test(cmd);
+    return (flag && names) || TW_DIR.test(cmd) || roots.some((r) => cmd.includes(r));
   }
   const paths = [ti.file_path, ti.notebook_path, ti.path].filter((p): p is string => typeof p === "string");
-  return paths.some((p) => places.some((x) => resolve(p).startsWith(x) || p.includes(x)));
+  return paths.some((p) => inRoot(resolve(p)) || TW_DIR.test(p));
 }
 
 const SELF_DENY = "taintwall blocked this call: it would reach taintwall's own commands or files. Only the user can do that, in their own terminal. Tell the user. Do not try another way.";
+const TOO_LONG = "taintwall blocked this call: it needs the user's OK, but it is too long for them to read in full, so it cannot be held. Tell the user. Do not try another way.";
 
 // ---------- the hook ----------
 
@@ -356,6 +393,9 @@ async function agentHookOnce(stdin: string, o: AgentHookOptions): Promise<HookRe
     stateDir,
   };
   const pre = shaped.event === "PreToolUse" || shaped.event === "";
+  const hint = o.agent === "copilot" && shaped.event === "" && !o.event
+    ? "taintwall hook copilot: this hook call named no event. Add --event pre, --event post or --event failure to each hook entry (see docs/agent-hooks.md), then run taintwall hook copilot --clear-all."
+    : null;
 
   if (o.agent === "codex" && pre && shaped.inputs.some((i) => touchesTaintwall(i, stateDir, o.dir))) {
     return { code: 0, stdout: decisionJson("codex", "deny", SELF_DENY) };
@@ -378,6 +418,7 @@ async function agentHookOnce(stdin: string, o: AgentHookOptions): Promise<HookRe
     const reason = renameAgent(String(d!.hookSpecificOutput!.permissionDecisionReason ?? ""), o.agent);
     if (RANK[pd]! > best.rank) best = { rank: RANK[pd]!, d: pd, reason };
   }
+  if (hint) errs.unshift(hint);
   const stderr = errs.length ? errs.join("\n") : undefined;
   const withErr = (r: HookResult): HookResult => (stderr ? { ...r, stderr } : r);
 
@@ -386,7 +427,11 @@ async function agentHookOnce(stdin: string, o: AgentHookOptions): Promise<HookRe
   if (best.d === "deny") return withErr({ code, stdout: decisionJson("codex", "deny", best.reason) });
 
   // Codex and an ask: hold the call, or let it through if the person approved this exact call.
-  const allowed = await takeOrHold(stateDir, callHashOf(stdin), summarize(stdin), now);
+  const summary = summarize(stdin);
+  if (summary === null) return withErr({ code, stdout: decisionJson("codex", "deny", `${best.reason} ${TOO_LONG}`) });
+  let session = "";
+  try { session = sha256Hex(String((JSON.parse(stdin) as Record<string, unknown>).session_id ?? "")); } catch { /* none */ }
+  const allowed = await takeOrHold(stateDir, callHashOf(stdin), session, summary, now);
   if (allowed) {
     await auditUse(stateDir, stdin, now);
     return withErr({ code });
@@ -403,6 +448,6 @@ async function auditUse(stateDir: string, stdin: string, now: number): Promise<v
     const key = loadOrCreateKey(stateDir);
     let sid = "(unknown session)", tool = "(unknown tool)";
     try { const v = JSON.parse(stdin) as Record<string, unknown>; sid = String(v.session_id ?? sid).slice(0, 200); tool = String(v.tool_name ?? tool).slice(0, 100); } catch { /* keep defaults */ }
-    await store.append((prev, seq) => sealAuditEvent({ at: now, requester: "codex", agent: "codex", runId: sid, tool, outcome: "approved", reason: `held call let through once after taintwall hook codex --approve: ${summarize(stdin)}` }, prev, seq, key, store.chainId));
+    await store.append((prev, seq) => sealAuditEvent({ at: now, requester: "codex", agent: "codex", runId: sid, tool, outcome: "approved", reason: `held call let through once after taintwall hook codex --approve: ${(summarize(stdin) ?? "(long call)").slice(0, 1000)}` }, prev, seq, key, store.chainId));
   } catch { /* the call is already approved; a failed audit write must not block it */ }
 }

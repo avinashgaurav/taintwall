@@ -28,14 +28,19 @@ tell me to try again.
 In your own terminal:
 
 ```bash
-taintwall hook codex --pending           # held calls, redacted, each with a code
+taintwall hook codex --pending           # held calls in full (redacted), each with a fresh code
 taintwall hook codex --approve K7Q2XM4P  # let that one call through
 ```
 
 Then tell Codex to retry. That exact call (same session, tool, input and folder) goes through once, within 10
-minutes. The code is shown only by `--pending`, never to Codex. Holds are signed with the state folder's key; a hold
-that is edited, expired or malformed is dropped. A Codex call that reaches taintwall itself (`--approve`, `--pending`,
-`--clear`, `taintwall hook ...`, or a path in `~/.taintwall`) is denied outright, with no hold.
+minutes. `--pending` shows the whole call (up to 4,000 characters; a longer call is refused, not held, since you could
+not read it all) and makes a new code each time you run it; hold files keep only a hash of the code, and Codex is never
+shown it. Holds are signed; a hold that is edited, expired or malformed is dropped. Each session can have at most 10
+waiting holds, and an approved hold is never pushed out by new ones.
+
+A Codex command that plainly reaches taintwall (`taintwall ... --approve`, `--pending` or `--clear`, or a path in
+`~/.taintwall`) is denied with no hold. This is a speed bump, not a wall: a model that can run any command as you can
+spell its way around a text check (see Limits). Codex's sandbox is what stops it.
 
 Paste into `~/.codex/hooks.json` (every project) or a trusted project's `.codex/hooks.json`, merged with any hooks you
 have:
