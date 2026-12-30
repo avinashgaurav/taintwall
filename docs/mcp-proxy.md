@@ -468,6 +468,40 @@ accounts with access to your profile folder may read the files. The encryption s
   it with a key from the Keychain would mean a second macOS dialog on every start, so it is not done; it is the same
   threat as that program reading the Keychain.
 
+## Over-broad GitHub tokens
+
+An agent rarely needs a token that can delete repositories or manage your organisation, but many GitHub tokens can.
+For a GitHub server (`--preset github`, the `github-mcp-server` program or image, or the
+`@modelcontextprotocol/server-github` package), `taintwall-mcp` checks the token it gives the server (`GITHUB_PERSONAL_ACCESS_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_PAT`, from the secret store or
+the environment) before the server starts:
+
+```
+[taintwall-mcp] the GitHub token in GITHUB_PERSONAL_ACCESS_TOKEN can do far more than an agent needs. It can: delete
+repositories (delete_repo); manage your organisations, their members and settings (admin:org).
+```
+
+| `--token-check` | What happens |
+| :- | :- |
+| `warn` (default) | The warning above, shown even with `--quiet` (other notes follow `--quiet`). Nothing else changes. |
+| `hold` | Also: unless the check proves the token has no risky scopes, every tool the config or preset lists as not read-only waits for your OK on every call, tainted or not, and a relaxed `defaultLevel` goes back to `critical`. So a failed check, a token that reports no scopes, or no token found all hold. |
+| `off` | No check. |
+
+How: one `GET https://api.github.com/user` with the token; GitHub lists a classic token's scopes in the
+`X-OAuth-Scopes` header. The token goes only to GitHub, which the server sends it to anyway, and is never printed. The
+risky scopes are `delete_repo`, `delete:packages`, `admin:org`, `admin:enterprise`, `admin:repo_hook`,
+`admin:org_hook`, `admin:public_key`, `admin:gpg_key`, `admin:ssh_signing_key`, `write:public_key`, `write:gpg_key`,
+`write:ssh_signing_key`, `write:packages`, `workflow`, `user`, `site_admin`, `codespace`, `manage_runners:org`,
+`manage_runners:enterprise` and `manage_billing:enterprise`. `repo` is not on the list: almost every agent token has
+it, though it reaches every repository you can. Classic (`ghp_`) and OAuth (`gho_`, from a GitHub login in an editor)
+tokens list their scopes. A fine-grained token (`github_pat_...`) or GitHub App token reports none, so it is noted,
+not flagged: check its permissions at github.com/settings/tokens. If GitHub answers with an error or does not answer
+in 5 seconds, the server starts and the log says the check could not be made. A server set up for GitHub Enterprise
+Server (`GITHUB_HOST`, `--gh-host`) is skipped, so its token never goes to github.com. Remote servers (`--remote`)
+are not checked yet.
+
+The fix is a narrower token: a fine-grained token limited to the repositories the agent works on, with only the
+permissions its tools need.
+
 ## Remote servers
 
 For a server that runs on the web (MCP's Streamable HTTP transport), give `--remote` and its address instead of a
