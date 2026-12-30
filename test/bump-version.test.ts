@@ -1,6 +1,6 @@
 // scripts/bump-version.mjs, run against a temp copy of the files it edits.
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -107,6 +107,35 @@ describe("bump-version", () => {
   it("rejects a bad version and the current version", () => {
     expect(run("1.2").status).toBe(2);
     expect(run(current).status).toBe(2);
+  });
+
+  it("fails when taintwall-mcp is not at the current version, writing nothing", () => {
+    const f = "packages/taintwall-mcp/package.json";
+    writeFileSync(join(dir, f), read(f).replace(`"version": "${current}"`, `"version": "0.0.1"`));
+    const r = run(next);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("taintwall-mcp/package.json version: 0.0.1");
+    expect(json("package.json").version).toBe(current);
+  });
+
+  it("refuses a downgrade", () => {
+    const r = run("0.0.1");
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("downgrade");
+  });
+
+  it("refuses a pre-release unless --allow-prerelease is passed", () => {
+    const r = run(`${next}-rc.1`);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("--allow-prerelease");
+    expect(json("package.json").version).toBe(current);
+    expect(run(`${next}-rc.1`, "--allow-prerelease").status).toBe(0);
+    expect(json("package.json").version).toBe(`${next}-rc.1`);
+  });
+
+  it("leaves no temp files behind", () => {
+    expect(run(next).status).toBe(0);
+    for (const f of files) expect(existsSync(join(dir, `${f}.bump-tmp`)), f).toBe(false);
   });
 
   it("--check lists every field that disagrees with the tag", () => {

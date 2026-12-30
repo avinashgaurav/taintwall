@@ -4,6 +4,9 @@ A release is one tag push. `.github/workflows/release.yml` then checks the tag, 
 `taintwall` and `taintwall-mcp` to npm (trusted publishing, with provenance), publishes
 `packages/taintwall-mcp/server.json` to the MCP Registry, and creates the GitHub release from the CHANGELOG.
 
+The build and tests run in a job with no publish credential. It packs both packages; the publishing job only
+uploads those tarballs and runs no project code (no install, no build, no lifecycle scripts).
+
 ## Steps
 
 1. On a branch, bump every version field and pin, and turn `## Unreleased` in CHANGELOG.md into the release heading:
@@ -19,7 +22,8 @@ A release is one tag push. `.github/workflows/release.yml` then checks the tag, 
 
 2. Open a PR named `Release 0.7.0`, let CI pass, and merge it to main.
 
-3. Tag the merge commit on main and push the tag:
+3. Right after the merge, tag the merge commit on main and push the tag. Do not wait: the merged docs and the
+   Gemini extension already pin `taintwall@0.7.0`, which does not exist on npm until the release runs.
 
    ```
    git switch main && git pull
@@ -29,7 +33,9 @@ A release is one tag push. `.github/workflows/release.yml` then checks the tag, 
 
 4. Watch the `release` run in the Actions tab.
 
-A version with a hyphen (`0.7.0-rc.1`) is published under the npm `next` tag and marked as a pre-release on GitHub.
+**Pre-releases.** A version with a hyphen (`0.7.0-rc.1`) needs `--allow-prerelease`, is published under the npm
+`next` tag and is marked as a pre-release on GitHub. Avoid them unless you need one: the bump also moves the pins in
+the docs and the Gemini extension to the pre-release, and the MCP Registry lists it as the server's newest version.
 
 ## What the workflow checks
 
@@ -44,8 +50,8 @@ fix it on main, and tag again.
 ## If a publishing job fails
 
 Fix the cause (for example a trusted publisher setting on npmjs.com), then open the failed run and click
-**Re-run failed jobs**. Do not push a new tag or start a new run for the same version: npm trusted publishing is
-tied to the tag push event of this workflow. Each publishing step checks first and skips what already exists
+**Re-run failed jobs**. Do not push a new tag or start a new run for the same version. npm trusts this repository
+and the workflow filename `release.yml`; renaming the file breaks publishing until the npm setting is updated. Each publishing step checks first and skips what already exists
 (the npm version, the MCP Registry version, the GitHub release), so a re-run only does what is missing.
 
 There is no manual trigger on purpose.
@@ -57,8 +63,9 @@ There is no manual trigger on purpose.
    environment left empty. Do the same for `taintwall-mcp`.
 2. **Then lock npm tokens out (recommended).** In the same settings page choose "Require two-factor authentication
    and disallow tokens", for both packages. Trusted publishing keeps working.
-3. **Tag protection (recommended).** Repository Settings > Rules > Rulesets: a tag ruleset for `v*` that restricts
-   creation and deletion to you.
+3. **Tag protection (recommended).** Repository Settings > Rules > Rulesets > New tag ruleset: target `v*`, turn on
+   **Restrict creations** and **Restrict deletions**, and add yourself to the bypass list. Then only you can push or
+   delete release tags.
 4. Nothing to set up for the MCP Registry: `mcp-publisher login github-oidc` proves the repository owns the
    `io.github.avinashgaurav/*` namespace. No secrets are needed for any step.
 
