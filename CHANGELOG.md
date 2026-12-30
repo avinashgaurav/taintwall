@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (2026-12-30)
+
+Secret guard for coding agents, hooks for Codex CLI and Copilot CLI, token checks, `taintwall init` and
+`taintwall audit export`. No breaking API changes. **One behaviour change:** the Claude Code hook's secret guard is on
+by default, so after upgrading you get prompts before Claude reads `.env` and keys or sends a secret out; set
+`"secretReads": "allow"` and `"secretsOut": "off"` in `claude-code.json` for the 0.7.0 behaviour. The settings
+snippet's matchers grew; run `taintwall init claude-code` to see them.
 
 - **Codex and Copilot hooks tested for real** (`codex exec` on Codex CLI 0.180.0, `copilot -p` on Copilot CLI 1.0.129;
   interactive trust prompts not tested). The docs and `taintwall init`

@@ -17,8 +17,8 @@ through taintwall first. It runs, waits for a person, or is blocked.
 ## When a call is held
 
 A held call did not run. Its result says so and gives an approval id and the commands a person runs in a terminal:
-`npx -y -p taintwall@0.7.0 taintwall-mcp show <id>`, then
-`npx -y -p taintwall@0.7.0 taintwall-mcp approve <id>` or `deny <id>`. The result itself prints the same commands without the version (`npx -y -p taintwall taintwall-mcp ...`); both forms work.
+`npx -y -p taintwall@0.8.0 taintwall-mcp show <id>`, then
+`npx -y -p taintwall@0.8.0 taintwall-mcp approve <id>` or `deny <id>`. The result itself prints the same commands without the version (`npx -y -p taintwall taintwall-mcp ...`); both forms work.
 
 1. Tell the user what you tried to do, why it was held, and the approval id. Give them the `approve` and `deny`
    commands to run in their own terminal. `/taintwall:approvals` lists what is waiting.
