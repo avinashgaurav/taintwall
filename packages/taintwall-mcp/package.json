@@ -1,0 +1,36 @@
+{
+  "name": "taintwall-mcp",
+  "mcpName": "io.github.avinashgaurav/taintwall-mcp",
+  "version": "0.6.0",
+  "description": "Short name for the taintwall MCP proxy: approve risky tool calls from any stdio MCP server. All code lives in the taintwall package.",
+  "type": "module",
+  "bin": {
+    "taintwall-mcp": "bin.js"
+  },
+  "files": [
+    "bin.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "taintwall": "^0.6.0"
+  },
+  "engines": {
+    "node": ">=20.6"
+  },
+  "license": "MIT",
+  "author": "Avinash Gaurav",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/avinashgaurav/taintwall.git"
+  },
+  "homepage": "https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ai-agents",
+    "prompt-injection",
+    "approvals",
+    "taintwall"
+  ]
+}
