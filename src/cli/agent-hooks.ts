@@ -26,7 +26,7 @@ import { redactText } from "../redact.js";
 import { stringsOf } from "../secrets.js";
 import { ensurePrivateDir, loadOrCreateKey, withFileLock, writeFileAtomic } from "../stores/file.js";
 import { safeEqual, sha256Hex, stableStringify } from "../util.js";
-import { cleanForDisplay } from "../mcp/display.js";
+import { cleanForDisplay, cleanMultiline } from "../mcp/display.js";
 import { DEFAULT_CONFIG, runClaudeCodeHook, type ClaudeCodeHookConfig, type HookInput, type HookResult } from "./claude-code-hook.js";
 
 export type AgentName = "codex" | "copilot";
@@ -235,7 +235,9 @@ const signHold = (key: string, h: Omit<Hold, "sig">) => createHmac("sha256", key
 /** A redacted description of a call, for --pending: the whole command, path or input (null if longer than
  *  MAX_HELD_CALL, so it cannot be shown in full). */
 export function summarize(stdin: string): string | null {
-  const s = describeCall(stdin);
+  // Control characters (escape sequences, carriage returns) are made visible, so a command cannot redraw the
+  // person's terminal and hide part of itself.
+  const s = cleanMultiline(describeCall(stdin));
   return s.length > MAX_HELD_CALL ? null : s;
 }
 
@@ -345,7 +347,7 @@ export function touchesTaintwall(claudeInput: string, stateDir: string, dir: str
   const TW_DIR = /(^|[\s"'=:/\\])\.taintwall([/\\\s"']|$)/;
   if (v.tool_name === "Bash" || v.tool_name === "PowerShell") {
     const cmd = String(ti.command ?? "");
-    const flag = /--(approve|pending|clear(-all)?)(?=[=\s"']|$)/.test(cmd);
+    const flag = /--(approve|pending|clear(-all)?)(?![A-Za-z0-9-])/.test(cmd);
     const names = /taintwall|\bhook\s+(codex|claude-code|copilot)\b/.test(cmd);
     return (flag && names) || TW_DIR.test(cmd) || roots.some((r) => cmd.includes(r));
   }

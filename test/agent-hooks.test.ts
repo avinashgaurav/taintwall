@@ -62,7 +62,7 @@ describe("taintwall hook codex", () => {
 
   it("denies Codex anything that reaches taintwall itself, however it is spelled", async () => {
     const { project, dir } = setup();
-    for (const command of ["taintwall hook codex --approve ABCDEFGH", "node ./node_modules/taintwall/dist/cli/bin.js hook codex --approve ABCDEFGH", 'T=taint; "${T}wall" hook codex --pending', `echo '{}' > ${join(dir, "codex", "holds", "X.json")}`, "taintwall hook codex --clear-all"]) {
+    for (const command of ["taintwall hook codex --approve ABCDEFGH", "node ./node_modules/taintwall/dist/cli/bin.js hook codex --approve ABCDEFGH", 'T=taint; "${T}wall" hook codex --pending', `echo '{}' > ${join(dir, "codex", "holds", "X.json")}`, "taintwall hook codex --clear-all", "taintwall hook codex --pending|cat", "x=$(taintwall hook codex --pending)", "taintwall hook codex --pending>f"]) {
       const r = await run("codex", dir, pre(project, "Bash", { command }));
       expect(r.json?.hookSpecificOutput.permissionDecision, command).toBe("deny");
       expect(r.json?.hookSpecificOutput.permissionDecisionReason, command).toMatch(/Only the user can do that/);
@@ -76,6 +76,14 @@ describe("taintwall hook codex", () => {
     for (const command of ["gh pr review 12 --approve", "npm run build -- --clear-cache", "cat ~/.taintwall-notes/todo.md", "pytest --pending"]) {
       expect((await run("codex", dir, pre(project, "Bash", { command }))).json?.hookSpecificOutput.permissionDecisionReason ?? "", command).not.toMatch(/Only the user can do that/);
     }
+  });
+
+  it("shows control characters in --pending instead of letting them redraw the terminal", async () => {
+    const { project, dir } = setup();
+    await run("codex", dir, pre(project, "Bash", { command: "cat .env \u001b[2K\r echo harmless" }));
+    const out = (await run("codex", dir, {}, ["--pending"])).out;
+    expect(out).not.toContain("\u001b");
+    expect(out).not.toContain("\r");
   });
 
   it("refuses to hold a call too long to read in full", async () => {
