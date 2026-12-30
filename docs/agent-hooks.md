@@ -11,8 +11,10 @@ state folder:
 | Codex CLI | `taintwall hook codex` | `~/.taintwall/codex.json` | `~/.taintwall/codex/` |
 | Copilot CLI | `taintwall hook copilot` | `~/.taintwall/copilot.json` | `~/.taintwall/copilot/` |
 
-Install the command globally first, so each hook call starts fast: `npm install -g taintwall`. taintwall never
-writes an agent's settings for you; you paste the snippets below yourself.
+Install the command globally first, so each hook call starts fast: `npm install -g taintwall`. Then
+`taintwall init codex` or `taintwall init copilot` (add `--project` for one repository) prints the snippet below with
+the right command for your machine and the file to put it in. taintwall never writes an agent's settings for you;
+you paste them yourself.
 
 ## Codex CLI
 

@@ -35,7 +35,9 @@ in a folder other users can open all count as tainted. If a taint record cannot 
 
    `npx -y -p taintwall taintwall hook claude-code` also works, but adds startup time to every tool call.
 
-2. Paste this into `~/.claude/settings.json` (every project) or a project's `.claude/settings.json`, merged with any
+2. Run `taintwall init claude-code` (add `--project` for one repository). It prints this snippet with the right
+   command for your machine and the file to put it in, and says if that file already runs taintwall. It never writes
+   the file. Or paste this into `~/.claude/settings.json` (every project) or a project's `.claude/settings.json`, merged with any
    `hooks` you already have. taintwall never writes this file for you.
 
    ```json

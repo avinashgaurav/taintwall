@@ -1,0 +1,61 @@
+// `taintwall init`: prints the hook settings for an agent and the file to paste them into. Never writes it.
+// Every test uses a temp home folder and its own PATH; nothing touches the real ~/.claude, ~/.codex or ~/.copilot.
+import { describe, it, expect, afterAll } from "vitest";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runCli } from "../src/cli/main.js";
+import { hookCommand, settingsPath, snippet } from "../src/cli/init.js";
+
+const roots: string[] = [];
+afterAll(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
+const tmp = () => { const d = mkdtempSync(join(tmpdir(), "taintwall-init-")); roots.push(d); return d; };
+
+async function init(args: string[], home: string, env: NodeJS.ProcessEnv = { PATH: "" }) {
+  let out = "", err = "";
+  const code = await runCli(["init", ...args], { out: (t) => { out += `${t}\n`; }, err: (t) => { err += `${t}\n`; } }, { homeDir: home, env });
+  return { code, out, err };
+}
+
+describe("taintwall init", () => {
+  it("prints the Claude Code snippet and the user settings path, and writes nothing", async () => {
+    const home = tmp();
+    const r = await init(["claude-code"], home);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(join(home, ".claude", "settings.json"));
+    expect(r.out).toMatch(/does not exist yet/);
+    expect(r.out).toMatch(/"matcher": "Bash\|PowerShell\|Monitor\|Write\|Edit\|MultiEdit\|NotebookEdit\|WebFetch\|WebSearch\|Read\|Grep\|mcp__\.\*"/);
+    expect(r.out).toMatch(/npx -y -p taintwall@\S+ taintwall hook claude-code/);   // not installed: npx, pinned
+    expect(readdirSync(home)).toEqual([]);   // nothing written
+  });
+
+  it("uses the plain command when taintwall is on PATH", () => {
+    const bin = tmp();
+    const exe = join(bin, process.platform === "win32" ? "taintwall.CMD" : "taintwall");
+    writeFileSync(exe, "");
+    chmodSync(exe, 0o755);
+    expect(hookCommand("codex", { PATH: bin, PATHEXT: ".CMD" })).toEqual({ command: "taintwall hook codex", installed: true });
+  });
+
+  it("notices a settings file that already runs taintwall", async () => {
+    const home = tmp();
+    mkdirSync(join(home, ".codex"));
+    writeFileSync(join(home, ".codex", "hooks.json"), '{"hooks":{"PreToolUse":[{"hooks":[{"command":"taintwall hook codex"}]}]}}');
+    expect((await init(["codex"], home)).out).toMatch(/already runs taintwall/);
+  });
+
+  it("gives Copilot entries their --event flags, and project paths with --project", async () => {
+    const s = snippet("copilot", "taintwall hook copilot") as { hooks: Record<string, { bash: string }[]> };
+    expect(s.hooks.preToolUse![0]!.bash).toBe("taintwall hook copilot --event pre");
+    expect(s.hooks.postToolUseFailure![0]!.bash).toBe("taintwall hook copilot --event failure");
+    expect(settingsPath("copilot", { project: true, cwd: "/repo" })).toBe(join("/repo", ".github", "hooks", "taintwall.json"));
+    expect(settingsPath("codex", { home: "/h", env: { CODEX_HOME: "/c" } })).toBe(join("/c", "hooks.json"));
+  });
+
+  it("--json prints only valid JSON, and bad input is refused", async () => {
+    const home = tmp();
+    expect(JSON.parse((await init(["copilot", "--json"], home)).out).version).toBe(1);
+    expect((await init(["cursor"], home)).code).toBe(2);
+    expect((await init(["codex", "--nope"], home)).code).toBe(2);
+  });
+});
