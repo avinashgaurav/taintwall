@@ -435,13 +435,17 @@ function hostOf(raw: unknown): string | null {
   try { return new URL(raw).hostname.replace(/[^A-Za-z0-9.:[\]-]/g, "").slice(0, 100) || null; } catch { return null; }
 }
 
-/** Fixed warnings when a call touches taintwall's own records or Claude Code's settings. */
+/** Codex and Copilot hook settings: removing taintwall from them switches it off. */
+export const AGENT_SETTINGS = /\.codex[\\/]+(hooks\.json|config\.toml)|\.github[\\/]+hooks[\\/]|\.copilot[\\/]+(hooks|settings\.json|config\.json)|\.github[\\/]+copilot[\\/]+settings\.json/;
+
+/** Fixed warnings when a call touches taintwall's own records or an agent's hook settings. */
 function selfWarnings(input: unknown, stateDir: string, dir: string): string[] {
   const text = headTail(toText(input ?? ""), 50_000);
   const out: string[] = [];
   if (/taintwall[\s\S]{0,200}--clear/.test(text)) out.push("This call clears taintwall's taint record. Allow it only if you asked for that yourself.");
-  else if ([resolve(stateDir), resolve(dir), ".taintwall", MARKER, "claude-code.json"].some((s) => text.includes(s))) out.push("This call touches taintwall's own records or config. Allow it only if you asked for that yourself.");
+  else if ([resolve(stateDir), resolve(dir), ".taintwall", MARKER, "claude-code.json", join(dir, "codex.json"), join(dir, "copilot.json")].some((s) => text.includes(s))) out.push("This call touches taintwall's own records or config. Allow it only if you asked for that yourself.");
   if (/\.claude[\\/]+settings(\.local)?\.json|\.claude\.json/.test(text)) out.push("This call touches Claude Code settings, which could remove this hook.");
+  if (AGENT_SETTINGS.test(text)) out.push("This call touches a coding agent's hook settings (Codex or Copilot), which could remove this hook.");
   return out;
 }
 
@@ -830,17 +834,22 @@ async function hookOnce(stdin: string, o: HookOptions, now: number, stateDir: st
 
 // ---------- the command ----------
 
-export const HOOK_HELP = `taintwall hook claude-code: guard Claude Code's own tools with taint.
+export const HOOK_HELP = `taintwall hook claude-code | codex | copilot: guard a coding agent's own tools with taint
+and the secret guard.
 
   taintwall hook claude-code [--config file] [--dir folder]   Run as a Claude Code hook (reads JSON on stdin)
+  taintwall hook codex [--config file] [--dir folder]         Run as a Codex CLI hook
+  taintwall hook copilot --event pre|post|failure [...]       Run as a Copilot CLI hook
+  taintwall hook codex --pending | --approve <code>           See and let through calls Codex was blocked on
   taintwall hook claude-code --status [--config file] [--dir folder]
   taintwall hook claude-code --clear <session_id> [--config file] [--dir folder]
   taintwall hook claude-code --clear-all [--config file] [--dir folder]
 
 Add it as a PostToolUse, PostToolUseFailure and PreToolUse hook in Claude Code's settings.json (you paste the snippet
 yourself; see the docs). After a tool that reads outside text (WebFetch, WebSearch, MCP tools, network commands in
-Bash), risky tools (Bash, Write, Edit, NotebookEdit, ...) get Claude Code's permission prompt. It never approves
-anything.
+Bash), risky tools (Bash, Write, Edit, NotebookEdit, ...) get Claude Code's permission prompt. The hook itself never
+approves anything; only you can, in the prompt or (Codex) with --approve in your own terminal. --status, --clear and
+--clear-all work for every target.
 
 Secret guard (on by default): reading a secret file (.env, SSH keys, cloud credentials) asks first; a call that would
 send a secret out or write one into a file asks first; and once a session has read secrets, calls that can reach the
@@ -853,8 +862,19 @@ Options:
                     marker makes every session tainted.
   --clear <id>      Forget one session's taint and secret-read record.
   --clear-all       Forget every session's taint and secret-read records and remove taint-write-failed markers.
+  --pending         Codex only: list held calls (redacted) with their codes. Codex hooks cannot ask, so a call that
+                    needs your OK is blocked and held; the code is shown only here, never to Codex.
+  --approve <code>  Codex only: let that held call through, once, within 10 minutes. Run it in your own terminal,
+                    then tell Codex to try again.
+  --event <e>       Copilot only: pre, post or failure, for the hook entry that runs it (camelCase payloads name
+                    no event).
 
-Docs: https://github.com/avinashgaurav/taintwall/blob/main/docs/claude-code-hook.md`;
+Codex CLI: taintwall hook codex, as a PreToolUse and PostToolUse hook in ~/.codex/hooks.json. State and config:
+<dir>/codex and <dir>/codex.json. Copilot CLI: taintwall hook copilot, as preToolUse and postToolUse hooks in
+.github/hooks/*.json or ~/.copilot/hooks/. State and config: <dir>/copilot and <dir>/copilot.json.
+
+Docs: https://github.com/avinashgaurav/taintwall/blob/main/docs/claude-code-hook.md
+      https://github.com/avinashgaurav/taintwall/blob/main/docs/agent-hooks.md`;
 
 export interface HookCliIo { out: (t: string) => void; err: (t: string) => void; raw: (t: string) => void; stdin: () => Promise<string> }
 
@@ -878,8 +898,8 @@ export function readStdin(stream: NodeJS.ReadableStream = process.stdin): Promis
 export async function runHookCli(argv: string[], io: HookCliIo, env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const [target, ...rest] = argv;
   if (target === "-h" || target === "--help" || target === undefined) { (target ? io.out : io.err)(HOOK_HELP); return target ? 0 : 2; }
-  if (target !== "claude-code") { io.err(`taintwall hook: unknown target "${target}". Only "claude-code" is supported.\n\n${HOOK_HELP}`); return 2; }
-  let configPath: string | undefined, dirArg: string | undefined, clear: string | undefined, status = false, clearAll = false;
+  if (target !== "claude-code" && target !== "codex" && target !== "copilot") { io.err(`taintwall hook: unknown target "${target}". Use claude-code, codex or copilot.\n\n${HOOK_HELP}`); return 2; }
+  let configPath: string | undefined, dirArg: string | undefined, clear: string | undefined, status = false, clearAll = false, approve: string | undefined, pending = false, event: "pre" | "post" | "failure" | undefined;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i]!;
     const value = () => { const v = rest[++i]; if (v === undefined || v.startsWith("--")) throw new Error(`${a} needs a value`); return v; };
@@ -889,23 +909,59 @@ export async function runHookCli(argv: string[], io: HookCliIo, env: NodeJS.Proc
       else if (a === "--clear") clear = value();
       else if (a === "--clear-all") clearAll = true;
       else if (a === "--status") status = true;
+      else if (a === "--approve" && target === "codex") approve = value();
+      else if (a === "--pending" && target === "codex") pending = true;
+      else if (a === "--event" && target === "copilot") {
+        const v = value();
+        if (v !== "pre" && v !== "post" && v !== "failure") throw new Error(`--event must be pre, post or failure`);
+        event = v;
+      }
       else if (a === "-h" || a === "--help") { io.out(HOOK_HELP); return 0; }
-      else { io.err(`taintwall hook claude-code: unknown option ${a}`); return 2; }
-    } catch (e) { io.err(`taintwall hook claude-code: ${(e as Error).message}`); return 2; }
+      else { io.err(`taintwall hook ${target}: unknown option ${a}`); return 2; }
+    } catch (e) { io.err(`taintwall hook ${target}: ${(e as Error).message}`); return 2; }
   }
   const cwd = process.cwd();
   const dir = dirArg ? resolve(cwd, dirArg) : env.TAINTWALL_DIR ? resolve(cwd, env.TAINTWALL_DIR) : join(homedir(), ".taintwall");
-  const file = configPath ? resolve(cwd, configPath) : join(dir, "claude-code.json");
+  const file = configPath ? resolve(cwd, configPath) : join(dir, `${target}.json`);
   let config: ClaudeCodeHookConfig | null = null;
   let configError: string | undefined;
   if (configPath || existsSync(file)) {
     try { config = parseConfig(JSON.parse(readFileSync(file, "utf8")), resolve(file, "..")); }
     catch (e) { configError = `${file}: ${(e as Error).message}`; }
   }
-  const stateDir = stateDirOf({ dir, config });
+  const stateDir = config?.stateDir ?? join(dir, target);
+  const agent = target === "claude-code" ? null : target;
+
+  if (pending) {
+    if (configError) { io.err(`taintwall hook codex: ${configError}`); return 2; }
+    const { pendingHolds } = await import("./agent-hooks.js");
+    const holds = await pendingHolds(stateDir);
+    if (!holds.length) { io.out(`No held Codex calls in ${show(stateDir, 200)}. (Holds last 10 minutes. If Codex runs with another TAINTWALL_DIR, pass --dir.)`); return 0; }
+    io.out("Held Codex calls (check each one before you approve it):");
+    for (const h of holds) {
+      io.out("");
+      io.out(`  ${h.approved ? "[approved, waiting for Codex to retry]" : `code ${h.code}`}  (${h.ageSeconds}s ago)`);
+      for (const line of h.summary.split("\n")) io.out(`    ${line}`);
+    }
+    io.out("");
+    io.out("To let one through once: taintwall hook codex --approve <code>, then tell Codex to try again. Running");
+    io.out("--pending again makes new codes.");
+    return 0;
+  }
+
+  if (approve !== undefined) {
+    if (configError) { io.err(`taintwall hook codex: ${configError}`); return 2; }
+    const { approveCode } = await import("./agent-hooks.js");
+    const summary = await approveCode(stateDir, approve);
+    if (summary === null) { io.err(`taintwall hook codex: no held call with code ${show(approve, 20)} in ${show(stateDir, 200)} (holds last 10 minutes; see --pending, and pass --dir if Codex uses another TAINTWALL_DIR).`); return 1; }
+    await audit(stateDir, auditEvent("(codex)", "taintwall.approve", "approved", `held call approved from the command line: ${summary}`), Date.now());
+    io.out(`Approved: ${summary}`);
+    io.out("Tell Codex to try the call again; that exact call goes through once, within 10 minutes.");
+    return 0;
+  }
 
   if (status || clear !== undefined || clearAll) {
-    if (configError) { io.err(`taintwall hook claude-code: ${configError}`); return 2; }
+    if (configError) { io.err(`taintwall hook ${target}: ${configError}`); return 2; }
     try {
       if (clearAll) {
         if (existsSync(stateDir)) {
@@ -937,7 +993,7 @@ export async function runHookCli(argv: string[], io: HookCliIo, env: NodeJS.Proc
         io.out(`${show(s.sessionId, 200)} has read secrets:`);
         for (const src of s.sources.slice(-5)) io.out(`  ${show(`${src.tool} ${src.detail}`, 300)}`);
       }
-      if (!all.length && !markers.length) { if (!secretSessions.length) io.out("No tainted Claude Code sessions."); return 0; }
+      if (!all.length && !markers.length) { if (!secretSessions.length) io.out(`No tainted ${target === "claude-code" ? "Claude Code" : target === "codex" ? "Codex" : "Copilot"} sessions.`); return 0; }
       for (const s of all) {
         io.out(`${show(s.sessionId, 200)}`);
         const newest = s.sources.slice(-5);
@@ -946,10 +1002,17 @@ export async function runHookCli(argv: string[], io: HookCliIo, env: NodeJS.Proc
         for (const src of newest) io.out(`  ${show(sourceLine(src), 400)}`);
       }
       return 0;
-    } catch (e) { io.err(`taintwall hook claude-code: ${show((e as Error).message, 300)}`); return 2; }
+    } catch (e) { io.err(`taintwall hook ${target}: ${show((e as Error).message, 300)}`); return 2; }
   }
 
-  const r = await runClaudeCodeHook(await io.stdin(), { dir, config, env, ...(configError ? { configError } : {}), ...(env.CLAUDE_PROJECT_DIR ? { projectDir: env.CLAUDE_PROJECT_DIR } : {}) });
+  const projectDir = env.CLAUDE_PROJECT_DIR;
+  let r: HookResult;
+  if (agent) {
+    const { runAgentHook } = await import("./agent-hooks.js");
+    r = await runAgentHook(await io.stdin(), { agent, dir, config, env, ...(configError ? { configError } : {}), ...(event ? { event } : {}) });
+  } else {
+    r = await runClaudeCodeHook(await io.stdin(), { dir, config, env, ...(configError ? { configError } : {}), ...(projectDir ? { projectDir } : {}) });
+  }
   if (r.stdout) io.raw(`${r.stdout}\n`);
   if (r.stderr) io.err(r.stderr);
   return r.code;
