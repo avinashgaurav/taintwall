@@ -46,6 +46,19 @@ export interface ProxyConfig {
     maxPendingTotal?: number;
     /** Ask in the client (MCP elicitation) when the client supports it. Default true. */
     elicitation?: boolean;
+    /** Also send held calls somewhere a person can answer: "telegram" (needs `telegram`). Default "terminal" (the
+     *  terminal commands only). `--approver` on the command line wins. */
+    approver?: "terminal" | "telegram";
+    /** Approve from your phone. The bot token is read from the secret store (`taintwall-mcp secret set
+     *  telegram-bot-token`), never from this file. */
+    telegram?: {
+      /** Your private chat with the bot. */
+      chatId: number | string;
+      /** Telegram user ids allowed to press Approve or Deny. */
+      allowedUserIds: Array<number | string>;
+      /** Secret store name of the bot token. Default "telegram-bot-token". */
+      tokenSecret?: string;
+    };
   };
 }
 
@@ -62,7 +75,9 @@ const ALERT_RULE_FIELDS = {
   budget: ["nearRatio", "windowMs"], unlistedTool: ["windowMs"], deniedRetry: ["threshold", "windowMs"],
 } as const;
 const ALERT_RULE_KEYS = new Set(Object.keys(ALERT_RULE_FIELDS));
-const APPROVAL_KEYS = new Set(["dir", "ttlMs", "maxPending", "maxPendingTotal", "elicitation"]);
+const APPROVAL_KEYS = new Set(["dir", "ttlMs", "maxPending", "maxPendingTotal", "elicitation", "approver", "telegram"]);
+const TELEGRAM_KEYS = new Set(["chatId", "allowedUserIds", "tokenSecret"]);
+const TG_ID = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v)) || (typeof v === "string" && /^-?\d{1,20}$/.test(v));
 
 const fail = (where: string, msg: string): never => { throw new Error(`taintwall-mcp config: ${where}: ${msg}`); };
 const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -154,6 +169,16 @@ export function validateConfig(c: unknown): ProxyConfig {
     if (a.dir !== undefined && typeof a.dir !== "string") fail("approvals.dir", "must be text");
     for (const k of ["ttlMs", "maxPending", "maxPendingTotal"]) checkNumber(`approvals.${k}`, a[k]);
     if (a.elicitation !== undefined && typeof a.elicitation !== "boolean") fail("approvals.elicitation", "must be true or false");
+    if (a.approver !== undefined && a.approver !== "terminal" && a.approver !== "telegram") fail("approvals.approver", "must be \"terminal\" or \"telegram\"");
+    if (a.telegram !== undefined) {
+      const t = a.telegram;
+      if (!isObj(t)) return fail("approvals.telegram", "must be an object");
+      checkKeys("approvals.telegram", t, TELEGRAM_KEYS);
+      if (!TG_ID(t.chatId)) fail("approvals.telegram.chatId", "must be a Telegram chat id (a number)");
+      if (!Array.isArray(t.allowedUserIds) || !t.allowedUserIds.length || !t.allowedUserIds.every(TG_ID)) fail("approvals.telegram.allowedUserIds", "must list at least one Telegram user id (numbers)");
+      if (t.tokenSecret !== undefined && (typeof t.tokenSecret !== "string" || !/^[A-Za-z0-9_.-]{1,64}$/.test(t.tokenSecret))) fail("approvals.telegram.tokenSecret", "must be a secret name (letters, digits, _ . -)");
+    }
+    if (a.approver === "telegram" && a.telegram === undefined) fail("approvals.approver", "\"telegram\" needs approvals.telegram with chatId and allowedUserIds");
   }
   return c as ProxyConfig;
 }

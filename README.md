@@ -37,7 +37,7 @@ Plain TypeScript, MIT, one runtime dependency (`undici`, for safe fetch). Works 
 |---|---|
 | **Taint gating** | Marks a run tainted after it reads outside text, then sends risky tools for approval. Helpers share their parent's taint. |
 | **Approvals** | A risky call waits for a person. The answer must carry a hash of the exact tool and arguments, plus a proof checked by your approver. The stored call runs at most once. |
-| **Approver plug-in point** | Bring your own check: a device key, an HMAC from your Slack handler, a voice check, or several together with `allOf()`. |
+| **Approver plug-in point** | Bring your own check: a device key, an HMAC from your Slack handler, a voice check, or several together with `allOf()`. Built in: Approve and Deny buttons on your phone through a Telegram bot. |
 | **Injection score** | A 0 to 1 risk score with plain reasons ("asks to hide something from you"), shown on the approval card. A warning only: it never unlocks anything. |
 | **Rate limits** | Caps per tool, per group of tools, for approval requests, and for all calls. |
 | **Run budgets** | Limits on tool calls, helper depth, agent-to-agent hops, tokens and time, with a ledger per run. |
