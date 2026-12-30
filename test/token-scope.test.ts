@@ -67,6 +67,7 @@ describe("token scope check", () => {
     expect(enterpriseHost([], { GITHUB_HOST: "github.com" })).toBeNull();
     for (const bad of ["evil.com#.github.com", "evil.com?x", "u:p@evil.com", "ghe.example/path"]) expect(enterpriseHost([], { GITHUB_HOST: bad }), bad).toBe("(invalid)");
     expect(enterpriseHost([], { GITHUB_HOST: "ghe.example:8443" })).toBe("ghe.example:8443");
+    expect(enterpriseHost([], { GITHUB_HOST: "https://GHE.example:443/" })).toBe("ghe.example");
   });
 
   it("knows token kinds and risky scopes", () => {

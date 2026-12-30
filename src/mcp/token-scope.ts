@@ -157,7 +157,7 @@ export function enterpriseHost(args: readonly string[], ...envs: (NodeJS.Process
   const i = args.findIndex((a) => a === "--gh-host" || a.startsWith("--gh-host="));
   const fromArg = i < 0 ? undefined : args[i]!.includes("=") ? args[i]!.split("=")[1] : args[i + 1];
   const fromEnv = envs.map((e) => (e instanceof Map ? e.get("GITHUB_HOST") : e?.GITHUB_HOST)).find((v) => typeof v === "string" && v.trim());
-  const raw = (fromArg ?? fromEnv ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase();
+  const raw = (fromArg ?? fromEnv ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "").replace(/:443$/, "").toLowerCase();
   if (!raw) return null;
   // A plain host[:port] only: no user, path, query or fragment, so "evil.com#.github.com" cannot steer the token.
   let u: URL;
