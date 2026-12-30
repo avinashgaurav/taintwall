@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`taintwall audit export`.** One file an auditor can read, from the Claude Code, Codex and Copilot hook logs (and
+  any `audit.jsonl` named with `--file`): each log with its hash-chain result (verified, or which entry was changed,
+  removed, inserted or reordered), counts by agent and outcome, and every event. Markdown (default), CSV or JSON;
+  `--since`, `--out` (keeps an existing file unless `--force`). Read-only. Exit 1 if a chain is not intact. See
+  docs/audit-export.md.
 - **Token check for Slack, GitHub Enterprise, GitHub's remote server and cloud keys.** `taintwall-mcp` now checks a
   Slack server's token (one `auth.test` call to Slack) and flags admin, impersonation and workspace-changing scopes;
   checks GitHub Enterprise Server tokens against that server's own API; checks the token sent to GitHub's remote MCP
