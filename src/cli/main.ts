@@ -1,14 +1,20 @@
-// The `taintwall` command. Today it has one subcommand:
+// The `taintwall` command. Subcommands:
 //
 //   taintwall check [path] [--json] [--user-configs] [--all-projects] [--lenient]
+//   taintwall hook claude-code [--config file] [--dir folder] [--status] [--clear <session>]   (see ./claude-code-hook.ts)
 //
-// Exit codes: 0 no gaps found, 1 gaps found, 2 usage error (or the check could not run), 3 scan incomplete.
+// check exit codes: 0 no gaps found, 1 gaps found, 2 usage error (or the check could not run), 3 scan incomplete.
 import { statSync } from "node:fs";
 import { exitCodeOf, formatReport, runCheck, type CheckOptions } from "../check/index.js";
+import { readStdin, runHookCli } from "./claude-code-hook.js";
 
 export const HELP = `taintwall: tools for the taintwall agent-safety library.
 
   taintwall check [path] [--json] [--user-configs] [--all-projects] [--lenient]
+  taintwall hook claude-code [--config file] [--dir folder] [--status] [--clear <session>]
+
+hook claude-code runs as a Claude Code PreToolUse and PostToolUse hook: once a session reads outside text, Claude
+Code's own risky tools (Bash, Write, Edit, ...) get a permission prompt. See taintwall hook claude-code --help.
 
 check finds AI tools in a project that do not go through taintwall: MCP servers in client configs that do not run
 through taintwall-mcp, and tool definitions (Vercel AI SDK, Claude, Gemini, OpenAI, LangChain, Genkit, Google ADK,
@@ -27,11 +33,21 @@ Exit codes: 0 no gaps, 1 gaps found, 2 usage error, 3 scan incomplete (some file
 
 Docs: https://github.com/avinashgaurav/taintwall/blob/main/docs/check.md`;
 
-export interface Io { out: (t: string) => void; err: (t: string) => void }
+export interface Io {
+  out: (t: string) => void;
+  err: (t: string) => void;
+  /** Writes exactly this text to stdout (the hook's JSON answer). Default: out without the trailing newline. */
+  raw?: (t: string) => void;
+  /** All of stdin, for the hook. Default: read process.stdin. */
+  stdin?: () => Promise<string>;
+}
 
-export async function runCli(argv: string[], io: Io, extra: Pick<CheckOptions, "homeDir" | "appData"> = {}): Promise<number> {
+export async function runCli(argv: string[], io: Io, extra: Pick<CheckOptions, "homeDir" | "appData"> & { env?: NodeJS.ProcessEnv } = {}): Promise<number> {
   const [sub, ...rest] = argv;
   if (sub === "-h" || sub === "--help" || sub === "help") { io.out(HELP); return 0; }
+  if (sub === "hook") {
+    return runHookCli(rest, { out: io.out, err: io.err, raw: io.raw ?? ((t) => io.out(t.replace(/\n$/, ""))), stdin: io.stdin ?? (() => readStdin()) }, extra.env ?? process.env);
+  }
   if (sub !== "check") {
     io.err(sub ? `taintwall: unknown command "${sub}"\n\n${HELP}` : HELP);
     return 2;
@@ -56,7 +72,8 @@ export async function runCli(argv: string[], io: Io, extra: Pick<CheckOptions, "
   try { st = statSync(path); } catch { io.err(`taintwall check: no such file or folder: ${path}`); return 2; }
   if (!st.isFile() && !st.isDirectory()) { io.err(`taintwall check: not a regular file or folder: ${path}`); return 2; }
   try {
-    const report = await runCheck(path, { userConfigs, allProjects, lenient, ...extra });
+    const { env: _env, ...checkExtra } = extra;
+    const report = await runCheck(path, { userConfigs, allProjects, lenient, ...checkExtra });
     io.out(json ? JSON.stringify(report, null, 2) : formatReport(report));
     return exitCodeOf(report);
   } catch (e) {
