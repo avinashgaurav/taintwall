@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Hooks for Codex CLI and Copilot CLI.** `taintwall hook codex` and `taintwall hook copilot` run the Claude Code
+  hook's taint and secret guard for those agents, with each agent's input and output shapes, their own config
+  (`~/.taintwall/codex.json`, `copilot.json`) and state folders. Codex hooks cannot ask (Codex runs the tool on an
+  "ask"), so a call that needs your OK is blocked with a one-time code: `taintwall hook codex --approve <code>` in your
+  own terminal lets that exact call through once, within 10 minutes, and Codex is never let through to run it.
+  `apply_patch` is checked as a write of the lines it adds. Copilot's camelCase and PascalCase events are both read,
+  its tool names are mapped, and the answer carries its top-level `permissionDecision`. See docs/agent-hooks.md.
 - **Secret guard for coding agents, starting with Claude Code.** `taintwall hook claude-code` now also guards secrets,
   from the first call of a session (no taint needed):
   - Reading a secret file (`.env`, `.envrc`, `~/.ssh/`, `~/.aws/credentials`, gcloud, Azure, kube and Docker
