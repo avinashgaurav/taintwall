@@ -1,0 +1,184 @@
+# Publishes a release when a version tag (vX.Y.Z) is pushed. See RELEASING.md.
+#
+# There is deliberately no manual trigger: npm trusted publishing checks the workflow file and the
+# event, so the tag push is the one path. If a job fails, fix the cause and use "Re-run failed jobs"
+# on the same run. Build and tests run in the verify job, which has no publish credential; the npm job
+# only publishes the tarballs verify produced. Every publishing step first checks whether its version already exists and skips
+# if it does, so a re-run never publishes twice.
+name: release
+on:
+  push:
+    tags: ["v*.*.*"]
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+env:
+  # mcp-publisher, pinned by version and by the SHA-256 of its linux_amd64 tarball.
+  MCP_PUBLISHER_VERSION: v1.8.59
+  MCP_PUBLISHER_SHA256: e0ba114f5b674f9284de511a88103fbd9a3ec0020c036638ac755adca86e9808
+  MCP_SERVER_NAME: io.github.avinashgaurav/taintwall-mcp
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      npm_tag: ${{ steps.v.outputs.npm_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - id: v
+        name: Read the version from the tag
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [[ "$v" == *-* ]]; then echo "npm_tag=next" >> "$GITHUB_OUTPUT"; else echo "npm_tag=latest" >> "$GITHUB_OUTPUT"; fi
+      - name: The tagged commit is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: Every version field matches the tag
+        run: node scripts/bump-version.mjs --check "$GITHUB_REF_NAME"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Pack both packages (these tarballs are what gets published)
+        run: |
+          mkdir -p "$RUNNER_TEMP/pkgs"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/pkgs"
+          (cd packages/taintwall-mcp && npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/pkgs")
+          ls -l "$RUNNER_TEMP/pkgs"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: ${{ runner.temp }}/pkgs/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  npm:
+    # This job holds the publish credential (id-token), so it runs no project code: no checkout, no npm ci,
+    # no build, no tests, no lifecycle scripts. It publishes the tarballs the verify job built and tested.
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write # npm trusted publishing (OIDC) and provenance
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      NPM_TAG: ${{ needs.verify.outputs.npm_tag }}
+      NPM_VERSION: 11.21.3 # trusted publishing needs 11.5.1 or later
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Pin npm
+        run: npm install -g --ignore-scripts "npm@$NPM_VERSION" && npm --version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: pkgs
+      - name: Publish taintwall
+        run: |
+          if [ -n "$(npm view "taintwall@$VERSION" version 2>/dev/null)" ]; then
+            echo "taintwall@$VERSION is already on npm; skipping."
+          else
+            npm publish "pkgs/taintwall-$VERSION.tgz" --provenance --access public --ignore-scripts --tag "$NPM_TAG"
+          fi
+      - name: Publish taintwall-mcp
+        run: |
+          if [ -n "$(npm view "taintwall-mcp@$VERSION" version 2>/dev/null)" ]; then
+            echo "taintwall-mcp@$VERSION is already on npm; skipping."
+          else
+            npm publish "pkgs/taintwall-mcp-$VERSION.tgz" --provenance --access public --ignore-scripts --tag "$NPM_TAG"
+          fi
+
+  mcp-registry:
+    needs: [verify, npm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # mcp-publisher login github-oidc
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: exists
+        name: Is this version already in the MCP Registry?
+        run: |
+          name="${MCP_SERVER_NAME/\//%2F}"
+          code=$(curl -s -o /dev/null -w '%{http_code}' "https://registry.modelcontextprotocol.io/v0.1/servers/$name/versions/$VERSION")
+          echo "HTTP $code"
+          # 200: already published. 404: not yet. Anything else (5xx, rate limit, a changed API) stops the job
+          # rather than guessing. Endpoint checked 2026-12-30 against published versions 0.4.1 and 0.5.2 (both 200).
+          case "$code" in
+            200) echo "skip=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "skip=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unexpected HTTP $code from the MCP Registry; re-run this job later." >&2; exit 1 ;;
+          esac
+      - name: Wait for taintwall-mcp to show on npm
+        if: steps.exists.outputs.skip != 'true'
+        run: |
+          for i in $(seq 1 30); do
+            [ -n "$(npm view "taintwall-mcp@$VERSION" version 2>/dev/null)" ] && exit 0
+            sleep 10
+          done
+          echo "taintwall-mcp@$VERSION is not visible on npm after 5 minutes" >&2
+          exit 1
+      - name: Install mcp-publisher
+        if: steps.exists.outputs.skip != 'true'
+        run: |
+          curl -sfL -o mcp-publisher.tar.gz "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          echo "${MCP_PUBLISHER_SHA256}  mcp-publisher.tar.gz" | sha256sum -c -
+          tar -xzf mcp-publisher.tar.gz mcp-publisher
+          rm mcp-publisher.tar.gz
+          mv mcp-publisher "$RUNNER_TEMP/"
+      - name: Publish to the MCP Registry
+        if: steps.exists.outputs.skip != 'true'
+        working-directory: packages/taintwall-mcp
+        run: |
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish
+      - name: Skipped
+        if: steps.exists.outputs.skip == 'true'
+        run: echo "$MCP_SERVER_NAME $VERSION is already in the MCP Registry; skipping."
+
+  github-release:
+    needs: [verify, npm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the GitHub release
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create the GitHub release from the CHANGELOG section
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists; skipping."
+            exit 0
+          fi
+          awk -v v="$VERSION" '
+            index($0, "## " v " (") == 1 { on = 1; next }
+            on && /^## / { exit }
+            on { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then echo "No CHANGELOG section for $VERSION" >&2; exit 1; fi
+          # Optional flags as an array: empty for a normal release, so "${flags[@]}" expands to nothing.
+          flags=()
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag "${flags[@]}"

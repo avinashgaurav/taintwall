@@ -1,0 +1,51 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.avinashgaurav/taintwall-mcp",
+  "description": "Safety proxy for any stdio MCP server: risky tool calls wait for your approval, results are redacted",
+  "repository": {
+    "url": "https://github.com/avinashgaurav/taintwall",
+    "source": "github",
+    "id": "1506710635"
+  },
+  "version": "0.6.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "taintwall-mcp",
+      "version": "0.6.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "--",
+          "description": "Separator: everything after it is the MCP server command to guard."
+        },
+        {
+          "type": "positional",
+          "valueHint": "server_command",
+          "description": "The stdio MCP server command and its arguments, e.g. npx -y @modelcontextprotocol/server-filesystem /path",
+          "isRequired": true,
+          "isRepeated": true
+        }
+      ]
+    }
+  ],
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/avinashgaurav/taintwall/main/docs/assets/icon-512.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "512x512"
+      ]
+    },
+    {
+      "src": "https://raw.githubusercontent.com/avinashgaurav/taintwall/main/docs/assets/icon-256.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "256x256"
+      ]
+    }
+  ]
+}
