@@ -2,7 +2,7 @@
 
 ## 0.7.0 (2026-12-30)
 
-No breaking changes; every new feature is opt in. Release automation (RELEASING.md) and the taintwall-mcp wrapper now live in this repo.
+No breaking API or CLI changes; every new feature is opt in. `taintwall check` reads more client configs (Copilot), so it may report new gaps in a repo that was clean before. Release automation (RELEASING.md) and the taintwall-mcp wrapper now live in this repo.
 
 - **MCP proxy: remote servers over Streamable HTTP.** `taintwall-mcp --remote https://mcp.example.com/mcp` guards a
   remote MCP server with the same pipeline as stdio (taint, approvals, redaction, logs, alerts); the client still talks
@@ -64,7 +64,7 @@ No breaking changes; every new feature is opt in. Release automation (RELEASING.
   `filesystem-guarded` (the filesystem server for the workspace behind `taintwall-mcp --preset filesystem`), a
   context file (`TAINTWALL.md`) that tells the model a held call needs a person and to retry the exact call after
   approval, and two commands: `/taintwall:check` and `/taintwall:approvals` (lists waiting requests; never approves).
-  Every package it runs is pinned (`taintwall-mcp@0.6.0`, `taintwall@0.6.0`,
+  Every package it runs is pinned (`taintwall-mcp@0.7.0`, `taintwall@0.7.0`,
   `@modelcontextprotocol/server-filesystem@2.6.0`); a test fails if the pins or the manifest version drift from
   package.json. Approvals happen in a terminal, since Gemini CLI does not offer MCP elicitation yet. Gemini CLI's
   built-in tools are not guarded; the docs show a Gemini policy file that denies its own `write_file` and `replace`
