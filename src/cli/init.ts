@@ -1,7 +1,8 @@
 // `taintwall init claude-code | codex | copilot`: prints the hook settings snippet for this machine and agent, and
 // where to paste it. It only reads (to say whether the file exists and already mentions taintwall); it never writes an
 // agent's settings, so a person stays in charge of what runs on every tool call.
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 
@@ -15,14 +16,47 @@ export interface InitOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-/** The command a hook should run: `taintwall` when it is on PATH (fast), otherwise npx with the version pinned. */
-export function hookCommand(target: InitTarget, env: NodeJS.ProcessEnv = process.env, version = pkgVersion()): { command: string; installed: boolean } {
+/** The first runnable `taintwall` on PATH, or null. */
+export function findInstalled(env: NodeJS.ProcessEnv = process.env): string | null {
   const exts = process.platform === "win32" ? (env.PATHEXT ?? ".CMD;.EXE").split(";") : [""];
-  const installed = (env.PATH ?? env.Path ?? "").split(delimiter).filter(Boolean).some((d) => exts.some((x) => {
-    try { return statSync(join(d, `taintwall${x}`)).isFile(); } catch { return false; }
-  }));
-  const run = installed ? "taintwall" : `npx -y -p taintwall@${version} taintwall`;
-  return { command: `${run} hook ${target}`, installed };
+  for (const d of (env.PATH ?? env.Path ?? "").split(delimiter).filter(Boolean)) {
+    for (const x of exts) {
+      const p = join(d, `taintwall${x}`);
+      try {
+        if (!statSync(p).isFile()) continue;
+        if (process.platform !== "win32") accessSync(p, constants.X_OK);
+        return p;
+      } catch { /* not here */ }
+    }
+  }
+  return null;
+}
+
+/** "1.2.3" is older than "1.10.0". Anything that is not a plain version counts as older. */
+export function olderThan(a: string, b: string): boolean {
+  const pa = a.match(/^(\d+)\.(\d+)\.(\d+)/), pb = b.match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!pa || !pb) return true;
+  for (let i = 1; i <= 3; i++) { const x = Number(pa[i]), y = Number(pb[i]); if (x !== y) return x < y; }
+  return false;
+}
+
+/** The installed copy's version (`taintwall --version`), or null if it cannot be run. */
+function installedVersion(path: string): string | null {
+  try {
+    return execFileSync(path, ["--version"], { timeout: 5000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], shell: process.platform === "win32" }).trim().split(/\s+/).pop() ?? null;
+  } catch { return null; }
+}
+
+/** The command a hook should run: `taintwall` when an up-to-date copy is on PATH (fast), otherwise npx with this
+ *  version pinned. `note` explains a fallback. */
+export function hookCommand(target: InitTarget, env: NodeJS.ProcessEnv = process.env, version = pkgVersion(), probe = installedVersion): { command: string; installed: boolean; note?: string } {
+  const npx = `npx -y -p taintwall@${version} taintwall hook ${target}`;
+  const path = findInstalled(env);
+  if (!path) return { command: npx, installed: false };
+  const have = probe(path);
+  if (have === null) return { command: npx, installed: false, note: `The taintwall on your PATH (${path}) did not answer taintwall --version, so the snippet uses npx. Reinstall: npm install -g taintwall@${version}.` };
+  if (version !== "latest" && olderThan(have, version)) return { command: npx, installed: false, note: `The taintwall on your PATH is ${have}, older than ${version}, so the snippet uses npx. Update: npm install -g taintwall@${version}, then run taintwall init again.` };
+  return { command: `taintwall hook ${target}`, installed: true };
 }
 
 function pkgVersion(): string {
@@ -34,6 +68,8 @@ function pkgVersion(): string {
 
 const CLAUDE_PRE = "Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit|WebFetch|WebSearch|Read|Grep|mcp__.*";
 const CLAUDE_POST = "WebFetch|WebSearch|Bash|Read|Grep|mcp__.*";
+/** A failed Read or Grep returns no file text, so the failure hook needs only the tools whose errors carry outside text. */
+const CLAUDE_FAIL = "WebFetch|WebSearch|Bash|mcp__.*";
 
 /** The settings snippet (a JSON object) for an agent. */
 export function snippet(target: InitTarget, command: string): Record<string, unknown> {
@@ -41,7 +77,7 @@ export function snippet(target: InitTarget, command: string): Record<string, unk
     const h = (extra: Record<string, unknown> = {}) => [{ type: "command", command, timeout: 30, ...extra }];
     return { hooks: {
       PostToolUse: [{ matcher: CLAUDE_POST, hooks: h() }],
-      PostToolUseFailure: [{ matcher: CLAUDE_POST, hooks: h() }],
+      PostToolUseFailure: [{ matcher: CLAUDE_FAIL, hooks: h() }],
       PreToolUse: [{ matcher: CLAUDE_PRE, hooks: h({ onFailure: "block" }) }],
     } };
   }
@@ -72,17 +108,23 @@ const DOCS: Record<InitTarget, string> = {
 /** The full text `taintwall init` prints. */
 export function initText(target: InitTarget, o: InitOptions = {}): string {
   const env = o.env ?? process.env;
-  const { command, installed } = hookCommand(target, env);
+  const { command, installed, note } = hookCommand(target, env);
   const path = settingsPath(target, o);
   let state = "does not exist yet: create it with the snippet below.";
   if (existsSync(path)) {
-    let text = "";
-    try { text = readFileSync(path, "utf8"); } catch { /* unreadable: said below */ }
-    state = /taintwall\s+hook/.test(text)
-      ? "exists and already runs taintwall. Compare it with the snippet below (the matchers may have grown since)."
-      : target === "copilot"
-        ? "exists. Replace it, or save the snippet under another name in the same folder."
-        : "exists. Merge the \"hooks\" part below into it, keeping any hooks you already have.";
+    let text: string | null = null;
+    try {
+      const st = statSync(path);
+      if (st.isFile() && st.size <= 1_000_000) text = readFileSync(path, "utf8");
+    } catch { /* unreadable */ }
+    const merge = target === "copilot"
+      ? "Replace it, or save the snippet under another name in the same folder."
+      : "Add each entry below to the matching list in your file (hooks.PreToolUse, hooks.PostToolUse, ...): append to a list you already have, do not replace it, and keep your other settings.";
+    state = text === null
+      ? `exists, but taintwall could not read it (too big, not a file, or no permission). ${merge}`
+      : /taintwall\s+hook/.test(text)
+        ? "exists and already runs taintwall. Compare it with the snippet below (the matchers may have grown since)."
+        : `exists. ${merge}`;
   }
   const lines = [
     `taintwall init ${target}: paste this yourself. taintwall never edits an agent's settings.`,
@@ -93,7 +135,8 @@ export function initText(target: InitTarget, o: InitOptions = {}): string {
     JSON.stringify(snippet(target, command), null, 2),
     "",
   ];
-  if (!installed) lines.push("The command uses npx, which adds start time to every tool call. Faster: npm install -g taintwall, then run taintwall init again.");
+  if (note) lines.push(note);
+  else if (!installed) lines.push("The command uses npx, which adds start time to every tool call (the first call downloads it, so it can be slow). Faster: npm install -g taintwall, then run taintwall init again.");
   if (target === "codex") lines.push("Codex hooks cannot ask, so held calls are blocked: run taintwall hook codex --pending, then --approve <code>.");
   if (target === "claude-code" && !o.project) lines.push(`For one repository only, run taintwall init ${target} --project.`);
   lines.push(`Then start a new session and check it works: ${target === "claude-code" ? "ask it to fetch a web page, then to run ls; you should get a prompt starting with taintwall:." : `ask it to cat .env; taintwall should ${target === "codex" ? "hold" : "ask about"} it.`}`);

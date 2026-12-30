@@ -13,6 +13,7 @@ export const HELP = `taintwall: tools for the taintwall agent-safety library.
   taintwall check [path] [--json] [--user-configs] [--all-projects] [--lenient]
   taintwall hook claude-code [--config file] [--dir folder] [--status] [--clear <session>]
   taintwall init claude-code | codex | copilot [--project] [--json]
+  taintwall --version
 
 init prints the hook settings for an agent on this machine and the file to paste them into (it never writes it).
 
@@ -48,6 +49,12 @@ export interface Io {
 export async function runCli(argv: string[], io: Io, extra: Pick<CheckOptions, "homeDir" | "appData"> & { env?: NodeJS.ProcessEnv } = {}): Promise<number> {
   const [sub, ...rest] = argv;
   if (sub === "-h" || sub === "--help" || sub === "help") { io.out(HELP); return 0; }
+  if (sub === "-v" || sub === "--version" || sub === "version") {
+    const { readFileSync } = await import("node:fs");
+    try { io.out((JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version); }
+    catch { io.out("unknown"); }
+    return 0;
+  }
   if (sub === "init") {
     const { runInit } = await import("./init.js");
     return runInit(rest, io, { ...(extra.env ? { env: extra.env } : {}), ...(extra.homeDir ? { home: extra.homeDir } : {}) });

@@ -5,7 +5,8 @@
 - **`taintwall init claude-code | codex | copilot`.** Prints the hook settings for that agent with the right command for
   this machine (`taintwall` when installed, else a pinned npx), the file to paste them into (`--project` for a
   repository), and whether that file already runs taintwall. It reads the file but never writes it. `--json` prints
-  only the snippet.
+  only the snippet. An installed `taintwall` older than this version, or one that does not run, falls back to the
+  pinned npx form with a note. New `taintwall --version`.
 - **Faster hook start.** `taintwall` loads only the code of the command it runs, so each hook call starts about 15 ms
   sooner (about 44 ms instead of 58 on a laptop, where Node alone takes about 28). A broken install now makes the
   hook exit 2, which blocks the call, instead of crashing before it starts.

@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli/main.js";
-import { hookCommand, settingsPath, snippet } from "../src/cli/init.js";
+import { hookCommand, olderThan, settingsPath, snippet } from "../src/cli/init.js";
 
 const roots: string[] = [];
 afterAll(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
@@ -34,7 +34,29 @@ describe("taintwall init", () => {
     const exe = join(bin, process.platform === "win32" ? "taintwall.CMD" : "taintwall");
     writeFileSync(exe, "");
     chmodSync(exe, 0o755);
-    expect(hookCommand("codex", { PATH: bin, PATHEXT: ".CMD" })).toEqual({ command: "taintwall hook codex", installed: true });
+    expect(hookCommand("codex", { PATH: bin, PATHEXT: ".CMD" }, "0.8.0", () => "0.8.0")).toEqual({ command: "taintwall hook codex", installed: true });
+    // An older or broken install falls back to the pinned npx form, and says why.
+    const old = hookCommand("codex", { PATH: bin, PATHEXT: ".CMD" }, "0.8.0", () => "0.7.0");
+    expect(old.command).toBe("npx -y -p taintwall@0.8.0 taintwall hook codex");
+    expect(old.note).toMatch(/0\.7\.0, older than 0\.8\.0/);
+    expect(hookCommand("codex", { PATH: bin, PATHEXT: ".CMD" }, "0.8.0", () => null).note).toMatch(/did not answer/);
+    expect(olderThan("0.9.0", "0.10.0")).toBe(true);
+    expect(olderThan("1.0.0", "0.10.0")).toBe(false);
+  });
+
+  it("matches the docs' matchers for every Claude Code event", () => {
+    const s = snippet("claude-code", "x") as { hooks: Record<string, { matcher: string }[]> };
+    expect(s.hooks.PostToolUse![0]!.matcher).toBe("WebFetch|WebSearch|Bash|Read|Grep|mcp__.*");
+    expect(s.hooks.PostToolUseFailure![0]!.matcher).toBe("WebFetch|WebSearch|Bash|mcp__.*");
+  });
+
+  it("says to append to lists in a settings file that has other hooks", async () => {
+    const home = tmp();
+    mkdirSync(join(home, ".claude"));
+    writeFileSync(join(home, ".claude", "settings.json"), '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"my-lint"}]}]}}');
+    const out = (await init(["claude-code"], home)).out;
+    expect(out).toMatch(/append to a list you already have, do not replace it/);
+    expect((await init(["claude-code", "--project"], home)).out).toMatch(/\.claude[\\/]settings\.json/);
   });
 
   it("notices a settings file that already runs taintwall", async () => {
