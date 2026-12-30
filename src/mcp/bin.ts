@@ -18,6 +18,7 @@ import {
 } from "./secrets.js";
 import { redactText } from "../redact.js";
 import { McpProxy } from "./proxy.js";
+import { checkGithubToken, describeFinding, findGithubToken, holdWrites, type TokenCheckMode } from "./token-scope.js";
 import { TELEGRAM_TOKEN_SECRET } from "./telegram.js";
 import { checkHeaderSet, checkRemoteUrl, fillHeaders, parseHeader, remoteFingerprint, type HeaderSpec, type ServerRequestKind } from "./remote.js";
 
@@ -43,6 +44,11 @@ Options:
   --preset <name>  Built-in tool levels for a known server: ${Object.keys(PRESETS).join(", ")}. A tool listed in
                    --config replaces the preset's setting for that tool.
   --dir <folder>   Where waiting approvals and the signing key live. Default ~/.taintwall or $TAINTWALL_DIR.
+  --token-check <warn|hold|off>
+                   For a GitHub server (--preset github, or a command naming github): ask GitHub which scopes its
+                   token has, and warn (default) about scopes an agent rarely needs, such as delete_repo, admin:org
+                   or workflow. "hold" also makes every tool that is not read-only wait for your OK. The token is
+                   sent only to api.github.com.
                    Secrets always live in ~/.taintwall under your real home folder; --dir does not move them.
   --approver <kind>  terminal (default) or telegram: also send each held call to your phone with Approve and Deny
                    buttons. Needs approvals.telegram in --config and: taintwall-mcp secret set telegram-bot-token
@@ -60,7 +66,7 @@ Options:
 
 Docs: https://github.com/avinashgaurav/taintwall/blob/main/docs/mcp-proxy.md`;
 
-interface Parsed { config?: string; preset?: string; approver?: string; dir?: string; secretDir?: string; secretStore?: string; envSecrets: [string, string][]; remote?: string; headers: HeaderSpec[]; remoteTimeout?: number; remoteAllow: ServerRequestKind[]; remotePrivate: boolean; quiet: boolean; json: boolean; help: boolean; positional: string[]; command: string[] }
+interface Parsed { tokenCheck?: string; config?: string; preset?: string; approver?: string; dir?: string; secretDir?: string; secretStore?: string; envSecrets: [string, string][]; remote?: string; headers: HeaderSpec[]; remoteTimeout?: number; remoteAllow: ServerRequestKind[]; remotePrivate: boolean; quiet: boolean; json: boolean; help: boolean; positional: string[]; command: string[] }
 
 export function parseArgs(argv: string[]): Parsed {
   const p: Parsed = { quiet: false, json: false, help: false, envSecrets: [], headers: [], remoteAllow: [], remotePrivate: false, positional: [], command: [] };
@@ -76,6 +82,7 @@ export function parseArgs(argv: string[]): Parsed {
     };
     if (a === "--config" || a.startsWith("--config=")) p.config = takeValue("--config");
     else if (a === "--preset" || a.startsWith("--preset=")) p.preset = takeValue("--preset");
+    else if (a === "--token-check" || a.startsWith("--token-check=")) p.tokenCheck = takeValue("--token-check");
     else if (a === "--dir" || a.startsWith("--dir=")) p.dir = takeValue("--dir");
     else if (a === "--approver" || a.startsWith("--approver=")) p.approver = takeValue("--approver");
     else if (a === "--secret-dir" || a.startsWith("--secret-dir=")) p.secretDir = takeValue("--secret-dir");
@@ -223,6 +230,20 @@ async function main(argv: string[]): Promise<number> {
       return 1;
     }
     log(`gave the server ${secretEnv.size} secret(s): ${[...secretEnv.keys()].sort().join(", ")}`);
+  }
+  // Over-broad key check: a GitHub token that can delete repositories, manage organisations and the like.
+  const tokenMode = (p.tokenCheck ?? "warn") as TokenCheckMode;
+  if (!["warn", "hold", "off"].includes(tokenMode)) { process.stderr.write("taintwall-mcp: --token-check must be warn, hold or off\n"); return 2; }
+  // Only for a GitHub server (the github preset, or a command that names GitHub), so no token is sent anywhere for
+  // other servers.
+  const isGithubServer = p.preset === "github" || [command, ...args].some((a) => /github/i.test(a));
+  if (tokenMode !== "off" && isGithubServer) {
+    const found = findGithubToken(secretEnv, serverEnvVars ?? process.env);
+    if (found) {
+      const finding = await checkGithubToken(found.variable, found.token);
+      for (const line of describeFinding(finding, tokenMode)) process.stderr.write(`[taintwall-mcp] ${redactText(line).text}\n`);
+      if (tokenMode === "hold" && finding.risky.length) config = holdWrites(config);
+    }
   }
   const tg = await telegramSetup(p, config, log);
   if (typeof tg === "number") return tg;

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Over-broad GitHub token check in `taintwall-mcp`.** For a GitHub server (`--preset github`, or a command naming
+  github), the proxy asks GitHub which scopes the server's token has (one `GET /user`; the token goes only to
+  api.github.com) and warns, in plain words, about scopes an agent rarely needs: `delete_repo`, `admin:org`,
+  `workflow`, webhook and key admin, and others. `--token-check hold` also makes every tool that is not read-only wait
+  for your OK; `--token-check off` skips it. Fine-grained tokens are noted, not flagged. See docs/mcp-proxy.md.
 - **Hooks for Codex CLI and Copilot CLI.** `taintwall hook codex` and `taintwall hook copilot` run the Claude Code
   hook's taint and secret guard for those agents, with each agent's input and output shapes, their own config
   (`~/.taintwall/codex.json`, `copilot.json`) and state folders. Codex hooks cannot ask (Codex runs the tool on an
