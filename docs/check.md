@@ -54,14 +54,19 @@ places: Claude Desktop (macOS, Windows, Linux), `~/.claude.json` (Claude Code), 
   `node .../node_modules/taintwall/dist/mcp/bin.js`, where that `node_modules` is inside the folder you check or in
   the global npm prefix (anywhere else it is an "unverified binary"). It must be followed by `--` and the server command;
   before `--` only the proxy's own options are allowed (`--config`, `--preset` with a built-in preset name such as
-  `filesystem`, `github`, `slack` or `postgres`, `--dir`, `--env-secret`, `--secret-store`, `--secret-dir`, `--quiet`). A look-alike
+  `filesystem`, `github`, `slack` or `postgres`, `--dir`, `--env-secret`, `--secret-store`, `--secret-dir`, `--quiet`).
+  For a remote server it may instead have `--remote <url>` with no `--` and no command, plus `--header` and
+  `--remote-timeout`; the address must be one the proxy accepts (https, or http on localhost) and every header one it
+  accepts (no raw key), or it is a gap. A look-alike
   name (`evil-taintwall-mcp`) or a shell line that mentions it is a gap. A path outside `node_modules`
   (`/tmp/x/taintwall-mcp`) is listed as "unverified binary", and `PATH` or `NODE_OPTIONS` in the server's env as an
   "env override", since either could make something else run.
 - With a custom `--registry` (or `npm_config_registry` in its env), the server is listed as "unverified registry":
   the check cannot tell what package that registry serves.
-- A remote server (a `url`, or type `http` or `sse`) is always a gap: the proxy only works with servers that run over
-  stdio, so it cannot cover it. You can accept one (below).
+- A remote server (a `url`, or type `http` or `sse`) is a gap. The fix is to run it through the proxy:
+  `npx -y taintwall-mcp --config <file> --remote <its url> [--header "Authorization: Bearer @secret:<name>"]` (see
+  [Remote servers](mcp-proxy.md#remote-servers)). A server that needs an interactive OAuth sign-in can't go through the
+  proxy yet; you can accept it (below).
 - Servers marked `"disabled": true` are skipped.
 
 **Tool definitions in JS and TS files**, for each framework taintwall has an adapter for:
@@ -130,7 +135,7 @@ read a prompt injection) can add one. Review them like any other change.
 
 ## Accepting an MCP server
 
-A remote server can never be covered by the proxy. To accept one so CI can pass, add `taintwall-check.json` at the
+A remote server that needs an interactive OAuth sign-in can't be covered by the proxy yet. To accept one (or any other gap) so CI can pass, add `taintwall-check.json` at the
 root of the folder you check. Each entry needs a reason:
 
 ```json

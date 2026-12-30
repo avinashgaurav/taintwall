@@ -1,11 +1,12 @@
 // The MCP proxy: sits between an MCP client (Claude Desktop, Claude Code, Cursor) and one MCP server that speaks
-// stdio. Messages pass through unchanged, except:
+// stdio, or a remote one that speaks Streamable HTTP (remote.ts). Messages pass through unchanged, except:
 //   - tools/call: each one goes through the guard first; its result is recorded (taint) and redacted on the way back.
 //   - resources/read and prompts/get answers: they count as outside text (taint) and are redacted.
 //   - MCP tasks: not passed on yet (a task would run a tool and hand back its result outside the guard).
 //   - anything that could be read as a tools/call by a looser parser is refused, never passed on (fail closed).
 //
 //   client  <-- stdin/stdout -->  taintwall-mcp  <-- child stdin/stdout -->  MCP server
+//   client  <-- stdin/stdout -->  taintwall-mcp  <-- HTTPS (Streamable HTTP) -->  remote MCP server
 //
 // One proxy process is one session, and one session is one run: taint read in one call gates every later call until
 // the client restarts the server.
@@ -26,6 +27,7 @@ import { childEnv, SecretScrubber } from "./secrets.js";
 import { telegramApprover, type TelegramApprover } from "../telegram.js";
 import { FileTelegramTokens } from "./telegram.js";
 import { launchSpec } from "./launch.js";
+import { HttpTransport, remoteName } from "./remote.js";
 import { argsCard, cleanForDisplay, redactLong } from "./display.js";
 import {
   caseVariantKey, duplicateKey, hasUnsafeInteger, idFromHead, idKey, isObject, isNotification, isRequest, isResponse,
@@ -40,8 +42,18 @@ export interface ProxyOptions {
   dir: string;
   /** True when dir is not the default, so the approve commands we print carry --dir. */
   customDir?: boolean;
-  command: string;
-  args: string[];
+  /** The stdio server to start. Not used with `remote`. */
+  command?: string;
+  args?: string[];
+  /** A remote server (Streamable HTTP) instead of a command. */
+  remote?: {
+    url: URL;
+    /** Extra headers, already filled in from the secret store; sent to the server's own origin only. */
+    headers?: Record<string, string>;
+    /** The secret values in those headers: scrubbed from everything sent to the client and the logs. */
+    secretValues?: string[];
+    timeoutMs?: number;
+  };
   stdin?: Readable;
   stdout?: Writable;
   log?: (msg: string) => void;
@@ -141,7 +153,8 @@ export class McpProxy {
   readonly run: Run;
   readonly store: FileApprovalStore;
   private readonly key: string;
-  private readonly child: ChildProcess;
+  private readonly child?: ChildProcess;
+  private readonly http?: HttpTransport;
   private readonly out: Writable;
   private readonly log: (msg: string) => void;
   /** Hides any copy of a secret value (from secretEnv) in what goes to the client and to the logs. */
@@ -172,7 +185,7 @@ export class McpProxy {
 
   constructor(private readonly opts: ProxyOptions) {
     const c = opts.config;
-    this.scrub = new SecretScrubber([...(opts.secretEnv?.values() ?? []), ...(opts.telegram ? [opts.telegram.token] : [])]);
+    this.scrub = new SecretScrubber([...(opts.secretEnv?.values() ?? []), ...(opts.remote?.secretValues ?? []), ...(opts.telegram ? [opts.telegram.token] : [])]);
     const log = opts.log ?? ((m: string) => process.stderr.write(`[taintwall-mcp] ${m}\n`));
     this.log = (m) => log(this.scrub.text(m));
     const rawAlertLog = opts.alertLog ?? log;
@@ -227,33 +240,21 @@ export class McpProxy {
       });
       this.telegram.start();
     }
-    this.run = this.guard.startRun({ requester: `session-${randomId(6)}`, agent: c.name ? redactText(cleanForDisplay(c.name, 80)).text : serverName(opts.command, opts.args) });
+    this.run = this.guard.startRun({ requester: `session-${randomId(6)}`, agent: c.name ? redactText(cleanForDisplay(c.name, 80)).text : opts.remote ? remoteName(opts.remote.url) : serverName(opts.command ?? "", opts.args ?? []) });
     this.done = new Promise((r) => { this.finish = r; });
-
-    // No shell: the arguments go to the program exactly as given. The one exception is a batch file on Windows (npx is
-    // npx.cmd there), which can only run through cmd.exe; launchSpec escapes every argument for it, see launch.ts.
-    // Secrets go only into the server's environment, never into the proxy's own. TAINTWALL_SECRET_* never goes there.
-    const env = childEnv(opts.env ?? process.env, opts.secretEnv);
-    const launch = launchSpec(opts.command, opts.args, { env });
-    // With secrets, the server's stderr is read line by line and scrubbed (a server may log its own key).
-    this.child = spawn(launch.command, launch.args, {
-      stdio: ["pipe", "pipe", this.scrub.active ? "pipe" : "inherit"], env: launch.env ? { ...env, ...launch.env } : env,
-      ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-    });
-    if (this.scrub.active && this.child.stderr) this.pipeStderr(this.child.stderr, opts.stderr ?? process.stderr);
-    this.child.on("error", (e) => {
-      this.log(`could not start the MCP server: ${(e as NodeJS.ErrnoException).code ?? e.message}`);
-      void this.shutdown(127);
-    });
-    // "close" comes after the server's output has been read to the end, so its last answers are not lost.
-    this.child.on("close", (code, signal) => {
-      if (code !== 0) this.log(`the MCP server exited (${signal ? `signal ${signal}` : `code ${code}`})`);
-      void this.shutdown(code ?? 1);
-    });
-    this.child.stdin!.on("error", () => { /* the server went away; its exit is handled above */ });
-    this.out.on("error", () => { void this.stopChild(); });
     const max = opts.maxLineBytes ?? MAX_LINE_BYTES;
-    readLines(this.child.stdout!, (line) => this.fromServer(line), (n, head) => this.serverTooLong(n, head), max);
+    this.out.on("error", () => { void this.stopChild(); });
+
+    if (opts.remote) {
+      if (opts.command) throw new Error("taintwall-mcp: give either a server command or --remote, not both");
+      this.http = new HttpTransport({ url: opts.remote.url, maxBytes: max, ...(opts.remote.headers ? { headers: opts.remote.headers } : {}), ...(opts.remote.timeoutMs !== undefined ? { timeoutMs: opts.remote.timeoutMs } : {}) }, {
+        message: (text) => this.fromServer(text),
+        log: (m) => this.log(m),
+        close: (code) => { void this.shutdown(code); },
+      });
+    } else {
+      this.child = this.startChild(opts, max);
+    }
     const input = opts.stdin ?? process.stdin;
     readLines(input, (line) => this.fromClient(line), (n, head) => {
       this.log(`dropped a message from the client: ${n} bytes is over the limit`);
@@ -265,6 +266,34 @@ export class McpProxy {
       void this.stopChild();
     });
     this.log(`session ${this.run.requester} started for ${this.run.agent}`);
+  }
+
+  private startChild(opts: ProxyOptions, max: number): ChildProcess {
+    if (!opts.command) throw new Error("taintwall-mcp: no server command given");
+
+    // No shell: the arguments go to the program exactly as given. The one exception is a batch file on Windows (npx is
+    // npx.cmd there), which can only run through cmd.exe; launchSpec escapes every argument for it, see launch.ts.
+    // Secrets go only into the server's environment, never into the proxy's own. TAINTWALL_SECRET_* never goes there.
+    const env = childEnv(opts.env ?? process.env, opts.secretEnv);
+    const launch = launchSpec(opts.command, opts.args ?? [], { env });
+    // With secrets, the server's stderr is read line by line and scrubbed (a server may log its own key).
+    const child = spawn(launch.command, launch.args, {
+      stdio: ["pipe", "pipe", this.scrub.active ? "pipe" : "inherit"], env: launch.env ? { ...env, ...launch.env } : env,
+      ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    });
+    if (this.scrub.active && child.stderr) this.pipeStderr(child.stderr, opts.stderr ?? process.stderr);
+    child.on("error", (e) => {
+      this.log(`could not start the MCP server: ${(e as NodeJS.ErrnoException).code ?? e.message}`);
+      void this.shutdown(127);
+    });
+    // "close" comes after the server's output has been read to the end, so its last answers are not lost.
+    child.on("close", (code, signal) => {
+      if (code !== 0) this.log(`the MCP server exited (${signal ? `signal ${signal}` : `code ${code}`})`);
+      void this.shutdown(code ?? 1);
+    });
+    child.stdin!.on("error", () => { /* the server went away; its exit is handled above */ });
+    readLines(child.stdout!, (line) => this.fromServer(line), (n, head) => this.serverTooLong(n, head), max);
+    return child;
   }
 
   /** Copies the server's stderr to ours, one line at a time, with secret values and other secrets hidden. A line
@@ -307,7 +336,10 @@ export class McpProxy {
 
   private send(msg: unknown) { this.writeLine(JSON.stringify(msg)); }
   private writeLine(line: string) { if (!this.out.writableEnded) this.out.write(`${this.scrub.line(line)}\n`); }
-  private toServer(line: string) { if (this.child.stdin && !this.child.stdin.destroyed) this.child.stdin.write(`${line}\n`); }
+  private toServer(line: string) {
+    if (this.http) { this.http.send(line); return; }
+    if (this.child?.stdin && !this.child.stdin.destroyed) this.child.stdin.write(`${line}\n`);
+  }
   /** An error for the client that does not touch the calls in progress. */
   private rpcError(id: JsonRpcId, code: number, message: string) { this.send({ jsonrpc: "2.0", id, error: { code, message } }); }
 
@@ -729,13 +761,18 @@ export class McpProxy {
   private async stopChild() {
     if (this.stopping) return;
     this.stopping = true;
-    this.child.stdin?.end();
-    const t1 = setTimeout(() => { if (this.child.exitCode === null) this.child.kill("SIGTERM"); }, 5000);
-    const t2 = setTimeout(() => { if (this.child.exitCode === null) this.child.kill("SIGKILL"); }, 10_000);
+    if (this.http) { this.http.end(); return; }
+    const child = this.child!;
+    child.stdin?.end();
+    const t1 = setTimeout(() => { if (child.exitCode === null) child.kill("SIGTERM"); }, 5000);
+    const t2 = setTimeout(() => { if (child.exitCode === null) child.kill("SIGKILL"); }, 10_000);
     t1.unref(); t2.unref();
   }
 
-  kill(signal: NodeJS.Signals) { if (this.child.exitCode === null) this.child.kill(signal); }
+  kill(signal: NodeJS.Signals) {
+    if (this.http) { this.http.end(); return; }
+    if (this.child && this.child.exitCode === null) this.child.kill(signal);
+  }
 
   private async shutdown(code: number) {
     if (this.exiting) return;

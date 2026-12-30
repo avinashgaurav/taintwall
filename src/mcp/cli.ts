@@ -13,7 +13,8 @@ import { Approvals, hmacApprover, signAnswerHmac } from "../approvals.js";
 import { FileApprovalStore, loadOrCreateKey } from "../stores/file.js";
 import type { ApprovalRecord } from "../stores/types.js";
 import { argsCard, cleanForDisplay, fullArgs } from "./display.js";
-import { checkPassName, checkSecretName, commandFingerprint, recordEnv, shellQuote, type SecretBindings, type SecretStore } from "./secrets.js";
+import { checkPassName, checkSecretName, commandFingerprint, recordEnv, shellQuote, type Fingerprint, type SecretBindings, type SecretStore } from "./secrets.js";
+import { checkRemoteUrl, remoteFingerprint } from "./remote.js";
 
 export interface CliIO {
   out: (text: string) => void;
@@ -224,13 +225,15 @@ command you allowed.
   taintwall-mcp secret set <name> [--no-prompt]    asks for the value (hidden), or reads it from stdin
   taintwall-mcp secret allow <name> [--env NAME] -- <command>
                                                     in a terminal: let this exact server command get it
+  taintwall-mcp secret allow <name> --remote <url>  in a terminal: let a remote server (its origin) get it in a --header
   taintwall-mcp secret allow --list <name>          which commands may get it
-  taintwall-mcp secret revoke <name> -- <command>
+  taintwall-mcp secret revoke <name> -- <command>   (or --remote <url>)
   taintwall-mcp secret list                         names only, never values
   taintwall-mcp secret delete <name>
 
 Then in taintwall.mcp.json:  "env": { "GITHUB_TOKEN": { "secret": "<name>" } }
 or on the command line:      --env-secret GITHUB_TOKEN=<name>
+for a remote server:         --remote <url> --header "Authorization: Bearer @secret:<name>"
 
 Names are 1 to 64 letters, digits or _ . -   The value is never taken from the command line.
 --no-prompt (macOS): do not ask each time the key is read. Then any program running as you can read it.
@@ -244,6 +247,8 @@ export interface SecretContext {
   bindings: SecretBindings;
   /** The server command after "--", for allow and revoke. */
   command: string[];
+  /** Or a remote server's address (--remote), for allow and revoke: the secret is bound to its origin. */
+  remote?: string;
 }
 
 /** Asks a person to type yes. False (with a message) when there is no terminal or the answer is not yes. */
@@ -286,7 +291,29 @@ export async function secretCommand(argv: string[], ctx: SecretContext, io: CliI
   if (sub === "allow" && flags.has("--list")) {
     const list = ctx.bindings.list(name);
     if (!list.length) { io.out(`No server command may get secret ${name} yet.`); return 0; }
-    for (const b of list) io.out([shellQuote(b.command), ...b.scripts.map((x) => `  file: ${x.path} (sha256 ${x.sha256.slice(0, 16)}...)`), `  PATH: ${b.env.PATH ?? "(none)"}`, `  home: ${b.env.HOME ?? b.env.USERPROFILE ?? "(none)"}`, ...(b.pass.length ? [`  also passes: ${b.pass.join(", ")}`] : [])].join("\n"));
+    for (const b of list) io.out(b.command[0] === "--remote" ? `remote server ${b.command[1] ?? ""} (in a --header)` : [shellQuote(b.command), ...b.scripts.map((x) => `  file: ${x.path} (sha256 ${x.sha256.slice(0, 16)}...)`), `  PATH: ${b.env.PATH ?? "(none)"}`, `  home: ${b.env.HOME ?? b.env.USERPROFILE ?? "(none)"}`, ...(b.pass.length ? [`  also passes: ${b.pass.join(", ")}`] : [])].join("\n"));
+    return 0;
+  }
+  if ((sub === "allow" || sub === "revoke") && ctx.remote !== undefined) {
+    if (ctx.command.length) { io.err("Give either --remote <url> or a server command after --, not both."); return 2; }
+    let f: Fingerprint;
+    try { f = remoteFingerprint(checkRemoteUrl(ctx.remote)); } catch (e) { io.err((e as Error).message); return 2; }
+    const origin = f.argv[1]!;
+    if (sub === "revoke") {
+      const done = await ctx.bindings.revoke(name, f);
+      io.out(done ? `Secret ${name} will no longer be sent to ${origin}` : `Secret ${name} was not allowed for ${origin}`);
+      return done ? 0 : 1;
+    }
+    if (pass.length) { io.err("--env is for local server commands, not --remote"); return 2; }
+    io.out([
+      `Secret "${name}" would be sent, in the --header that names it, to this remote MCP server:`,
+      `  ${origin}`,
+      "Any address on that origin (scheme, host and port) may get it. It is never sent after a redirect to another origin.",
+      "That server gets the key. Allow only a server you trust and whose address you typed yourself.",
+    ].join("\n"));
+    if (!(await confirmYes(io, "\nType yes to allow it: "))) return 1;
+    await ctx.bindings.allow(name, f, {}, []);
+    io.out(`Allowed. The proxy will send ${name} to ${origin}.`);
     return 0;
   }
   if (sub === "allow" || sub === "revoke") {

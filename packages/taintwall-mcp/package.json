@@ -2,7 +2,7 @@
   "name": "taintwall-mcp",
   "mcpName": "io.github.avinashgaurav/taintwall-mcp",
   "version": "0.6.0",
-  "description": "Short name for the taintwall MCP proxy: approve risky tool calls from any stdio MCP server. All code lives in the taintwall package.",
+  "description": "Short name for the taintwall MCP proxy: approve risky tool calls from any stdio MCP server, or a remote one over Streamable HTTP. All code lives in the taintwall package.",
   "type": "module",
   "bin": {
     "taintwall-mcp": "bin.js"

@@ -2,7 +2,7 @@
   <img alt="taintwall" src="https://raw.githubusercontent.com/avinashgaurav/taintwall/main/docs/assets/logo-light-bg.png" height="48">
 </h1>
 
-**taintwall-mcp**: a safety proxy for any stdio MCP server. Once your AI client has read outside text (an email, a web page, a file), risky tool calls wait for your approval, and results are redacted.
+**taintwall-mcp**: a safety proxy for any stdio MCP server, or a remote one over Streamable HTTP (`--remote`). Once your AI client has read outside text (an email, a web page, a file), risky tool calls wait for your approval, and results are redacted.
 
 [![npm](https://img.shields.io/npm/v/taintwall-mcp?color=1C3FAA)](https://www.npmjs.com/package/taintwall-mcp) [![MCP Registry](https://img.shields.io/badge/MCP_Registry-listed-1C3FAA)](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.avinashgaurav/taintwall-mcp) [![license](https://img.shields.io/badge/license-MIT-1C3FAA)](https://github.com/avinashgaurav/taintwall/blob/main/LICENSE)
 

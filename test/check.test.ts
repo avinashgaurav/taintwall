@@ -228,7 +228,8 @@ describe("MCP configs", () => {
     expect(Object.keys(byName).sort()).toEqual(["fs", "github", "linear", "playwright", "remote"]);
     expect(byName.github).toMatchObject({ file: ".mcp.json", line: 3, kind: "mcp-stdio" });
     expect(byName.linear).toMatchObject({ file: ".mcp.json", kind: "mcp-remote" });
-    expect(byName.linear!.message).toMatch(/not cover|cannot cover/);
+    expect(byName.linear!.message).toMatch(/does not go through taintwall-mcp/);
+    expect(byName.linear!.fix).toContain("--remote <its url>");
     expect(byName.fs).toMatchObject({ file: ".cursor/mcp.json", line: 4, kind: "mcp-stdio" });
     expect(byName.playwright).toMatchObject({ file: ".vscode/mcp.json", kind: "mcp-stdio" });
     expect(byName.remote).toMatchObject({ file: ".vscode/mcp.json", kind: "mcp-remote" });
@@ -288,6 +289,13 @@ describe("MCP configs", () => {
     expect(v("npx", ["--yes", "--package=taintwall@0.4.0", "taintwall-mcp", "--", "x"])).toBe("covered");
     expect(v("npx", ["taintwall-mcp@0.4.0", "--", "x"])).toBe("covered");
     expect(v("taintwall-mcp", ["--", "x"])).toBe("covered");
+    // A remote server through the proxy: --remote with an address it accepts, no command after it.
+    expect(v("npx", ["-y", "taintwall-mcp", "--preset", "github", "--remote", "https://mcp.example.com/mcp", "--header", "Authorization: Bearer @secret:gh"])).toBe("covered");
+    expect(v("npx", ["-y", "taintwall-mcp", "--remote=https://mcp.example.com/mcp", "--remote-timeout", "300"])).toBe("covered");
+    expect(v("npx", ["-y", "taintwall-mcp", "--remote", "http://mcp.example.com/mcp"])).toBe("gap");
+    expect(v("npx", ["-y", "taintwall-mcp", "--remote", "https://mcp.example.com/mcp", "--", "x"])).toBe("gap");
+    expect(v("npx", ["-y", "taintwall-mcp", "--remote", "https://mcp.example.com/mcp", "--header", "Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz123456"])).toBe("gap");
+    expect(v("npx", ["-y", "taintwall-mcp", "--remote"])).toBe("gap");
     const app = { root: "/app", prefixes: ["/usr/local"] };
     expect(v("/app/node_modules/.bin/taintwall-mcp", ["--", "x"], {}, app)).toBe("covered");
     expect(v("node_modules/.bin/taintwall-mcp", ["--", "x"], {}, app)).toBe("covered");

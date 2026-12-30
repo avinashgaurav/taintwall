@@ -4,7 +4,7 @@
 
 On npm as [`taintwall-mcp`](https://www.npmjs.com/package/taintwall-mcp) and on the [official MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.avinashgaurav/taintwall-mcp) as `io.github.avinashgaurav/taintwall-mcp`.
 
-`taintwall-mcp` sits between an MCP client (Claude Desktop, Claude Code, Cursor) and any MCP server that runs over stdio. Messages pass through unchanged, except:
+`taintwall-mcp` sits between an MCP client (Claude Desktop, Claude Code, Cursor) and any MCP server that runs over stdio, or a remote one over Streamable HTTP (see [Remote servers](#remote-servers)). Messages pass through unchanged, except:
 
 - **Tool calls.** Each one goes through the guard first: it runs, waits for a person, or is blocked. Each result is checked for outside text (taint) and redacted on the way back.
 - **Resource reads and prompts** (`resources/read`, `prompts/get`). Their answers count as outside text and are redacted.
@@ -462,6 +462,59 @@ accounts with access to your profile folder may read the files. The encryption s
   it with a key from the Keychain would mean a second macOS dialog on every start, so it is not done; it is the same
   threat as that program reading the Keychain.
 
+## Remote servers
+
+For a server that runs on the web (MCP's Streamable HTTP transport), give `--remote` and its address instead of a
+command. The client still starts `taintwall-mcp` as a local stdio server; the proxy talks HTTPS to the remote one, with
+the same guard as for stdio: taint, approvals, redaction, logs and alerts.
+
+```json
+{
+  "mcpServers": {
+    "linear": {
+      "command": "npx",
+      "args": ["-y", "taintwall-mcp", "--config", "/path/to/taintwall.mcp.json",
+               "--remote", "https://mcp.example.com/mcp",
+               "--header", "Authorization: Bearer @secret:linear"]
+    }
+  }
+}
+```
+
+A key for the server goes in a `--header`, and only as `@secret:<name>`. Save it and allow it for the server once, in a
+terminal:
+
+```sh
+npx -y taintwall-mcp secret set linear
+npx -y taintwall-mcp secret allow linear --remote https://mcp.example.com/mcp
+```
+
+The allow binds the secret to the server's origin (scheme, host and port), not to a command.
+
+- **https only.** Plain `http://` is accepted only for `localhost`, `127.x` and `[::1]` (for testing). The certificate is
+  always checked, whatever `NODE_TLS_REJECT_UNAUTHORIZED` says.
+- **No raw keys on the command line.** A header whose name looks like a credential (`Authorization`, `Cookie`,
+  `X-Api-Key`, anything with auth, token, key, secret, session...) must take its value from the store, and any header
+  value or address query that looks like a key is refused. So is a user name or password in the address. A command line
+  is kept by `ps`, shell history and the AI app's config.
+- **Keys are scrubbed.** Exact copies of a header secret are hidden from everything sent to the client and from the
+  logs, as for `--env-secret`. Error messages never include header values.
+- **Redirects.** Only 307 and 308 are followed (up to 5), never https to http. A redirect to another origin never gets
+  the `--header` values or the session id.
+- **Time limit.** Each request waits up to 120 seconds for an answer, and for any silence while it is read
+  (`--remote-timeout <seconds>` to change it). Tool calls also have the guard's own time limit.
+- **Fails closed.** If the server can't be reached, answers with an HTTP error, times out, or closes the stream early,
+  every request it carried gets a JSON-RPC error. A tool call the guard let through then reports an error; it never
+  runs a second time on its own.
+- **The protocol.** Each message is a POST that accepts JSON or an SSE stream. `Mcp-Session-Id` from the initialize
+  answer is sent on every later request, `MCP-Protocol-Version` after initialize, and `DELETE` ends the session when the
+  client closes. A stream that stops before its answer is resumed with GET and `Last-Event-ID` (3 tries). One GET
+  stream carries messages the server sends on its own; a server without one answers 405.
+- **Not yet:** servers that need an interactive OAuth sign-in. That needs a browser flow, a local callback and a token
+  store with refresh, and the proxy runs headless under the AI app, so a 401 is passed on as an error. A server that
+  accepts a fixed key or token in a header works. Legacy HTTP+SSE servers (two endpoints, MCP before 2025-03-26) and
+  WebSocket servers aren't supported.
+
 ## Approvals
 
 When a call needs a person, it doesn't run. The model gets an error result like this:
@@ -540,7 +593,7 @@ Alerts on unusual tool use (many blocks, a high injection score, an unlisted too
 
 ## Known limits
 
-- **One server per proxy, stdio only.** Servers that run over HTTP aren't covered yet.
+- **One server per proxy: stdio, and Streamable HTTP without interactive OAuth.** See [Remote servers](#remote-servers).
 - **Resource reads and prompts aren't gated.** `resources/read` and `prompts/get` taint the session (from the moment they are sent) and their answers are redacted, but they always run. `paths`, `rateLimits`, `budget` and approvals apply to tool calls only. So a filesystem-style server can still hand over a file through `resources/read` that `paths.deny` blocks for its tools.
 - **Not checked:** tool descriptions from `tools/list`, notifications from the server, and requests from the server to the client (sampling, roots, the server's own elicitation). They pass through as they are, and they don't taint the session.
 - **MCP tasks** aren't passed on: `tasks/*` requests are refused and the server's tasks capability is hidden from the client.
