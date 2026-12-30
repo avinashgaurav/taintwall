@@ -208,11 +208,16 @@ export class McpProxy {
     });
     if (opts.telegram) {
       const t = opts.telegram;
+      const tokens = new FileTelegramTokens(opts.dir);
       this.telegram = telegramApprover({
         token: t.token, chatId: t.chatId, allowedUserIds: t.allowedUserIds,
         // Signed with the folder's key, so the answer goes down the same exact-call path as the terminal's.
         secret: this.key, ttlMs,
-        tokens: new FileTelegramTokens(opts.dir),
+        tokens,
+        pollLease: tokens.pollLease(),
+        // Held secret values (and the bot token) never reach Telegram.
+        scrub: (text) => this.scrub.text(text),
+        terminalHint: (approvalId) => this.cmd("approve", approvalId),
         onAnswer: (a) => this.telegramAnswer(a),
         log: (m) => this.log(m),
         ...(t.apiBase ? { apiBase: t.apiBase } : {}),

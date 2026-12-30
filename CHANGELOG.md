@@ -13,7 +13,7 @@
   Deny buttons (redacted card: tool, arguments, why it was held, injection score). Long polling with the global
   `fetch`, no webhook and no new dependency. Only presses of its own buttons count, from the configured chat and user
   ids; message text is never read. Each button carries a one-time token bound to the approval id and the exact call
-  hash, and a press goes through the normal signed, single-use, expiring approval path. Errors leave the call held. In
+  hash, and a press goes through the normal signed, single-use, expiring approval path. Cards are one line per value (no forged lines), cut-short or over-long cards offer only Deny, presses on edited cards are ignored, and errors leave the call held. In
   the MCP proxy: `--approver telegram`, the bot token from `taintwall-mcp secret set telegram-bot-token` and ids in
   `approvals.telegram`. See docs/approvals.md.
 - **MCP proxy: `--preset github`, `--preset slack`, `--preset postgres`.** Built-in tool levels for more servers, so

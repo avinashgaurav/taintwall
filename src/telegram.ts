@@ -6,7 +6,7 @@
 // approval id, the exact call hash and the message it was sent with. A press becomes a signed answer that goes through
 // the normal exact-call path (decide, or the proxy's saved answer): the call hash must still match, the request must
 // still be waiting, and the move out of "pending" happens once. Any error leaves the call held.
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import type { ApprovalAnswer, Approver } from "./approvals.js";
 import { canonicalAnswer } from "./approvals.js";
 import { redactText } from "./redact.js";
@@ -23,6 +23,9 @@ export interface TelegramTokenEntry {
   /** False when the card was cut short: only Deny is offered, approve in a terminal after seeing the whole call. */
   canApprove: boolean;
   expiresAt: number;
+  /** SHA-256 of the card text as Telegram stored it. A press on a card whose text changed since (someone with the
+   *  bot token can edit it) is ignored. */
+  textHash?: string;
 }
 
 /** Where button tokens live until pressed. In memory by default; the MCP proxy keeps them in a private file so any
@@ -74,6 +77,16 @@ export interface TelegramApproverOptions {
   fetch?: typeof fetch;
   /** Told about problems, with the token removed. Default: nothing. */
   log?: (msg: string) => void;
+  /** Where else the person can answer, shown when a press could not be recorded. Default: the taintwall-mcp approve
+   *  command for that id. */
+  terminalHint?: (approvalId: string) => string;
+  /** Telegram lets one process poll a bot at a time. When several share one bot, give them a lease: `acquire()`
+   *  returns true while this process is the one that polls (it is called before every poll, so it can renew), and
+   *  `release()` gives it up on stop. Default: always poll. */
+  pollLease?: { acquire(): boolean | Promise<boolean>; release(): void | Promise<void> };
+  /** Extra scrubbing for the card text, for example the MCP proxy's held secret values. The bot token is always
+   *  removed. */
+  scrub?: (text: string) => string;
   now?: () => number;
 }
 
@@ -102,13 +115,64 @@ export interface TelegramApprover extends Approver {
 
 const MAX_MESSAGE = 3500;
 const TOKEN_RE = /^[ad]:[A-Za-z0-9_-]{22}$/;
-/** Characters that can hide or reorder text on screen. Shown as visible escapes. */
-const UNSAFE = /(?!\n)[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029]/gu;
-const clean = (s: string, max: number) => {
-  const t = String(s ?? "").replace(UNSAFE, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`);
+/** Characters that can break a line, hide text or reorder it on screen. Shown as visible escapes, so no value can
+ *  start a line of its own on the card. */
+const UNSAFE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029\u0085]/gu;
+const oneLine = (s: unknown, max: number) => {
+  const t = String(s ?? "").replace(UNSAFE, (c) => (c === "\n" ? "\\n" : c === "\r" ? "\\r" : `\\u{${c.codePointAt(0)!.toString(16)}}`));
   return t.length <= max ? t : `${t.slice(0, max)} [+${t.length - max} more characters]`;
 };
 const idText = (v: unknown): string | null => (typeof v === "number" && Number.isSafeInteger(v)) || (typeof v === "string" && /^-?\d{1,20}$/.test(v)) ? String(v) : null;
+const isLocal = (host: string) => host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+
+/** A Bot API error, with what the caller needs to decide how to retry. */
+class TelegramError extends Error {
+  constructor(message: string, readonly status: number, readonly retryAfterSec?: number) { super(message); }
+}
+
+/** Builds the card text, and says whether anything was cut (then only Deny is offered). Every value is one line: an
+ *  argument line always starts with the fixed marker "| ", so a value can't pose as the header, the reason or the
+ *  instructions. The tool and approval id come first, in a header no argument line can imitate. */
+export function telegramCard(n: TelegramNotice, terminal?: string, scrub: (t: string) => string = (t) => t): { text: string; truncated: boolean } {
+  const r = n.request;
+  const keep = { keep: ["account", "upi", "ifsc"] as ("account" | "upi" | "ifsc")[] };
+  // Redacted piece by piece before it is cut, so a cut can never leave half a secret.
+  const red = (s: unknown, max: number) => oneLine(scrub(redactText(scrub(String(s ?? "")), keep).text), max);
+  let truncated = n.truncated === true;
+  const head = [
+    "== taintwall approval request ==",
+    `Tool: ${red(r.tool, 128)}`,
+    `Approval id: ${red(r.id, 64)}`,
+    "",
+    "Arguments (each line starts with |):",
+  ];
+  const rawArgs = n.lines?.length ? n.lines : String(r.summary ?? "").split(/\r\n|\r|\n/);
+  const args = rawArgs.map((l) => {
+    const v = red(l, 1000);
+    if (v.length < String(l).length && /more characters\]$/.test(v)) truncated = true;
+    return `| ${v}`;
+  });
+  const tailLines: string[] = [""];
+  if (n.reason) tailLines.push(`Why: ${red(n.reason, 300)}`);
+  if (r.injection && r.injection.score > 0) tailLines.push(`Warning: text this session read looks like a prompt injection (score ${r.injection.score.toFixed(2)}: ${red(r.injection.reasons.join("; "), 200)})`);
+  else if (r.injection) tailLines.push(`Injection score: ${r.injection.score.toFixed(2)}`);
+  const footer = n.footer ? [red(n.footer, 300)] : terminal ? [`Or in a terminal: ${red(terminal, 300)}`] : [];
+  const instructions = () => truncated
+    ? ["Some arguments are cut short, so it cannot be approved here. See the whole call and approve it in a terminal, or deny it here."]
+    : ["Approve only if you asked for this. Each button works once."];
+  const build = (a: string[]) => [...head, ...a, ...tailLines, ...instructions(), ...footer].join("\n");
+  let text = build(args);
+  if (text.length > MAX_MESSAGE) {
+    truncated = true;
+    const kept = [...args];
+    while (kept.length && build([...kept, "| [cut short: see the whole call in a terminal]"]).length > MAX_MESSAGE) kept.pop();
+    text = build([...kept, "| [cut short: see the whole call in a terminal]"]);
+    if (text.length > MAX_MESSAGE) text = text.slice(0, MAX_MESSAGE);
+  }
+  return { text: scrub(text), truncated };
+}
+
+const textHash = (t: string) => createHash("sha256").update(t.trim()).digest("hex");
 
 export function telegramApprover(o: TelegramApproverOptions): TelegramApprover {
   const token = o.token;
@@ -127,85 +191,85 @@ export function telegramApprover(o: TelegramApproverOptions): TelegramApprover {
   const pollTimeout = Math.max(0, Math.min(50, Math.floor(o.pollTimeoutSec ?? 25)));
   const retryMs = o.retryMs ?? 5000;
   const base = (o.apiBase ?? "https://api.telegram.org").replace(/\/+$/, "");
+  let u: URL;
+  try { u = new URL(base); } catch { throw new Error("taintwall: telegramApprover apiBase is not a web address"); }
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && isLocal(u.hostname))) throw new Error("taintwall: telegramApprover apiBase must use https (plain http only for localhost)");
   const doFetch = o.fetch ?? globalThis.fetch;
   const now = o.now ?? Date.now;
+  const cardScrub = (t: string) => { const x = String(t).split(token).join("[telegram token]"); try { return o.scrub ? o.scrub(x) : x; } catch { return "[hidden]"; } };
+  const hint = o.terminalHint ?? ((id: string) => `npx -y -p taintwall taintwall-mcp approve ${id}`);
   /** Every message we print has the token taken out, whatever produced it. */
   const hide = (s: string) => redactText(String(s).split(token).join("[telegram token]")).text;
   const log = (m: string) => { try { o.log?.(hide(m)); } catch { /* logging never breaks approvals */ } };
+  /** Approval ids whose card was sent. Set only after the send succeeded, so a failed send can be tried again. */
   const notified = new Set<string>();
+  const sending = new Map<string, Promise<boolean>>();
+  // The getUpdates offset lives only in memory. After a restart Telegram hands back presses it still holds (up to a
+  // day); they are harmless: their one-time tokens are already used up or expired, so they do nothing.
   let offset = 0;
   let lastPollError = "";
   let loop: Promise<void> | null = null;
   let stopper: AbortController | null = null;
 
-  async function api(method: string, body: Record<string, unknown>, signal?: AbortSignal, waitSec = 0): Promise<unknown> {
-    const timeout = AbortSignal.timeout((waitSec + 15) * 1000);
+  async function api(method: string, body: Record<string, unknown>, o2: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<unknown> {
+    const timeout = AbortSignal.timeout(o2.timeoutMs ?? 10_000);
     const res = await doFetch(`${base}/bot${token}/${method}`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      signal: o2.signal ? AbortSignal.any([o2.signal, timeout]) : timeout,
     });
     const text = await res.text();
     let j: unknown;
-    try { j = JSON.parse(text); } catch { throw new Error(`${method}: HTTP ${res.status}, not JSON`); }
+    try { j = JSON.parse(text); } catch { throw new TelegramError(`${method}: HTTP ${res.status}, not JSON`, res.status); }
     if (!j || typeof j !== "object" || (j as { ok?: unknown }).ok !== true) {
       const d = (j as { description?: unknown })?.description;
-      throw new Error(`${method}: HTTP ${res.status}${typeof d === "string" ? `: ${clean(d, 200)}` : ""}`);
+      const ra = (j as { parameters?: { retry_after?: unknown } })?.parameters?.retry_after;
+      throw new TelegramError(`${method}: HTTP ${res.status}${typeof d === "string" ? `: ${oneLine(d, 200)}` : ""}`, res.status, typeof ra === "number" && ra > 0 ? Math.min(ra, 3600) : undefined);
     }
     return (j as { result?: unknown }).result;
   }
 
   const sign = (a: Omit<ApprovalAnswer, "proof">) => createHmac("sha256", secret).update(canonicalAnswer(a)).digest("base64url");
 
-  function cardText(n: TelegramNotice): string {
+  async function send(n: TelegramNotice): Promise<boolean> {
     const r = n.request;
-    const lines = [
-      "taintwall: an agent wants to run a call that needs your approval.",
-      "",
-      `Tool: ${clean(r.tool, 128)}`,
-      "Arguments:",
-      ...(n.lines?.length ? n.lines.map((l) => `  ${clean(l, 1000)}`) : [clean(r.summary, 2000)]),
-    ];
-    if (n.reason) lines.push(`Why: ${clean(n.reason, 300)}`);
-    if (r.injection && r.injection.score > 0) lines.push(`Warning: text this session read looks like a prompt injection (score ${r.injection.score.toFixed(2)}: ${clean(r.injection.reasons.join("; "), 200)})`);
-    else if (r.injection) lines.push(`Injection score: ${r.injection.score.toFixed(2)}`);
-    lines.push(`Approval id: ${clean(r.id, 64)}`, "");
-    if (n.truncated) lines.push("Some arguments are cut short, so it cannot be approved here. See the whole call and approve it in a terminal, or deny it here.");
-    else lines.push("Approve only if you asked for this. Each button works once.");
-    if (n.footer) lines.push(clean(n.footer, 300));
-    // Redacted again as a whole (the summary already is): secrets never reach Telegram.
-    const text = redactText(lines.join("\n"), { keep: ["account", "upi", "ifsc"] }).text;
-    return text.length <= MAX_MESSAGE ? text : `${text.slice(0, MAX_MESSAGE)}\n[cut short: see the whole call in a terminal]`;
-  }
-
-  async function notify(n: TelegramNotice): Promise<boolean> {
-    const r = n.request;
-    if (!r || typeof r.id !== "string" || typeof r.callHash !== "string") return false;
-    if (notified.has(r.id)) return true;
-    if (notified.size >= 10_000) notified.clear();
-    notified.add(r.id);
     try {
       await tokens.prune?.(now());
       const nonce = randomId(16);
-      const truncated = n.truncated === true;
-      const text = cardText(n);
-      const keyboard = truncated ? [[{ text: "Deny", callback_data: `d:${nonce}` }]] : [[{ text: "Approve", callback_data: `a:${nonce}` }, { text: "Deny", callback_data: `d:${nonce}` }]];
-      const msg = await api("sendMessage", { chat_id: chatId, text, reply_markup: { inline_keyboard: keyboard }, link_preview_options: { is_disabled: true } }) as { message_id?: unknown } | null;
+      // Decided before the buttons are made: anything cut short offers only Deny.
+      const card = telegramCard(n, n.footer ? undefined : hint(r.id), cardScrub);
+      const keyboard = card.truncated ? [[{ text: "Deny", callback_data: `d:${nonce}` }]] : [[{ text: "Approve", callback_data: `a:${nonce}` }, { text: "Deny", callback_data: `d:${nonce}` }]];
+      // A short wait: the agent's reply waits on this.
+      const msg = await api("sendMessage", { chat_id: chatId, text: card.text, reply_markup: { inline_keyboard: keyboard }, link_preview_options: { is_disabled: true } }, { timeoutMs: 5000 }) as { message_id?: unknown; text?: unknown } | null;
       const messageId = msg && typeof msg.message_id === "number" ? msg.message_id : null;
       if (messageId === null) throw new Error("sendMessage: no message id in the answer");
       const createdAt = Number.isFinite(r.createdAt) ? r.createdAt : now();
-      await tokens.put(nonce, { approvalId: r.id, callHash: r.callHash, chatId, messageId, canApprove: !truncated, expiresAt: Math.min(createdAt + ttl, now() + ttl) });
+      await tokens.put(nonce, { approvalId: r.id, callHash: r.callHash, chatId, messageId, canApprove: !card.truncated, expiresAt: Math.min(createdAt + ttl, now() + ttl), textHash: textHash(typeof msg!.text === "string" ? msg!.text : card.text) });
+      if (notified.size >= 10_000) notified.clear();
+      notified.add(r.id);
       return true;
     } catch (e) {
-      notified.delete(r.id);
-      log(`telegram: could not send the approval card for ${clean(r.id, 64)}: ${(e as Error)?.message ?? e}`);
+      log(`telegram: could not send the approval card for ${oneLine(r.id, 64)}: ${(e as Error)?.message ?? e}`);
       return false;
     }
   }
 
-  /** Best effort: tell Telegram the press was handled, and take the buttons off the card. */
-  async function finish(queryId: string, text: string, messageId?: number) {
-    await api("answerCallbackQuery", { callback_query_id: queryId, text: clean(text, 190) }).catch((e) => log(`telegram: answerCallbackQuery failed: ${(e as Error)?.message ?? e}`));
-    if (messageId !== undefined) await api("editMessageReplyMarkup", { chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+  function notify(n: TelegramNotice): Promise<boolean> {
+    const r = n?.request;
+    if (!r || typeof r.id !== "string" || typeof r.callHash !== "string") return Promise.resolve(false);
+    if (notified.has(r.id)) return Promise.resolve(true);
+    const inFlight = sending.get(r.id);
+    if (inFlight) return inFlight;
+    const p = send(n).finally(() => sending.delete(r.id));
+    sending.set(r.id, p);
+    return p;
+  }
+
+  /** Best effort: tell Telegram the press was handled, and take the buttons off the card (or say where to answer). */
+  async function finish(queryId: string, text: string, messageId?: number, replaceText?: string) {
+    await api("answerCallbackQuery", { callback_query_id: queryId, text: oneLine(text, 190) }).catch((e) => log(`telegram: answerCallbackQuery failed: ${(e as Error)?.message ?? e}`));
+    if (messageId === undefined) return;
+    if (replaceText) await api("editMessageText", { chat_id: chatId, message_id: messageId, text: replaceText, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+    else await api("editMessageReplyMarkup", { chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: [] } }).catch(() => {});
   }
 
   async function handle(update: unknown): Promise<void> {
@@ -224,6 +288,12 @@ export function telegramApprover(o: TelegramApproverOptions): TelegramApprover {
     const nonce = data.slice(2);
     const peek = await tokens.get(nonce);
     if (!peek || peek.chatId !== chatId || peek.messageId !== messageId) { await finish(queryId, "This button no longer works."); return; }
+    if (peek.textHash && (typeof q.message?.text !== "string" || !safeEqual(textHash(q.message.text), peek.textHash))) {
+      // Someone with the bot token edited the card after it was sent: never act on what it now says.
+      log(`telegram: the card for approval ${oneLine(peek.approvalId, 64)} was changed after taintwall sent it; the press was ignored. Revoke the bot token in BotFather if you did not do this.`);
+      await finish(queryId, "This card was changed after taintwall sent it. Nothing was done.");
+      return;
+    }
     if (approve && !peek.canApprove) { await finish(queryId, "This one must be approved in a terminal."); return; }
     const entry = await tokens.take(nonce);   // one press only, even if two arrive at once
     if (!entry) { await finish(queryId, "This button was already used."); return; }
@@ -231,23 +301,26 @@ export function telegramApprover(o: TelegramApproverOptions): TelegramApprover {
     const a = { approvalId: entry.approvalId, callHash: entry.callHash, approve, approver: `telegram:${from}`, at: now() };
     let res: TelegramAnswerResult;
     try { res = await o.onAnswer({ ...a, proof: sign(a) }); } catch (e) {
-      log(`telegram: recording the answer for ${clean(entry.approvalId, 64)} failed: ${(e as Error)?.message ?? e}`);
+      log(`telegram: recording the answer for ${oneLine(entry.approvalId, 64)} failed: ${(e as Error)?.message ?? e}`);
       res = false;
     }
     const ok = res === true || (typeof res === "object" && res !== null && res.ok === true);
+    if (ok) { await finish(queryId, approve ? "Approved." : "Declined. It will not run.", messageId); return; }
     const err = typeof res === "object" && res !== null && typeof res.error === "string" ? ` ${res.error}` : "";
-    await finish(queryId, ok ? (approve ? "Approved." : "Declined. It will not run.") : `Could not be used.${err} Nothing was run.`, messageId);
+    // The button is used up: say on the card where it can still be answered.
+    await finish(queryId, `Could not be used.${err} Nothing was run.`, messageId,
+      `taintwall: your answer for approval ${oneLine(entry.approvalId, 64)} could not be recorded from Telegram. Nothing was run. If it is still waiting, answer it in a terminal: ${oneLine(hint(entry.approvalId), 300)}`);
   }
 
   async function pollOnce(signal?: AbortSignal): Promise<void> {
     try {
-      const updates = await api("getUpdates", { offset, timeout: pollTimeout, allowed_updates: ["callback_query"] }, signal, pollTimeout);
+      const updates = await api("getUpdates", { offset, timeout: pollTimeout, allowed_updates: ["callback_query"] }, { ...(signal ? { signal } : {}), timeoutMs: (pollTimeout + 10) * 1000 });
       lastPollError = "";
       if (!Array.isArray(updates)) return;
-      for (const u of updates) {
-        const uid = (u as { update_id?: unknown })?.update_id;
+      for (const up of updates) {
+        const uid = (up as { update_id?: unknown })?.update_id;
         if (typeof uid === "number" && Number.isSafeInteger(uid) && uid >= offset) offset = uid + 1;
-        try { await handle(u); } catch (e) { log(`telegram: could not handle a button press: ${(e as Error)?.message ?? e}`); }
+        try { await handle(up); } catch (e) { log(`telegram: could not handle a button press: ${(e as Error)?.message ?? e}`); }
       }
     } catch (e) {
       if (signal?.aborted) return;
@@ -258,6 +331,11 @@ export function telegramApprover(o: TelegramApproverOptions): TelegramApprover {
       throw e;
     }
   }
+
+  const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((r) => {
+    const t = setTimeout(r, ms); t.unref?.();
+    signal.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true });
+  });
 
   const approver: TelegramApprover = {
     name,
@@ -274,10 +352,23 @@ export function telegramApprover(o: TelegramApproverOptions): TelegramApprover {
       const signal = stopper.signal;
       loop = (async () => {
         while (!signal.aborted) {
-          try { await pollOnce(signal); } catch {
-            await new Promise<void>((r) => { const t = setTimeout(r, retryMs); t.unref?.(); signal.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true }); });
+          // Another process holds the lease: it polls for everyone sharing the token store.
+          let lead = true;
+          if (o.pollLease) { try { lead = await o.pollLease.acquire(); } catch { lead = false; } }
+          if (!lead) { await sleep(retryMs, signal); continue; }
+          try { await pollOnce(signal); } catch (e) {
+            const status = e instanceof TelegramError ? e.status : 0;
+            if (status === 401 || status === 404) {
+              // The token was revoked or is wrong: retrying can't help. Calls stay held; the terminal still works.
+              log("telegram: the bot token was refused, so taintwall stopped reading button presses. Save a new token and restart; until then approve in a terminal.");
+              break;
+            }
+            // 429: wait as long as Telegram says. 409: another process is polling this bot: wait longer, quietly.
+            const wait = e instanceof TelegramError && e.retryAfterSec ? e.retryAfterSec * 1000 : status === 409 ? Math.max(retryMs, 30_000) : retryMs;
+            await sleep(wait, signal);
           }
         }
+        await Promise.resolve(o.pollLease?.release()).catch(() => {});
       })();
     },
     async stop() {

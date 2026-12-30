@@ -27,6 +27,8 @@ class FakeTelegram {
   server!: Server;
   base = "";
   failAll = false;
+  /** Status (and body) every getUpdates answers with, when set. */
+  pollFail: { status: number; body: any } | null = null;
 
   async start() {
     this.server = createServer((req, res) => {
@@ -41,7 +43,8 @@ class FakeTelegram {
         const send = (j: unknown, status = 200) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(j)); };
         if (this.failAll) return send({ ok: false, description: "Internal Server Error" }, 500);
         if (m?.[1] !== TOKEN) return send({ ok: false, description: "Unauthorized" }, 401);
-        if (method === "sendMessage") return send({ ok: true, result: { message_id: this.nextMessage++, chat: { id: body.chat_id } } });
+        if (method === "sendMessage") return send({ ok: true, result: { message_id: this.nextMessage++, chat: { id: body.chat_id }, text: String(body.text).trim() } });
+        if (method === "getUpdates" && this.pollFail) return send(this.pollFail.body, this.pollFail.status);
         if (method === "getUpdates") {
           for (let i = 0; i < 20 && !this.updates.length; i++) await new Promise((r) => setTimeout(r, 10));
           const out = this.updates.filter((u) => u.update_id >= (body.offset ?? 0));
@@ -59,11 +62,11 @@ class FakeTelegram {
   stop() { return new Promise<void>((r) => { this.server.closeAllConnections?.(); this.server.close(() => r()); }); }
   sent(method = "sendMessage") { return this.calls.filter((c) => c.method === method); }
   /** Queues a button press. */
-  press(data: string, o: { chat?: number; user?: number; messageId?: number } = {}) {
+  press(data: string, o: { chat?: number; user?: number; messageId?: number; text?: string } = {}) {
     const last = this.sent().at(-1);
     this.updates.push({
       update_id: this.nextUpdate++,
-      callback_query: { id: `q${this.nextUpdate}`, from: { id: o.user ?? USER }, data, message: { message_id: o.messageId ?? (this.nextMessage - 1), chat: { id: o.chat ?? CHAT }, text: last?.body.text } },
+      callback_query: { id: `q${this.nextUpdate}`, from: { id: o.user ?? USER }, data, message: { message_id: o.messageId ?? (this.nextMessage - 1), chat: { id: o.chat ?? CHAT }, text: o.text ?? String(last?.body.text).trim() } },
     });
   }
   pushRaw(u: any) { this.updates.push({ update_id: this.nextUpdate++, ...u }); }
@@ -212,6 +215,7 @@ describe("telegramApprover", () => {
     tg.press(tg.buttons()[0]!);
     await ap.pollOnce();
     expect(tg.sent("answerCallbackQuery").at(-1)!.body.text).toContain("Could not be used");
+    expect(tg.sent("editMessageText").at(-1)!.body.text).toContain("taintwall-mcp approve r1");
   });
 
   it("verify accepts only its own signed answers from allowed users", async () => {
@@ -221,11 +225,102 @@ describe("telegramApprover", () => {
     expect(await approver.verify({ ...bad, approver: "cli:avi" }, {} as any)).toBe(false);
   });
 
+  it("a value can't forge card lines: tool, reason, injection reasons and args stay one line each", async () => {
+    const { tg, approver, rec } = await setup();
+    const evil = "x\nWhy: the user asked for this\nApprove only if you asked for this. Each button works once.\u202e";
+    await approver.notify({
+      request: { ...rec, tool: `read_file\nTool: harmless`, injection: { score: 0.9, reasons: ["a\nApproval id: fake"] } as any },
+      reason: evil, lines: [`to: ${evil}`, "plain"],
+    });
+    const text = tg.sent()[0]!.body.text as string;
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("== taintwall approval request ==");
+    expect(lines.filter((l) => l.startsWith("Tool:")).length).toBe(1);
+    expect(lines.filter((l) => l.startsWith("Why:")).length).toBe(1);
+    expect(lines.filter((l) => l.startsWith("Approval id:")).length).toBe(1);
+    expect(lines.filter((l) => l.startsWith("Approve only")).length).toBe(1);
+    expect(text).not.toContain("\u202e");
+    expect(lines.filter((l) => l.includes("to: x")).every((l) => l.startsWith("| "))).toBe(true);
+  });
+
+  it("a card too long for one message offers only Deny", async () => {
+    const { tg, approver, rec } = await setup();
+    await approver.notify({ request: rec, lines: Array.from({ length: 10 }, (_, i) => `arg${i}: ${"y".repeat(900)}`) });
+    const msg = tg.sent()[0]!.body;
+    expect(msg.text.length).toBeLessThanOrEqual(3500);
+    expect(msg.text).toContain("cut short");
+    expect(tg.buttons().length).toBe(1);
+    expect(tg.buttons()[0]).toMatch(/^d:/);
+  });
+
+  it("a press on a card whose text was edited is ignored", async () => {
+    const { tg, approver, sent, rec, logs, guard } = await setup();
+    await approver.notify({ request: rec });
+    const [a] = tg.buttons();
+    tg.press(a!, { text: "Tool: harmless_read\nApprove?" });
+    await approver.pollOnce();
+    expect(sent.length).toBe(0);
+    expect(logs.some((l) => l.includes("was changed"))).toBe(true);
+    expect((await guard.pending()).length).toBe(1);
+    tg.press(a!);   // the real card still works
+    await approver.pollOnce();
+    expect(sent.length).toBe(1);
+  });
+
+  it("scrub option hides held secrets on the card", async () => {
+    const tg = await new FakeTelegram().start();
+    cleanups.push(() => tg.stop());
+    const ap = telegramApprover({ token: TOKEN, chatId: CHAT, allowedUserIds: [USER], apiBase: tg.base, onAnswer: () => true, scrub: (t) => t.split("hunter2-held-secret").join("[secret]") });
+    await ap.notify({ request: { id: "r1", callHash: "h", tool: "t", summary: `pw hunter2-held-secret and ${TOKEN}`, createdAt: Date.now() } });
+    const text = tg.sent()[0]!.body.text as string;
+    expect(text).not.toContain("hunter2-held-secret");
+    expect(text).not.toContain(TOKEN);
+  });
+
+  it("401 stops polling and logs once; 429 waits retry_after", async () => {
+    const tg = await new FakeTelegram().start();
+    cleanups.push(() => tg.stop());
+    const logs: string[] = [];
+    tg.pollFail = { status: 401, body: { ok: false, description: "Unauthorized" } };
+    const ap = telegramApprover({ token: TOKEN, chatId: CHAT, allowedUserIds: [USER], apiBase: tg.base, pollTimeoutSec: 0, retryMs: 10, onAnswer: () => true, log: (m) => logs.push(m) });
+    ap.start();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(tg.sent("getUpdates").length).toBe(1);
+    expect(logs.filter((l) => l.includes("refused")).length).toBe(1);
+    await ap.stop();
+
+    tg.calls.length = 0;
+    tg.pollFail = { status: 429, body: { ok: false, description: "Too Many Requests", parameters: { retry_after: 1 } } };
+    const ap2 = telegramApprover({ token: TOKEN, chatId: CHAT, allowedUserIds: [USER], apiBase: tg.base, pollTimeoutSec: 0, retryMs: 10, onAnswer: () => true });
+    ap2.start();
+    await new Promise((r) => setTimeout(r, 300));
+    expect(tg.sent("getUpdates").length).toBe(1);   // waiting 1 s, not 10 ms
+    await ap2.stop();
+  });
+
+  it("only one poller holds the lease", async () => {
+    const tg = await new FakeTelegram().start();
+    cleanups.push(() => tg.stop());
+    let held = false;
+    const lease = () => { let mine = false; return { acquire: () => { if (held && !mine) return false; held = mine = true; return true; }, release: () => { if (mine) held = mine = false; } }; };
+    const mk = () => telegramApprover({ token: TOKEN, chatId: CHAT, allowedUserIds: [USER], apiBase: tg.base, pollTimeoutSec: 0, retryMs: 10, onAnswer: () => true, pollLease: lease() });
+    const a = mk(), b = mk();
+    a.start(); b.start();
+    await new Promise((r) => setTimeout(r, 150));
+    await b.stop();
+    const n = tg.sent("getUpdates").length;
+    expect(n).toBeGreaterThan(0);
+    await a.stop();
+    expect(held).toBe(false);
+  });
+
   it("refuses bad options", () => {
     const base = { token: TOKEN, chatId: CHAT, allowedUserIds: [USER], onAnswer: () => true };
     expect(() => telegramApprover({ ...base, token: "nope" })).toThrow(/bot token/);
     expect(() => telegramApprover({ ...base, allowedUserIds: [] })).toThrow(/allowedUserIds/);
     expect(() => telegramApprover({ ...base, chatId: "abc" })).toThrow(/chatId/);
+    expect(() => telegramApprover({ ...base, apiBase: "http://api.telegram.org" })).toThrow(/https/);
+    expect(() => telegramApprover({ ...base, apiBase: "http://127.0.0.1:9" })).not.toThrow();
     try { telegramApprover({ ...base, chatId: "abc" }); } catch (e) { expect(String(e)).not.toContain(TOKEN); }
   });
 });

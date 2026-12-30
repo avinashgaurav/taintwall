@@ -57,4 +57,26 @@ export class FileTelegramTokens implements TelegramTokenStore {
   }
 
   async prune() { await this.change(() => {}); }
+
+  /** A lease so only one proxy sharing this folder polls the bot at a time (Telegram allows one). Renewed before
+   *  every poll; taken over once it runs out. */
+  pollLease(ttlMs = 90_000) {
+    const path = join(this.path, "..", "telegram-poller.json");
+    const me = `${process.pid}-${Math.random().toString(36).slice(2)}`;
+    const readLease = (): { owner?: string; until?: number } => {
+      try { const st = lstatSync(path); if (!st.isFile()) return {}; checkPrivate(path, st, "file"); return JSON.parse(readFileSync(path, "utf8")) ?? {}; } catch { return {}; }
+    };
+    return {
+      acquire: () => withFileLock(`${path}.lock`, () => {
+        const l = readLease();
+        const now = this.now();
+        if (l.owner && l.owner !== me && typeof l.until === "number" && l.until > now) return false;
+        writeFileAtomic(path, JSON.stringify({ owner: me, until: now + ttlMs }));
+        return true;
+      }),
+      release: () => withFileLock(`${path}.lock`, () => {
+        if (readLease().owner === me) writeFileAtomic(path, JSON.stringify({}));
+      }),
+    };
+  }
 }
