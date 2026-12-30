@@ -65,7 +65,11 @@ describe("taintwall init", () => {
     const home = tmp();
     mkdirSync(join(home, ".codex"));
     writeFileSync(join(home, ".codex", "hooks.json"), '{"hooks":{"PreToolUse":[{"hooks":[{"command":"taintwall hook codex"}]}]}}');
-    expect((await init(["codex"], home)).out).toMatch(/already runs taintwall/);
+    const out = (await init(["codex"], home)).out;
+    expect(out).toMatch(/already runs taintwall/);
+    expect(out).toMatch(/Codex skips a hook you have not trusted/);
+    expect((await init(["codex", "--project"], home)).out).toMatch(/codex --trust/);
+    expect((await init(["copilot", "--project"], home)).out).toMatch(/trustedFolders/);
   });
 
   it("gives Copilot entries their --event flags, and project paths with --project", async () => {

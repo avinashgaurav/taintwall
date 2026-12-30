@@ -141,9 +141,14 @@ export function initText(target: InitTarget, o: InitOptions = {}): string {
   ];
   if (note) lines.push(note);
   else if (!installed) lines.push("The command uses npx, which adds start time to every tool call (the first call downloads it, so it can be slow). Faster: npm install -g taintwall, then run taintwall init again.");
-  if (target === "codex") lines.push("Codex hooks cannot ask, so held calls are blocked: run taintwall hook codex --pending, then --approve <code>.");
+  if (target === "codex") {
+    lines.push("Codex hooks cannot ask, so held calls are blocked: run taintwall hook codex --pending, then --approve <code>.");
+    lines.push("Important: Codex skips a hook you have not trusted, without an error. Start codex in your terminal once and approve the hook when it asks.");
+    if (o.project) lines.push("A project's .codex/hooks.json also needs the project trusted: run codex --trust once in it.");
+  }
+  if (target === "copilot") lines.push(`Important: Copilot skips ${o.project ? ".github/hooks" : "repository hooks"} in a folder you have not trusted (trustedFolders in ~/.copilot/config.json); ~/.copilot/hooks works everywhere.`);
   if (target === "claude-code" && !o.project) lines.push(`For one repository only, run taintwall init ${target} --project.`);
-  lines.push(`Then start a new session and check it works: ${target === "claude-code" ? "ask it to fetch a web page, then to run ls; you should get a prompt starting with taintwall:." : `ask it to cat .env; taintwall should ${target === "codex" ? "hold" : "ask about"} it.`}`);
+  lines.push(`Then start a new session and check it works: ${target === "claude-code" ? "ask it to fetch a web page, then to run ls; you should get a prompt starting with taintwall:." : `ask it to run wc -c .env; taintwall should ${target === "codex" ? "hold" : "ask about"} it. If it prints the number, the hook did not run.`}`);
   lines.push(`Docs: ${DOCS[target]}`);
   return lines.join("\n");
 }

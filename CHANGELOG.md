@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Codex and Copilot hooks tested for real** (Codex CLI 0.180.0, Copilot CLI 1.0.129). The docs and `taintwall init`
+  now warn about what testing found: both agents skip a hook you have not trusted, without an error. Codex needs the
+  hook trusted once (and `codex --trust` for a project's `.codex/hooks.json`); Copilot needs the folder in
+  `trustedFolders` for `.github/hooks/`. Each comes with a one-line check that the hook runs.
 - README: a short demo of the Claude Code hook's prompts (secret read, secret going out, a risky command after
   outside text), drawn from the hook's real output.
 - **`taintwall audit export`.** One file an auditor can read, from the Claude Code, Codex and Copilot hook logs (and
