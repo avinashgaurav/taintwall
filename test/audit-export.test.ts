@@ -32,8 +32,10 @@ describe("taintwall audit export", () => {
     const r = await cli(["audit", "export", "--dir", dir], {});
     expect(r.code).toBe(0);
     expect(r.out).toMatch(/# taintwall audit export/);
-    expect(r.out).toMatch(/verified \(1 entries, chain intact\)/);
-    expect(r.out).toMatch(/\| claude-code \| .*needs_approval/s);
+    expect(r.out).toMatch(/checks out \(1 entries\)/);
+    expect(r.out).toMatch(/not\s+independent proof/);
+    expect(r.out).toMatch(/- needs\\_approval: a call needed a person's OK/);
+    expect(r.out).toMatch(/\| claude-code \| .*needs\\_approval/s);
     expect(r.out).not.toContain("Zq9-very-secret-db-pass");
   });
 
@@ -53,13 +55,13 @@ describe("taintwall audit export", () => {
     const out = join(tmp(), "audit.csv");
     expect((await cli(["audit", "export", "--dir", dir, "--format", "csv", "--out", out], {})).code).toBe(0);
     const csv = readFileSync(out, "utf8");
-    expect(csv.split("\n")[0]).toBe("time,agent,session,tool,outcome,level,reason,source,chain_intact");
+    expect(csv.split("\n")[0]).toBe("time,agent,session,tool,outcome,level,reason,source,seq,chain_checks_out");
     expect(csv).toMatch(/,yes\n/);
     expect((await cli(["audit", "export", "--dir", dir, "--format", "csv", "--out", out], {})).code).toBe(2);
     expect((await cli(["audit", "export", "--dir", dir, "--format", "json", "--out", out, "--force"], {})).code).toBe(0);
     expect(JSON.parse(readFileSync(out, "utf8")).sources[0].ok).toBe(true);
     const { formatExport } = await import("../src/cli/audit-export.js");
-    expect(formatExport([], [{ at: 1, agent: "a", session: "s", tool: "=HYPERLINK(1)", outcome: "o", source: "x" }], "csv")).toContain("'=HYPERLINK(1)");
+    expect(formatExport([], [{ at: 1, agent: "a", session: "s", tool: "=HYPERLINK(1)", outcome: "o", source: "x", seq: 0 }], "csv")).toContain("'=HYPERLINK(1)");
   });
 
   it("filters by --since, and says when there are no logs", async () => {
@@ -72,5 +74,19 @@ describe("taintwall audit export", () => {
     expect(r.err).toMatch(/no audit logs found/);
     expect(existsSync(join(empty, "claude-code"))).toBe(false);   // nothing created
     expect((await cli(["audit", "export", "--format", "pdf", "--dir", dir], {})).code).toBe(2);
+    expect((await cli(["audit", "export", "--since", "2026-02-31", "--dir", dir], {})).code).toBe(2);
+  });
+
+  it("handles very large logs, caps the Markdown list, and escapes agent-written text", async () => {
+    const { formatExport, readLog } = await import("../src/cli/audit-export.js");
+    const d = tmp();
+    const lines = Array.from({ length: 200_000 }, (_, i) => JSON.stringify({ at: 1_700_000_000_000 + i, runId: "s", requester: "x", agent: "x", tool: "t", outcome: "tainted" })).join("\n");
+    writeFileSync(join(d, "audit.jsonl"), lines, { mode: 0o600 });
+    const r = readLog(join(d, "audit.jsonl"), "x");   // no stack overflow
+    expect(r.source.entries).toBe(200_000);
+    const md = formatExport([r.source], r.rows, "md", 0, 10);
+    expect(md).toMatch(/Showing the first 10 of 200000 events/);
+    const esc = formatExport([], [{ at: 1, agent: "a", session: "s", tool: "![x](http://evil) | `c`", outcome: "o", source: "x", seq: 0 }], "md");
+    expect(esc).toContain("\\!\\[x\\](http://evil) \\| \\`c\\`");
   });
 });

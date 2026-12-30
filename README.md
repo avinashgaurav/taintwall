@@ -29,6 +29,8 @@ On [AgentDojo](https://github.com/avinashgaurav/taintwall#benchmark), an agent s
 
 Plain TypeScript, MIT, one runtime dependency (`undici`, for safe fetch). Works with Vercel AI SDK, Claude, Gemini, OpenAI, LangChain.js and LangGraph, AWS Strands, Firebase Genkit and Google ADK.
 
+<img alt="taintwall's Claude Code hook asking before Claude reads .env, before a secret is sent out with curl, and before rm -rf after reading a web page with hidden instructions" src="https://raw.githubusercontent.com/avinashgaurav/taintwall/main/docs/assets/secret-guard-demo.gif" width="720">
+
 **What's in the name:** in security, data from an untrusted source is called *tainted*, and tracking where it flows is *taint tracking*. taintwall marks a run as tainted the moment it reads outside text, then puts a wall between that run and any risky action until a person says yes.
 
 ## What's in it

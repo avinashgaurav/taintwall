@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- README: a short demo of the Claude Code hook's prompts (secret read, secret going out, a risky command after
+  outside text), drawn from the hook's real output.
 - **`taintwall audit export`.** One file an auditor can read, from the Claude Code, Codex and Copilot hook logs (and
-  any `audit.jsonl` named with `--file`): each log with its hash-chain result (verified, or which entry was changed,
-  removed, inserted or reordered), counts by agent and outcome, and every event. Markdown (default), CSV or JSON;
+  any `audit.jsonl` named with `--file`): each log with its hash-chain result (checks out, or which entry was changed,
+  inserted, reordered or removed from the middle) and its last entry, counts by agent and outcome, and every event. Markdown (default), CSV or JSON;
   `--since`, `--out` (keeps an existing file unless `--force`). Read-only. Exit 1 if a chain is not intact. See
   docs/audit-export.md.
 - **Token check for Slack, GitHub Enterprise, GitHub's remote server and cloud keys.** `taintwall-mcp` now checks a
