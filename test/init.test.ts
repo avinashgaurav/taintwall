@@ -65,7 +65,16 @@ describe("taintwall init", () => {
     const home = tmp();
     mkdirSync(join(home, ".codex"));
     writeFileSync(join(home, ".codex", "hooks.json"), '{"hooks":{"PreToolUse":[{"hooks":[{"command":"taintwall hook codex"}]}]}}');
-    expect((await init(["codex"], home)).out).toMatch(/already runs taintwall/);
+    const out = (await init(["codex"], home)).out;
+    expect(out).toMatch(/already runs taintwall/);
+    expect(out).toMatch(/Codex skips a hook you have not trusted/);
+    expect(out).toMatch(/ask it to run wc -c \.env; taintwall should hold it\. If it prints the number, the hook did not run\./);
+    expect((await init(["codex", "--project"], home)).out).toMatch(/codex exec --trust/);
+    const cp = (await init(["copilot", "--project"], home)).out;
+    expect(cp).toMatch(/Copilot skips \.github\/hooks in a folder you have not trusted \(trustedFolders/);
+    const cu = (await init(["copilot"], home)).out;
+    expect(cu).toMatch(/~\/\.copilot\/hooks works in every folder, with no trust step/);
+    expect(cu).not.toMatch(/trustedFolders/);
   });
 
   it("gives Copilot entries their --event flags, and project paths with --project", async () => {
