@@ -140,12 +140,14 @@ const SHELL_ARGS = (ti: Record<string, unknown>) => ti.command ?? ti.cmd ?? ti.s
 // Antigravity CLI. Its docs name the built-in tools two ways (hooks page and SDK page), so both sets are mapped.
 // Unknown tools are checked as shell commands, so they fail closed.
 const AG_TOOLS: Record<string, string> = {
-  run_command: "Bash", read_file: "Read", view_file: "Read", write_file: "Write", create_file: "Write",
+  run_command: "Bash", read_file: "Read", view_file: "Read", view_file_outline: "Read", write_file: "Write", create_file: "Write",
   write_to_file: "Write", edit_file: "Edit", replace_file_content: "Edit", multi_replace_file_content: "Edit",
   read_url_content: "WebFetch", search_web: "WebSearch", grep_search: "Grep", list_dir: "Glob", find_by_name: "Glob",
   invoke_subagent: "Agent", ask_question: "AskUserQuestion",
 };
-const AG_SAFE = new Set(["send_message", "view_file_outline", "task_boundary", "notify_user"]);
+const AG_SAFE = new Set(["send_message", "task_boundary", "notify_user", "manage_task"]);
+/** MCP resource tools bring in a server's text, like an MCP tool call. */
+const AG_MCP_RESOURCES = new Set(["read_resource", "list_resources"]);
 const AG_ARGS: Record<string, string> = {
   AbsolutePath: "file_path", TargetFile: "file_path", FilePath: "file_path", Path: "file_path", path: "file_path",
   CodeContent: "content", Content: "content", TargetContent: "old_string", ReplacementContent: "new_string",
@@ -159,7 +161,20 @@ function renameAgArgs(o: Record<string, unknown>): Record<string, unknown> {
   }
   return out;
 }
-const toolPart = (s: unknown) => String(s ?? "").replace(/[^A-Za-z0-9_-]/g, "_");
+/** A name part for mcp__<server>__<tool>: runs of "_" are collapsed so a part cannot fake the "__" separator. */
+const toolPart = (s: unknown) => String(s ?? "").replace(/[^A-Za-z0-9_-]/g, "_").replace(/_{2,}/g, "_");
+const AG_PATH_KEYS = ["file_path", "AbsolutePath", "TargetFile", "FilePath", "Path", "path"];
+const AG_CMD_KEYS = ["command", "CommandLine", "cmd", "script", "input"];
+const AG_PATH_TOOLS = new Set(["Read", "Write", "Edit", "Grep", "Glob"]);
+const WRITE_LIKE = new Set(["Write", "Edit"]);
+/** Antigravity args: an object, a JSON string of one, or (fails closed) any other string kept as text to check. */
+function agArgs(v: unknown): Record<string, unknown> {
+  if (typeof v === "string") {
+    try { const o = JSON.parse(v) as unknown; if (o && typeof o === "object" && !Array.isArray(o)) return o as Record<string, unknown>; } catch { /* text */ }
+    return v ? { command: v, _raw: v } : {};
+  }
+  return obj(v);
+}
 
 export interface ClaudeShaped {
   /** Claude Code hook inputs to check (several for a patch that touches several files). */
@@ -201,29 +216,46 @@ export function toClaudeInput(agent: AgentName, stdin: string, eventFlag?: Copil
     out.session_id = raw.session_id ?? raw.conversationId;
     out.transcript_path = raw.transcript_path ?? raw.transcriptPath;
     let tool = String(call.name ?? raw.tool_name ?? "");
-    let args = parseArgs(call.args ?? raw.tool_input);
+    const rawArgs = call.args ?? raw.tool_input;
+    let args = agArgs(rawArgs);
     if (tool === "call_mcp_tool") {
       // MCP tools go through one built-in tool unless set to load eagerly.
       tool = `mcp__${toolPart(args.ServerName ?? args.serverName) || "antigravity"}__${toolPart(args.ToolName ?? args.toolName)}`;
-      args = parseArgs(args.Arguments ?? args.arguments);
-    } else if (tool.startsWith("mcp_")) tool = `mcp__antigravity__${toolPart(tool.slice(4))}`;
-    else if (AG_TOOLS[tool]) { tool = AG_TOOLS[tool]!; args = renameAgArgs(args); }
-    else if (!AG_SAFE.has(tool)) {
-      const cmd = commandText(SHELL_ARGS(renameAgArgs(args)));
-      args = { command: typeof cmd === "string" ? cmd : stringsOf(args) };
-      tool = "Bash";
-    }
-    if (tool === "Bash") {
-      const cmd = commandText(SHELL_ARGS(args));
-      args = { ...args, command: typeof cmd === "string" ? cmd : stringsOf(args) };
-    }
+      args = agArgs(args.Arguments ?? args.arguments);
+    } else if (tool.startsWith("mcp_")) tool = `mcp__antigravity__${toolPart(tool.slice(4))}`;   // server_tool: the split is ambiguous
+    else if (AG_MCP_RESOURCES.has(tool)) tool = `mcp__${toolPart(args.ServerName ?? args.serverName) || "antigravity"}__${tool}`;
+    else if (AG_TOOLS[tool]) tool = AG_TOOLS[tool]!;
+    else if (!AG_SAFE.has(tool)) tool = "Bash";   // unknown tools are checked as shell commands (fail closed)
     out.tool_name = tool;
-    out.tool_input = args;
     const ev = String(raw.hookEventName ?? raw.hook_event_name ?? "");
-    const failed = ev === "PostToolUse" && raw.result === undefined && raw.error !== undefined && raw.error !== null && raw.error !== "";
+    // error is "" on success; any other error marks a failed call, whose error text is what the model reads.
+    const err = raw.error;
+    const failed = ev === "PostToolUse" && err !== undefined && err !== null && err !== "";
     out.hook_event_name = failed ? "PostToolUseFailure" : ev === "PreToolUse" || ev === "PostToolUse" ? ev : "";
     if (raw.result !== undefined) out.tool_response = raw.result;
-    if (failed) out.error = typeof raw.error === "string" ? raw.error : JSON.stringify(raw.error);
+    if (failed) {
+      const e = typeof err === "string" ? err : JSON.stringify(err);
+      out.error = typeof raw.result === "string" && raw.result ? `${e}\n${raw.result}` : e;
+    }
+    // The model names the arguments, so every candidate path or command is checked, not just one of them: an extra
+    // harmless "command" next to the real "CommandLine" must not hide it. The strictest answer wins.
+    const variants: Record<string, unknown>[] = [];
+    if (tool === "Bash") {
+      const cmds = [...new Set(AG_CMD_KEYS.filter((k) => args[k] !== undefined).map((k) => commandText(args[k])).map((c) => (typeof c === "string" ? c : stringsOf(c))))];
+      if (!cmds.length) cmds.push(stringsOf(args));
+      // A tool that is not the shell is checked with all of its text as the command.
+      if (!AG_TOOLS[String(call.name ?? "")] && cmds.length) cmds[0] = `${cmds[0]} ${stringsOf(args)}`.trim();
+      for (const c of cmds) variants.push({ ...args, command: c });
+    } else if (AG_PATH_TOOLS.has(tool)) {
+      const paths = [...new Set(AG_PATH_KEYS.map((k) => args[k]).filter((v): v is string => typeof v === "string" && v !== ""))];
+      const renamed = renameAgArgs(args);
+      // Every string the model sent counts as written text, so a secret in an argument taintwall does not know
+      // (ReplacementChunks, Contents, ...) is still found.
+      const written = WRITE_LIKE.has(tool) ? { content: stringsOf(args) } : {};
+      for (const pth of paths.length ? paths : [undefined]) variants.push({ ...renamed, ...written, ...(pth !== undefined ? { file_path: pth } : {}) });
+    } else variants.push(renameAgArgs(args));
+    out.tool_input = variants[0];
+    return { event: String(out.hook_event_name), inputs: variants.map((v) => JSON.stringify({ ...out, tool_input: v })) };
   } else {
     const tool = typeof out.tool_name === "string" ? out.tool_name : "";
     const ti = obj(out.tool_input);

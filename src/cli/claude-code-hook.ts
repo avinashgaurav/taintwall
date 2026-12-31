@@ -898,7 +898,29 @@ export function readStdin(stream: NodeJS.ReadableStream = process.stdin): Promis
   });
 }
 
+/** Antigravity lets a call through when its hook exits non-zero or prints no valid decision, so a hook call (not
+ *  --status, --clear, --clear-all or --help) always ends in exit 0 with a JSON decision, even on a bad flag or a crash. */
+export const AG_HOOK_ERROR = "taintwall could not run its Antigravity hook (a bad option in hooks.json, or an internal error), so it stopped this call. Tell the user to run taintwall hook antigravity in a terminal to see the error. Do not try another way.";
+export const isAntigravityHookCall = (argv: string[]) =>
+  argv[0] === "antigravity" && !argv.some((a) => ["--status", "--clear", "--clear-all", "-h", "--help"].includes(a));
+
 export async function runHookCli(argv: string[], io: HookCliIo, env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  if (!isAntigravityHookCall(argv)) return runHookCliOnce(argv, io, env);
+  let wrote = false;
+  const guarded: HookCliIo = { ...io, raw: (t) => { wrote = true; io.raw(t); } };
+  try {
+    const code = await runHookCliOnce(argv, guarded, env);
+    if (code === 0 && wrote) return 0;
+    if (!wrote) io.raw(`${JSON.stringify({ decision: "deny", reason: AG_HOOK_ERROR })}\n`);
+    return 0;
+  } catch (e) {
+    io.err(`taintwall hook antigravity: ${show((e as Error)?.message ?? String(e), 300)}`);
+    if (!wrote) io.raw(`${JSON.stringify({ decision: "deny", reason: AG_HOOK_ERROR })}\n`);
+    return 0;
+  }
+}
+
+async function runHookCliOnce(argv: string[], io: HookCliIo, env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const [target, ...rest] = argv;
   if (target === "-h" || target === "--help" || target === undefined) { (target ? io.out : io.err)(HOOK_HELP); return target ? 0 : 2; }
   if (target !== "claude-code" && target !== "codex" && target !== "copilot" && target !== "antigravity") { io.err(`taintwall hook: unknown target "${target}". Use claude-code, codex, copilot or antigravity.\n\n${HOOK_HELP}`); return 2; }

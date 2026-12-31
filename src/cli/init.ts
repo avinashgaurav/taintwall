@@ -161,7 +161,7 @@ export function initText(target: InitTarget, o: InitOptions = {}): string {
     : "~/.copilot/hooks works in every folder, with no trust step.");
   if (target === "antigravity") {
     lines.push("Antigravity lets a call through if the hook fails or times out, so check it works (below) after every change.");
-    if (o.project) lines.push("Antigravity blocks a project's .agents/hooks.json until you trust the folder (Restricted Mode). ~/.gemini/config/hooks.json works in every folder.");
+    if (o.project) lines.push("Per Google's docs the Antigravity app blocks a project's hooks in Restricted Mode until you trust the folder (in testing, the CLI ran them with no trust step). ~/.gemini/config/hooks.json works in every folder.");
   }
   if (target === "claude-code" && !o.project) lines.push(`For one repository only, run taintwall init ${target} --project.`);
   lines.push(`Then start a new session and check it works: ${target === "claude-code" ? "ask it to fetch a web page, then to run ls; you should get a prompt starting with taintwall:." : `ask it to run wc -c .env; taintwall should ${target === "codex" ? "hold" : "ask about"} it. If it prints the number, the hook did not run.`}`);

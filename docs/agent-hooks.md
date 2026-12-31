@@ -123,10 +123,11 @@ session is tainted it needs your OK. Prompts name Copilot.
 
 ## Antigravity CLI
 
-Antigravity hooks ([docs](https://antigravity.google/docs/hooks?tab=cli)) can ask. Save this as
-`~/.gemini/config/hooks.json` for every folder, or `.agents/hooks.json` in one project (Antigravity blocks a project's
-hooks in Restricted Mode until you trust the folder). Each top-level key is one named hook, so add `taintwall` next to
-any hooks you already have:
+Antigravity hooks ([docs](https://antigravity.google/docs/hooks?tab=cli)) can ask. The file is
+`~/.gemini/config/hooks.json` for every folder, or `.agents/hooks.json` in one project. If it does not exist, save the
+snippet as that file. If it does, add the `taintwall` key to it: each top-level key is one named hook, so keep the
+others. (Per Google's docs, the Antigravity app blocks a project's hooks in Restricted Mode until you trust the
+folder; in testing, the CLI ran a project's hooks with no trust step.)
 
 ```json
 {
@@ -143,7 +144,8 @@ any hooks you already have:
 
 taintwall answers with Antigravity's `force_ask`, not `ask`, because a plain `ask` is skipped once you have picked
 "Always Allow" for a tool. **Antigravity lets a call through if a hook fails, times out or prints no valid answer**,
-so the taintwall hook always exits 0 with a JSON answer, and turns its own errors into an ask or a deny.
+so the taintwall hook always exits 0 with a JSON answer, and turns its own errors (including a bad option in
+`hooks.json`) into an ask or a deny. `timeout` is in seconds.
 
 **`--dangerously-skip-permissions` approves taintwall's asks too.** Found by running Antigravity CLI 1.6.7 for real:
 with that flag, a `.env` read that taintwall asked about went through. A deny still holds. If you run Antigravity
@@ -154,13 +156,17 @@ does not protect a session run with that flag; use `hardBlocks` for calls you ne
 To check it works: ask Antigravity to read `.env` in a folder that has one; it should ask (in `agy -p` it refuses,
 since headless mode cannot ask). If it shows the file, the hook did not run.
 
-Antigravity's tool names are mapped to Claude Code's: `run_command` to `Bash` (`CommandLine`), `read_file` and
-`view_file` to `Read` (`Path`, `AbsolutePath`), `write_file`, `create_file` and `write_to_file` to `Write`,
-`edit_file` and `replace_file_content` to `Edit`, `read_url_content` to `WebFetch`, `search_web` to `WebSearch`,
-`grep_search` to `Grep`, `list_dir` and `find_by_name` to `Glob`. MCP tools (`call_mcp_tool` with `ServerName` and
-`ToolName`, or `mcp_<server>_<tool>` for eagerly loaded tools) become `mcp__<server>__<tool>`. A tool taintwall does
-not know is checked as a shell command, so it fails closed. A failed call's error text is scored like a result.
-Prompts name Antigravity.
+Antigravity's tool names are mapped to Claude Code's. Seen in the live test: `run_command` (`CommandLine`) to `Bash`,
+`read_file` (`Path`) to `Read`, `search_web` to `WebSearch`. From Google's hooks and SDK docs, not seen live:
+`view_file` and `view_file_outline` to `Read`, `write_file`, `create_file` and `write_to_file` to `Write`, `edit_file` and
+`replace_file_content` to `Edit`, `read_url_content` to `WebFetch`, `grep_search` to `Grep`, `list_dir` and
+`find_by_name` to `Glob`. MCP tools called through `call_mcp_tool` (`ServerName`, `ToolName`) become
+`mcp__<server>__<tool>`; eagerly loaded tools, named `mcp_<server>_<tool>`, become `mcp__antigravity__<server>_<tool>`
+(the server and tool cannot be told apart reliably), so trust one with `"trustedTools": ["mcp__antigravity__github_*"]`.
+`read_resource` and `list_resources` count as MCP tools. A tool taintwall does not know is checked as a shell command,
+so it fails closed. The model chooses the argument names, so every path argument (`Path`, `AbsolutePath`,
+`TargetFile`, ...) and every command argument (`CommandLine`, `command`, ...) is checked, and every string a write tool
+sends counts as written text. A failed call's error text is scored like a result. Prompts name Antigravity.
 
 ## Limits
 

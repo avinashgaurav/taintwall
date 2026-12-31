@@ -100,6 +100,7 @@ describe("taintwall init", () => {
     const p = (await init(["antigravity", "--project"], home)).out;
     expect(p).toMatch(/\.agents[\\/]hooks\.json/);
     expect(p).toMatch(/Restricted Mode/);
+    expect(p).toMatch(/CLI ran them with no trust step/);
     expect(settingsPath("antigravity", { home, cwd: "/w" })).toBe(join(home, ".gemini", "config", "hooks.json"));
     expect(readdirSync(home)).toEqual([]);
   });
