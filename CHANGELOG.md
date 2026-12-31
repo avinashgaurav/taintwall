@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 (2026-12-31)
 
 - **Antigravity CLI hook.** `taintwall hook antigravity` brings the taint and secret guard to Google Antigravity CLI
   (the Gemini CLI replacement), and `taintwall init antigravity` prints its `hooks.json` snippet. Tested for real with
