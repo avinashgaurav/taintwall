@@ -64,9 +64,11 @@ have:
 
 - A new or changed hook runs only after you trust it once. `codex exec` (non-interactive) skips hooks you have not
   trusted; `--dangerously-bypass-hook-trust` runs them for one command, for automation that already checks its hooks.
-  How Codex asks you to trust a hook in interactive mode was not confirmed on 0.180: start `codex` in your own terminal
-  after adding the hook, and approve it if Codex asks. If it does not ask, assume the hook is off until the check below
-  passes.
+  In interactive `codex`, trust it in `/hooks`: per OpenAI's hooks docs, Codex warns at startup when a hook needs
+  review and points you to `/hooks`, where you review the hook and trust or disable it
+  (https://developers.openai.com/codex/hooks). Trust is tied to the hook's exact definition, so after you change the
+  hook command (for example a new `taintwall init codex` output), trust it again. We followed the docs here, not a
+  live interactive run; the check below is the proof.
 - A project's `.codex/hooks.json` is project configuration, which Codex ignores in a project you have not trusted
   ("Untrusted project-local configuration is disabled"). Trust the project once (Codex's warning suggests
   `codex exec --trust`), or use `~/.codex/hooks.json`, which needs no project trust (the hook itself still needs
@@ -133,8 +135,8 @@ session is tainted it needs your OK. Prompts name Copilot.
   `trustedTools` (for example `["mcp__copilot__mydocs-*"]`) for tools you trust.
 - Tested for real with `codex exec` (Codex CLI 0.180.0, hook given with `-c` and `--dangerously-bypass-hook-trust`)
   and `copilot -p` (Copilot CLI 1.0.129, `COPILOT_ALLOW_ALL=true`): a secret read, a secret going out and taint after a
-  web fetch (Copilot), the hold and approve flow and Codex trying to approve itself (Codex). Interactive trust prompts
-  were not tested. Other versions may differ. If a hook
+  web fetch (Copilot), the hold and approve flow and Codex trying to approve itself (Codex). Interactive trust (Codex's
+  `/hooks`) was not tested live. Other versions may differ. If a hook
   seems to do nothing, check the trust notes above, then `taintwall hook <agent> --status` and the audit log in its
   state folder.
 - Everything in the Claude Code hook's [limits](claude-code-hook.md#limits) applies too.
