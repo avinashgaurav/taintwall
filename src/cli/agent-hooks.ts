@@ -29,7 +29,7 @@ import { createHmac, randomInt } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { redactText } from "../redact.js";
-import { stringsOf } from "../secrets.js";
+import { isSecretPath, stringsOf } from "../secrets.js";
 import { ensurePrivateDir, loadOrCreateKey, withFileLock, writeFileAtomic } from "../stores/file.js";
 import { safeEqual, sha256Hex, stableStringify } from "../util.js";
 import { cleanForDisplay, cleanMultiline } from "../mcp/display.js";
@@ -164,7 +164,17 @@ function renameAgArgs(o: Record<string, unknown>): Record<string, unknown> {
 /** A name part for mcp__<server>__<tool>: runs of "_" are collapsed so a part cannot fake the "__" separator. */
 const toolPart = (s: unknown) => String(s ?? "").replace(/[^A-Za-z0-9_-]/g, "_").replace(/_{2,}/g, "_");
 const AG_PATH_KEYS = ["file_path", "AbsolutePath", "TargetFile", "FilePath", "Path", "path"];
-const AG_CMD_KEYS = ["command", "CommandLine", "cmd", "script", "input"];
+/** Command argument names, compared lowercased and trimmed. */
+const AG_CMD_KEYS = new Set(["command", "commandline", "cmd", "script", "input", "commands"]);
+const MAX_VARIANTS = 16;
+/** Every string in an argument tree (nested objects and arrays included), each once. */
+function leaves(v: unknown, out = new Set<string>(), depth = 0): Set<string> {
+  if (out.size >= 500 || depth > 32) return out;
+  if (typeof v === "string") { if (v.trim()) out.add(v); }
+  else if (Array.isArray(v)) for (const x of v) leaves(x, out, depth + 1);
+  else if (v && typeof v === "object") for (const x of Object.values(v)) leaves(x, out, depth + 1);
+  return out;
+}
 const AG_PATH_TOOLS = new Set(["Read", "Write", "Edit", "Grep", "Glob"]);
 const WRITE_LIKE = new Set(["Write", "Edit"]);
 /** Antigravity args: an object, a JSON string of one, or (fails closed) any other string kept as text to check. */
@@ -240,14 +250,22 @@ export function toClaudeInput(agent: AgentName, stdin: string, eventFlag?: Copil
     // The model names the arguments, so every candidate path or command is checked, not just one of them: an extra
     // harmless "command" next to the real "CommandLine" must not hide it. The strictest answer wins.
     const variants: Record<string, unknown>[] = [];
+    const all = [...leaves(args)];
     if (tool === "Bash") {
-      const cmds = [...new Set(AG_CMD_KEYS.filter((k) => args[k] !== undefined).map((k) => commandText(args[k])).map((c) => (typeof c === "string" ? c : stringsOf(c))))];
-      if (!cmds.length) cmds.push(stringsOf(args));
-      // A tool that is not the shell is checked with all of its text as the command.
-      if (!AG_TOOLS[String(call.name ?? "")] && cmds.length) cmds[0] = `${cmds[0]} ${stringsOf(args)}`.trim();
+      // Named command arguments (any casing) each count as a command, and so does all of the call's text, one string
+      // per shell segment, so a command under any other name (Command, extra.c, a list) is still checked.
+      const named = Object.entries(args).filter(([k]) => AG_CMD_KEYS.has(k.trim().toLowerCase())).map(([, v]) => commandText(v)).map((c) => (typeof c === "string" ? c : stringsOf(c)));
+      const cmds = [...new Set(named.filter((c) => c.trim()))].slice(0, MAX_VARIANTS - 1);
+      const joined = all.join(" ; ");
+      if (joined && !cmds.includes(joined)) cmds.push(joined);
+      if (!cmds.length) cmds.push("");
       for (const c of cmds) variants.push({ ...args, command: c });
     } else if (AG_PATH_TOOLS.has(tool)) {
-      const paths = [...new Set(AG_PATH_KEYS.map((k) => args[k]).filter((v): v is string => typeof v === "string" && v !== ""))];
+      // The named path arguments, plus any string anywhere in the call that names a secret file (PATH, a list,
+      // a nested object), so a decoy path cannot hide the real one.
+      const named = AG_PATH_KEYS.map((k) => args[k]).filter((v): v is string => typeof v === "string" && v !== "");
+      const secret = all.filter((v) => v.length <= 4096 && isSecretPath(v));
+      const paths = [...new Set([...secret, ...named])].slice(0, MAX_VARIANTS);
       const renamed = renameAgArgs(args);
       // Every string the model sent counts as written text, so a secret in an argument taintwall does not know
       // (ReplacementChunks, Contents, ...) is still found.

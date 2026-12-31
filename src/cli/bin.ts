@@ -1,18 +1,20 @@
 #!/usr/bin/env node
 // taintwall: the command line. See ./main.ts.
-import { runCli } from "./main.js";
+import { agHookDeny, isAntigravityHookCall } from "./antigravity-guard.js";
 
-runCli(process.argv.slice(2), { out: (t) => process.stdout.write(`${t}\n`), err: (t) => process.stderr.write(`${t}\n`), raw: (t) => process.stdout.write(t) }).then(
-  (code) => { process.exitCode = code; },
-  (e) => {
-    process.stderr.write(`taintwall: ${(e as Error)?.message ?? e}\n`);
-    // Antigravity lets a call through when its hook fails, so a crash there still answers with a deny.
-    const a = process.argv.slice(2);
-    if (a[0] === "hook" && a[1] === "antigravity" && !a.some((x) => ["--status", "--clear", "--clear-all", "-h", "--help"].includes(x))) {
-      process.stdout.write(`${JSON.stringify({ decision: "deny", reason: "taintwall could not run its Antigravity hook, so it stopped this call. Tell the user to run taintwall hook antigravity in a terminal to see the error." })}\n`);
-      process.exitCode = 0;
-      return;
-    }
-    process.exitCode = 2;
-  },
-);
+const argv = process.argv.slice(2);
+// Antigravity lets a call through when its hook fails, so a hook call that crashes (even while taintwall loads) still
+// answers with a deny.
+const agHook = argv[0] === "hook" && isAntigravityHookCall(argv.slice(1));
+const fail = (e: unknown) => {
+  try { process.stderr.write(`taintwall: ${(e as Error)?.message ?? e}\n`); } catch { /* stderr closed */ }
+  if (agHook) { process.stdout.write(agHookDeny()); process.exitCode = 0; } else process.exitCode = 2;
+};
+
+try {
+  const { runCli } = await import("./main.js");
+  await runCli(argv, { out: (t) => process.stdout.write(`${t}\n`), err: (t) => process.stderr.write(`${t}\n`), raw: (t) => process.stdout.write(t) }).then(
+    (code) => { process.exitCode = code; },
+    fail,
+  );
+} catch (e) { fail(e); }

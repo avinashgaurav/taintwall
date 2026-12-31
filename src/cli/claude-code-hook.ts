@@ -11,6 +11,7 @@
 //
 // Fail closed: hook input that cannot be read, a config that cannot be read, and a taint record that is damaged or
 // cannot be read all count as tainted. See docs/claude-code-hook.md.
+import { agHookDeny, isAntigravityHookCall } from "./antigravity-guard.js";
 import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -898,12 +899,6 @@ export function readStdin(stream: NodeJS.ReadableStream = process.stdin): Promis
   });
 }
 
-/** Antigravity lets a call through when its hook exits non-zero or prints no valid decision, so a hook call (not
- *  --status, --clear, --clear-all or --help) always ends in exit 0 with a JSON decision, even on a bad flag or a crash. */
-export const AG_HOOK_ERROR = "taintwall could not run its Antigravity hook (a bad option in hooks.json, or an internal error), so it stopped this call. Tell the user to run taintwall hook antigravity in a terminal to see the error. Do not try another way.";
-export const isAntigravityHookCall = (argv: string[]) =>
-  argv[0] === "antigravity" && !argv.some((a) => ["--status", "--clear", "--clear-all", "-h", "--help"].includes(a));
-
 export async function runHookCli(argv: string[], io: HookCliIo, env: NodeJS.ProcessEnv = process.env): Promise<number> {
   if (!isAntigravityHookCall(argv)) return runHookCliOnce(argv, io, env);
   let wrote = false;
@@ -911,11 +906,11 @@ export async function runHookCli(argv: string[], io: HookCliIo, env: NodeJS.Proc
   try {
     const code = await runHookCliOnce(argv, guarded, env);
     if (code === 0 && wrote) return 0;
-    if (!wrote) io.raw(`${JSON.stringify({ decision: "deny", reason: AG_HOOK_ERROR })}\n`);
+    if (!wrote) io.raw(agHookDeny());
     return 0;
   } catch (e) {
-    io.err(`taintwall hook antigravity: ${show((e as Error)?.message ?? String(e), 300)}`);
-    if (!wrote) io.raw(`${JSON.stringify({ decision: "deny", reason: AG_HOOK_ERROR })}\n`);
+    try { io.err(`taintwall hook antigravity: ${show((e as Error)?.message ?? String(e), 300)}`); } catch { /* stderr closed */ }
+    if (!wrote) io.raw(agHookDeny());
     return 0;
   }
 }
