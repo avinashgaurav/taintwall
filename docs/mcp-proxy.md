@@ -76,7 +76,7 @@ Gemini CLI shows what the extension adds and asks you to confirm. Then restart G
 
 - **An MCP server, `filesystem-guarded`:** the filesystem server for the folder you start Gemini CLI in
   (`${workspacePath}`), behind the proxy with the [filesystem preset](#presets). It runs
-  `npx -y taintwall-mcp@0.8.0 --preset filesystem -- npx -y @modelcontextprotocol/server-filesystem@2.6.0 ${workspacePath}`.
+  `npx -y taintwall-mcp@0.9.0 --preset filesystem -- npx -y @modelcontextprotocol/server-filesystem@2.6.0 ${workspacePath}`.
   Both packages are pinned, so an update to either one reaches you only through an update of the extension.
 - **A context file, `TAINTWALL.md`:** tells the model that a held call needs a person, that it must never approve a
   call itself or fake a terminal, and that it retries the exact same call after you approve.
@@ -87,9 +87,9 @@ Gemini CLI shows what the extension adds and asks you to confirm. Then restart G
 When a call is held, approve it in another terminal, then tell the agent to try again:
 
 ```bash
-npx -y -p taintwall@0.8.0 taintwall-mcp pending
-npx -y -p taintwall@0.8.0 taintwall-mcp show <id>
-npx -y -p taintwall@0.8.0 taintwall-mcp approve <id>   # or deny <id>
+npx -y -p taintwall@0.9.0 taintwall-mcp pending
+npx -y -p taintwall@0.9.0 taintwall-mcp show <id>
+npx -y -p taintwall@0.9.0 taintwall-mcp approve <id>   # or deny <id>
 ```
 
 Limits:
