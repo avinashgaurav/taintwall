@@ -267,6 +267,7 @@ export function toClaudeInput(agent: AgentName, stdin: string, eventFlag?: Copil
       // With a named command, descriptive fields (toolSummary, Cwd) stay out of the text, so a summary that mentions
       // .env does not make every call ask.
       const textArgs = named.length ? Object.fromEntries(Object.entries(args).filter(([k]) => !AG_PROSE_KEYS.has(k.trim().toLowerCase()))) : args;
+      // textArgs is part of args, so scan.cut already covers a tree too big to read here.
       const joined = [...leaves(textArgs).out].join(" ; ");
       // The joined text goes first: a finished call (PostToolUse) is recorded from the first input, and the joined
       // text holds every command, so a harmless command named first cannot hide a secret read from the record.
