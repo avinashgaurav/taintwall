@@ -66,9 +66,9 @@ have:
   trusted; `--dangerously-bypass-hook-trust` runs them for one command, for automation that already checks its hooks.
   In interactive `codex`, trust it in `/hooks`: per OpenAI's hooks docs, Codex warns at startup when a hook needs
   review and points you to `/hooks`, where you review the hook and trust or disable it
-  (https://developers.openai.com/codex/hooks). Trust is tied to the hook's exact definition, so after you change the
-  hook command (for example a new `taintwall init codex` output), trust it again. We followed the docs here, not a
-  live interactive run; the check below is the proof.
+  (https://learn.chatgpt.com/docs/hooks). Trust is tied to the hook's exact definition, so after the hook's
+  `command` changes (for example a different path after reinstalling taintwall), trust it again. The check below is
+  the proof that it runs.
 - A project's `.codex/hooks.json` is project configuration, which Codex ignores in a project you have not trusted
   ("Untrusted project-local configuration is disabled"). Trust the project once (Codex's warning suggests
   `codex exec --trust`), or use `~/.codex/hooks.json`, which needs no project trust (the hook itself still needs
