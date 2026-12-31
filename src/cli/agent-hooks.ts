@@ -1,5 +1,5 @@
-// `taintwall hook codex` and `taintwall hook copilot`: the Claude Code hook's taint and secret guard for OpenAI Codex
-// CLI and GitHub Copilot CLI. Each agent's hook input is turned into the Claude Code shape, run through the same
+// `taintwall hook codex`, `taintwall hook copilot` and `taintwall hook antigravity`: the Claude Code hook's taint and
+// secret guard for OpenAI Codex CLI, GitHub Copilot CLI and Google Antigravity CLI. Each agent's hook input is turned into the Claude Code shape, run through the same
 // checks, and the answer is written back in the agent's own shape.
 //
 //   Codex CLI: same JSON as Claude Code (session_id, tool_name, tool_input, tool_response). Its hooks cannot ask the
@@ -16,6 +16,12 @@
 //   MCP-style tool that needs an OK once the session is tainted. The answer carries Copilot's top-level
 //   permissionDecision and Claude's hookSpecificOutput.
 //
+//   Antigravity CLI: camelCase input (conversationId, hookEventName, toolCall {name, args}, result, error). Tool names
+//   are mapped to Claude Code's (both sets its docs use); MCP tools (call_mcp_tool with ServerName and ToolName, or
+//   eager mcp_<server>_<tool>) become mcp__<server>__<tool>; an unknown tool is checked as a shell command. The answer
+//   is {"decision": "force_ask" | "deny" | "allow", "reason"}: force_ask because plain "ask" is skipped after "Always
+//   Allow". Antigravity ignores a hook that fails or prints no valid decision, so this hook always exits 0 with JSON.
+//
 // Same-user limit: a model that can run any shell command as you can, with enough effort, reach anything you can,
 // including this hook's files and settings. The checks here make that hard and visible; a sandbox (Codex's default
 // workspace-write sandbox keeps writes inside the project) is what makes it impossible.
@@ -29,11 +35,12 @@ import { safeEqual, sha256Hex, stableStringify } from "../util.js";
 import { cleanForDisplay, cleanMultiline } from "../mcp/display.js";
 import { DEFAULT_CONFIG, runClaudeCodeHook, type ClaudeCodeHookConfig, type HookInput, type HookResult } from "./claude-code-hook.js";
 
-export type AgentName = "codex" | "copilot";
+export type AgentName = "codex" | "copilot" | "antigravity";
 export type CopilotEvent = "pre" | "post" | "failure";
 export const AGENT_LABEL: Record<AgentName, { long: string; short: string }> = {
   codex: { long: "Codex CLI", short: "Codex" },
   copilot: { long: "Copilot CLI", short: "Copilot" },
+  antigravity: { long: "Antigravity CLI", short: "Antigravity" },
 };
 
 const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {});
@@ -130,6 +137,30 @@ function renameArgs(o: Record<string, unknown>): Record<string, unknown> {
 
 const SHELL_ARGS = (ti: Record<string, unknown>) => ti.command ?? ti.cmd ?? ti.script ?? ti.input;
 
+// Antigravity CLI. Its docs name the built-in tools two ways (hooks page and SDK page), so both sets are mapped.
+// Unknown tools are checked as shell commands, so they fail closed.
+const AG_TOOLS: Record<string, string> = {
+  run_command: "Bash", read_file: "Read", view_file: "Read", write_file: "Write", create_file: "Write",
+  write_to_file: "Write", edit_file: "Edit", replace_file_content: "Edit", multi_replace_file_content: "Edit",
+  read_url_content: "WebFetch", search_web: "WebSearch", grep_search: "Grep", list_dir: "Glob", find_by_name: "Glob",
+  invoke_subagent: "Agent", ask_question: "AskUserQuestion",
+};
+const AG_SAFE = new Set(["send_message", "view_file_outline", "task_boundary", "notify_user"]);
+const AG_ARGS: Record<string, string> = {
+  AbsolutePath: "file_path", TargetFile: "file_path", FilePath: "file_path", Path: "file_path", path: "file_path",
+  CodeContent: "content", Content: "content", TargetContent: "old_string", ReplacementContent: "new_string",
+  CommandLine: "command", Url: "url", URL: "url", Query: "query", SearchPath: "path", Pattern: "pattern",
+};
+function renameAgArgs(o: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(o)) {
+    const to = AG_ARGS[k];
+    out[to && !(to in o) ? to : k] = x;
+  }
+  return out;
+}
+const toolPart = (s: unknown) => String(s ?? "").replace(/[^A-Za-z0-9_-]/g, "_");
+
 export interface ClaudeShaped {
   /** Claude Code hook inputs to check (several for a patch that touches several files). */
   inputs: string[];
@@ -165,6 +196,34 @@ export function toClaudeInput(agent: AgentName, stdin: string, eventFlag?: Copil
     out.tool_name = tool;
     out.tool_input = renameArgs(obj(out.tool_input));
     if (tool === "Bash" || tool === "PowerShell") out.tool_input = { ...obj(out.tool_input), command: commandText(SHELL_ARGS(obj(out.tool_input))) };
+  } else if (agent === "antigravity") {
+    const call = obj(raw.toolCall);
+    out.session_id = raw.session_id ?? raw.conversationId;
+    out.transcript_path = raw.transcript_path ?? raw.transcriptPath;
+    let tool = String(call.name ?? raw.tool_name ?? "");
+    let args = parseArgs(call.args ?? raw.tool_input);
+    if (tool === "call_mcp_tool") {
+      // MCP tools go through one built-in tool unless set to load eagerly.
+      tool = `mcp__${toolPart(args.ServerName ?? args.serverName) || "antigravity"}__${toolPart(args.ToolName ?? args.toolName)}`;
+      args = parseArgs(args.Arguments ?? args.arguments);
+    } else if (tool.startsWith("mcp_")) tool = `mcp__antigravity__${toolPart(tool.slice(4))}`;
+    else if (AG_TOOLS[tool]) { tool = AG_TOOLS[tool]!; args = renameAgArgs(args); }
+    else if (!AG_SAFE.has(tool)) {
+      const cmd = commandText(SHELL_ARGS(renameAgArgs(args)));
+      args = { command: typeof cmd === "string" ? cmd : stringsOf(args) };
+      tool = "Bash";
+    }
+    if (tool === "Bash") {
+      const cmd = commandText(SHELL_ARGS(args));
+      args = { ...args, command: typeof cmd === "string" ? cmd : stringsOf(args) };
+    }
+    out.tool_name = tool;
+    out.tool_input = args;
+    const ev = String(raw.hookEventName ?? raw.hook_event_name ?? "");
+    const failed = ev === "PostToolUse" && raw.result === undefined && raw.error !== undefined && raw.error !== null && raw.error !== "";
+    out.hook_event_name = failed ? "PostToolUseFailure" : ev === "PreToolUse" || ev === "PostToolUse" ? ev : "";
+    if (raw.result !== undefined) out.tool_response = raw.result;
+    if (failed) out.error = typeof raw.error === "string" ? raw.error : JSON.stringify(raw.error);
   } else {
     const tool = typeof out.tool_name === "string" ? out.tool_name : "";
     const ti = obj(out.tool_input);
@@ -195,13 +254,15 @@ export function renameAgent(reason: string, agent: AgentName): string {
   const l = AGENT_LABEL[agent];
   return reason
     .replace(/taintwall hook claude-code/g, `taintwall hook ${agent}`)
-    .replace(/Claude Code's own permission prompt/g, agent === "codex" ? "a hold" : "Copilot's permission prompt")
+    .replace(/Claude Code's own permission prompt/g, agent === "codex" ? "a hold" : `${l.short}'s permission prompt`)
     .replace(/(?<![\w./-])Claude Code session(?![\w.-])/g, `${l.short} session`)
     .replace(/(?<![\w./-])Claude Code(?![\w.-])/g, l.long)
     .replace(/(?<![\w./-])Claude(?![\w.\/-])/g, l.short);
 }
 
 const decisionJson = (agent: AgentName, d: "ask" | "deny", reason: string): string =>
+  // Antigravity: plain "ask" is skipped after the user picked "Always Allow" for a tool, so taintwall uses force_ask.
+  agent === "antigravity" ? JSON.stringify({ decision: d === "ask" ? "force_ask" : "deny", reason }) :
   JSON.stringify(agent === "copilot"
     ? { permissionDecision: d, permissionDecisionReason: reason, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: d, permissionDecisionReason: reason } }
     : { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: d, permissionDecisionReason: reason } });
@@ -373,7 +434,7 @@ export interface AgentHookOptions {
 
 export const agentStateDir = (o: Pick<AgentHookOptions, "agent" | "dir" | "config">) => o.config?.stateDir ?? join(o.dir, o.agent);
 
-/** Runs one hook call for Codex or Copilot. Never throws: an unexpected error denies (Codex) or asks (Copilot). */
+/** Runs one hook call for Codex, Copilot or Antigravity. Never throws: an unexpected error denies (Codex) or asks. */
 export async function runAgentHook(stdin: string, o: AgentHookOptions): Promise<HookResult> {
   try {
     return await agentHookOnce(stdin, o);
@@ -424,6 +485,13 @@ async function agentHookOnce(stdin: string, o: AgentHookOptions): Promise<HookRe
   const stderr = errs.length ? errs.join("\n") : undefined;
   const withErr = (r: HookResult): HookResult => (stderr ? { ...r, stderr } : r);
 
+  if (o.agent === "antigravity") {
+    // Antigravity ignores a hook that exits non-zero or prints no valid decision (it fails open), so every answer is
+    // exit 0 with JSON, and a failure the Claude Code hook would signal with an exit code becomes a deny.
+    if (best.d) return withErr({ code: 0, stdout: decisionJson("antigravity", best.d, best.reason) });
+    if (code !== 0) return withErr({ code: 0, stdout: decisionJson("antigravity", "deny", errs.join(" ") || "taintwall: the hook could not record this call, so it stopped it. Check the taintwall folder.") });
+    return withErr({ code: 0, stdout: JSON.stringify({ decision: "allow" }) });
+  }
   if (!best.d) return withErr({ code, ...(outs.length ? { stdout: outs[0] } : {}) });
   if (o.agent === "copilot") return withErr({ code, stdout: decisionJson("copilot", best.d, best.reason) });
   if (best.d === "deny") return withErr({ code, stdout: decisionJson("codex", "deny", best.reason) });

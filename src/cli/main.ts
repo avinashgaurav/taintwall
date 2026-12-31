@@ -12,7 +12,7 @@ export const HELP = `taintwall: tools for the taintwall agent-safety library.
 
   taintwall check [path] [--json] [--user-configs] [--all-projects] [--lenient]
   taintwall hook claude-code [--config file] [--dir folder] [--status] [--clear <session>]
-  taintwall init claude-code | codex | copilot [--project] [--json]
+  taintwall init claude-code | codex | copilot | antigravity [--project] [--json]
   taintwall audit export [--format md|csv|json] [--out file] [--since date]
   taintwall --version
 

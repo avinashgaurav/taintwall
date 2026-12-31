@@ -387,6 +387,24 @@ describe("MCP configs", () => {
     expect(alt.gaps.map((g) => [g.file, g.name])).toEqual([["~/alt/mcp-config.json", "alt-server"]]);
   });
 
+  it("Antigravity CLI: a project's .agents/mcp_config.json, and ~/.gemini/config/mcp_config.json with --user-configs", async () => {
+    const cfg = JSON.stringify({ mcpServers: {
+      fs: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "."] },
+      remote: { serverUrl: "https://mcp.example.com/mcp", headers: { Authorization: "Bearer hunter2-token" } },
+      guarded: { command: "npx", args: ["-y", "taintwall-mcp", "--preset", "filesystem", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."] },
+    } });
+    const r = await runCheck(project({ ".agents/mcp_config.json": cfg }));
+    expect(r.gaps.map((g) => [g.file, g.name, g.kind])).toEqual([
+      [".agents/mcp_config.json", "fs", "mcp-stdio"],
+      [".agents/mcp_config.json", "remote", "mcp-remote"],
+    ]);
+    expect(r.covered.map((c) => c.name)).toEqual(["guarded"]);
+    expect(formatReport(r) + JSON.stringify(r)).not.toContain("hunter2-token");
+    const home = project({ ".gemini/config/mcp_config.json": cfg });
+    const u = await runCheck(join(FX, "clean"), { userConfigs: true, homeDir: home, appData: join(home, "none") });
+    expect(u.gaps.map((g) => [g.file, g.name])).toEqual([["~/.gemini/config/mcp_config.json", "fs"], ["~/.gemini/config/mcp_config.json", "remote"]]);
+  });
+
   it("a flag's value never reaches the report", async () => {
     const dir = project({ ".mcp.json": JSON.stringify({ mcpServers: { a: { command: "srv", args: ["--pass", "hunter"] }, b: { command: "srv", args: ["-p", "hunter"] }, c: { command: "srv", args: ["--passphrase", "hunter"] } } }) });
     const r = await runCheck(dir);

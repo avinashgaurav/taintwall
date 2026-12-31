@@ -1,4 +1,4 @@
-// `taintwall init claude-code | codex | copilot`: prints the hook settings snippet for this machine and agent, and
+// `taintwall init claude-code | codex | copilot | antigravity`: prints the hook settings snippet for this machine and agent, and
 // where to paste it. It only reads (to say whether the file exists and already mentions taintwall); it never writes an
 // agent's settings, so a person stays in charge of what runs on every tool call.
 import { execFileSync } from "node:child_process";
@@ -6,10 +6,11 @@ import { accessSync, constants, existsSync, readFileSync, statSync } from "node:
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 
-export type InitTarget = "claude-code" | "codex" | "copilot";
+export type InitTarget = "claude-code" | "codex" | "copilot" | "antigravity";
 
 export interface InitOptions {
-  /** Repository-level settings (.claude/settings.json, .codex/hooks.json, .github/hooks/) instead of user-level. */
+  /** Repository-level settings (.claude/settings.json, .codex/hooks.json, .github/hooks/, .agents/hooks.json) instead
+   *  of user-level. */
   project?: boolean;
   cwd?: string;
   home?: string;
@@ -89,6 +90,11 @@ export function snippet(target: InitTarget, command: string): Record<string, unk
     const h = [{ type: "command", command, timeout: 30 }];
     return { hooks: { PreToolUse: [{ matcher: "", hooks: h }], PostToolUse: [{ matcher: "", hooks: h }] } };
   }
+  if (target === "antigravity") {
+    // Each top-level key is a named hook. "*" matches every tool: taint comes from any tool that brings in text.
+    const h = [{ type: "command", command, timeout: 30 }];
+    return { taintwall: { PreToolUse: [{ matcher: "*", hooks: h }], PostToolUse: [{ matcher: "*", hooks: h }] } };
+  }
   const e = (ev: string) => [{ type: "command", bash: `${command} --event ${ev}`, powershell: `${command} --event ${ev}`, timeoutSec: 30 }];
   return { version: 1, hooks: { preToolUse: e("pre"), postToolUse: e("post"), postToolUseFailure: e("failure") } };
 }
@@ -100,6 +106,7 @@ export function settingsPath(target: InitTarget, o: InitOptions = {}): string {
   const env = o.env ?? process.env;
   if (target === "claude-code") return o.project ? join(cwd, ".claude", "settings.json") : join(home, ".claude", "settings.json");
   if (target === "codex") return o.project ? join(cwd, ".codex", "hooks.json") : join(env.CODEX_HOME || join(home, ".codex"), "hooks.json");
+  if (target === "antigravity") return o.project ? join(cwd, ".agents", "hooks.json") : join(home, ".gemini", "config", "hooks.json");
   return o.project ? join(cwd, ".github", "hooks", "taintwall.json") : join(env.COPILOT_HOME || join(home, ".copilot"), "hooks", "taintwall.json");
 }
 
@@ -107,6 +114,7 @@ const DOCS: Record<InitTarget, string> = {
   "claude-code": "https://github.com/avinashgaurav/taintwall/blob/main/docs/claude-code-hook.md",
   codex: "https://github.com/avinashgaurav/taintwall/blob/main/docs/agent-hooks.md#codex-cli",
   copilot: "https://github.com/avinashgaurav/taintwall/blob/main/docs/agent-hooks.md#copilot-cli",
+  antigravity: "https://github.com/avinashgaurav/taintwall/blob/main/docs/agent-hooks.md#antigravity-cli",
 };
 
 /** The full text `taintwall init` prints. */
@@ -123,6 +131,8 @@ export function initText(target: InitTarget, o: InitOptions = {}): string {
     } catch { /* unreadable */ }
     const merge = target === "copilot"
       ? "Replace it, or save the snippet under another name in the same folder."
+      : target === "antigravity"
+      ? "Add the \"taintwall\" entry below next to the hooks already in the file (each top-level key is one named hook), and keep the others."
       : "Add each entry below to the matching list in your file (hooks.PreToolUse, hooks.PostToolUse, ...): append to a list you already have, do not replace it, and keep your other settings.";
     state = text === null
       ? `exists, but taintwall could not read it (too big, not a file, or no permission). ${merge}`
@@ -149,25 +159,29 @@ export function initText(target: InitTarget, o: InitOptions = {}): string {
   if (target === "copilot") lines.push(o.project
     ? "Important: Copilot skips .github/hooks in a folder you have not trusted (trustedFolders in ~/.copilot/config.json). ~/.copilot/hooks needs no trust step."
     : "~/.copilot/hooks works in every folder, with no trust step.");
+  if (target === "antigravity") {
+    lines.push("Antigravity lets a call through if the hook fails or times out, so check it works (below) after every change.");
+    if (o.project) lines.push("Antigravity blocks a project's .agents/hooks.json until you trust the folder (Restricted Mode). ~/.gemini/config/hooks.json works in every folder.");
+  }
   if (target === "claude-code" && !o.project) lines.push(`For one repository only, run taintwall init ${target} --project.`);
   lines.push(`Then start a new session and check it works: ${target === "claude-code" ? "ask it to fetch a web page, then to run ls; you should get a prompt starting with taintwall:." : `ask it to run wc -c .env; taintwall should ${target === "codex" ? "hold" : "ask about"} it. If it prints the number, the hook did not run.`}`);
   lines.push(`Docs: ${DOCS[target]}`);
   return lines.join("\n");
 }
 
-export const INIT_HELP = `taintwall init claude-code | codex | copilot [--project] [--json]
+export const INIT_HELP = `taintwall init claude-code | codex | copilot | antigravity [--project] [--json]
 
 Prints the hook settings for that agent on this machine, and the file to paste them into. It reads the file only to
 say whether it exists and already runs taintwall; it never writes it.
 
-  --project   Settings for this repository (.claude/settings.json, .codex/hooks.json, .github/hooks/taintwall.json)
-              instead of your user settings.
+  --project   Settings for this repository (.claude/settings.json, .codex/hooks.json, .github/hooks/taintwall.json,
+              .agents/hooks.json) instead of your user settings.
   --json      Only the JSON snippet.`;
 
 export function runInit(argv: string[], io: { out: (t: string) => void; err: (t: string) => void }, o: InitOptions = {}): number {
   const [target, ...rest] = argv;
   if (!target || target === "-h" || target === "--help") { (target ? io.out : io.err)(INIT_HELP); return target ? 0 : 2; }
-  if (target !== "claude-code" && target !== "codex" && target !== "copilot") { io.err(`taintwall init: unknown agent "${target}". Use claude-code, codex or copilot.\n\n${INIT_HELP}`); return 2; }
+  if (target !== "claude-code" && target !== "codex" && target !== "copilot" && target !== "antigravity") { io.err(`taintwall init: unknown agent "${target}". Use claude-code, codex, copilot or antigravity.\n\n${INIT_HELP}`); return 2; }
   let project = false, json = false;
   for (const a of rest) {
     if (a === "--project") project = true;

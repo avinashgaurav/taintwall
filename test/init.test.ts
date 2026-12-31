@@ -85,6 +85,25 @@ describe("taintwall init", () => {
     expect(settingsPath("codex", { home: "/h", env: { CODEX_HOME: "/c" } })).toBe(join("/c", "hooks.json"));
   });
 
+  it("Antigravity: a named hook for every tool in ~/.gemini/config/hooks.json, or .agents/hooks.json with --project", async () => {
+    const home = tmp();
+    const r = await init(["antigravity"], home);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(join(home, ".gemini", "config", "hooks.json"));
+    expect(r.out).toMatch(/lets a call through if the hook fails/);
+    const s = snippet("antigravity", "taintwall hook antigravity") as { taintwall: Record<string, Array<{ matcher: string; hooks: Array<{ command: string }> }>> };
+    expect(Object.keys(s.taintwall)).toEqual(["PreToolUse", "PostToolUse"]);
+    for (const ev of Object.values(s.taintwall)) {
+      expect(ev[0]!.matcher).toBe("*");
+      expect(ev[0]!.hooks[0]!.command).toBe("taintwall hook antigravity");
+    }
+    const p = (await init(["antigravity", "--project"], home)).out;
+    expect(p).toMatch(/\.agents[\\/]hooks\.json/);
+    expect(p).toMatch(/Restricted Mode/);
+    expect(settingsPath("antigravity", { home, cwd: "/w" })).toBe(join(home, ".gemini", "config", "hooks.json"));
+    expect(readdirSync(home)).toEqual([]);
+  });
+
   it("taintwall --version prints the package version", async () => {
     let out = "";
     expect(await runCli(["--version"], { out: (t) => { out += t; }, err: () => {} })).toBe(0);
