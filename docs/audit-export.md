@@ -13,7 +13,7 @@ taintwall audit export --format json --since 2026-12-01
 ## What it reads
 
 - The hook logs in the taintwall folder (default `~/.taintwall`, or `$TAINTWALL_DIR`, or `--dir`):
-  `claude-code/audit.jsonl`, `codex/audit.jsonl` and `copilot/audit.jsonl`.
+  `claude-code/audit.jsonl`, `codex/audit.jsonl`, `copilot/audit.jsonl` and `antigravity/audit.jsonl`.
 - Any other taintwall audit log you name with `--file path/to/audit.jsonl` (for example one written by
   `FileAuditStore` in your own app). Its `key` file must be in the same folder.
 

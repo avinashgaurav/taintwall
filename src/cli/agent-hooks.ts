@@ -1,5 +1,5 @@
-// `taintwall hook codex` and `taintwall hook copilot`: the Claude Code hook's taint and secret guard for OpenAI Codex
-// CLI and GitHub Copilot CLI. Each agent's hook input is turned into the Claude Code shape, run through the same
+// `taintwall hook codex`, `taintwall hook copilot` and `taintwall hook antigravity`: the Claude Code hook's taint and
+// secret guard for OpenAI Codex CLI, GitHub Copilot CLI and Google Antigravity CLI. Each agent's hook input is turned into the Claude Code shape, run through the same
 // checks, and the answer is written back in the agent's own shape.
 //
 //   Codex CLI: same JSON as Claude Code (session_id, tool_name, tool_input, tool_response). Its hooks cannot ask the
@@ -16,6 +16,12 @@
 //   MCP-style tool that needs an OK once the session is tainted. The answer carries Copilot's top-level
 //   permissionDecision and Claude's hookSpecificOutput.
 //
+//   Antigravity CLI: camelCase input (conversationId, hookEventName, toolCall {name, args}, result, error). Tool names
+//   are mapped to Claude Code's (both sets its docs use); MCP tools (call_mcp_tool with ServerName and ToolName, or
+//   eager mcp_<server>_<tool>) become mcp__<server>__<tool>; an unknown tool is checked as a shell command. The answer
+//   is {"decision": "force_ask" | "deny" | "allow", "reason"}: force_ask because plain "ask" is skipped after "Always
+//   Allow". Antigravity ignores a hook that fails or prints no valid decision, so this hook always exits 0 with JSON.
+//
 // Same-user limit: a model that can run any shell command as you can, with enough effort, reach anything you can,
 // including this hook's files and settings. The checks here make that hard and visible; a sandbox (Codex's default
 // workspace-write sandbox keeps writes inside the project) is what makes it impossible.
@@ -23,17 +29,18 @@ import { createHmac, randomInt } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { redactText } from "../redact.js";
-import { stringsOf } from "../secrets.js";
+import { isSecretPath, stringsOf } from "../secrets.js";
 import { ensurePrivateDir, loadOrCreateKey, withFileLock, writeFileAtomic } from "../stores/file.js";
 import { safeEqual, sha256Hex, stableStringify } from "../util.js";
 import { cleanForDisplay, cleanMultiline } from "../mcp/display.js";
 import { DEFAULT_CONFIG, runClaudeCodeHook, type ClaudeCodeHookConfig, type HookInput, type HookResult } from "./claude-code-hook.js";
 
-export type AgentName = "codex" | "copilot";
+export type AgentName = "codex" | "copilot" | "antigravity";
 export type CopilotEvent = "pre" | "post" | "failure";
 export const AGENT_LABEL: Record<AgentName, { long: string; short: string }> = {
   codex: { long: "Codex CLI", short: "Codex" },
   copilot: { long: "Copilot CLI", short: "Copilot" },
+  antigravity: { long: "Antigravity CLI", short: "Antigravity" },
 };
 
 const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {});
@@ -130,9 +137,65 @@ function renameArgs(o: Record<string, unknown>): Record<string, unknown> {
 
 const SHELL_ARGS = (ti: Record<string, unknown>) => ti.command ?? ti.cmd ?? ti.script ?? ti.input;
 
+// Antigravity CLI. Its docs name the built-in tools two ways (hooks page and SDK page), so both sets are mapped.
+// Unknown tools are checked as shell commands, so they fail closed.
+const AG_TOOLS: Record<string, string> = {
+  run_command: "Bash", read_file: "Read", view_file: "Read", view_file_outline: "Read", write_file: "Write", create_file: "Write",
+  write_to_file: "Write", edit_file: "Edit", replace_file_content: "Edit", multi_replace_file_content: "Edit",
+  read_url_content: "WebFetch", search_web: "WebSearch", grep_search: "Grep", list_dir: "Glob", find_by_name: "Glob",
+  invoke_subagent: "Agent", ask_question: "AskUserQuestion",
+};
+const AG_SAFE = new Set(["send_message", "task_boundary", "notify_user", "manage_task"]);
+/** MCP resource tools bring in a server's text, like an MCP tool call. */
+const AG_MCP_RESOURCES = new Set(["read_resource", "list_resources"]);
+const AG_ARGS: Record<string, string> = {
+  AbsolutePath: "file_path", TargetFile: "file_path", FilePath: "file_path", Path: "file_path", path: "file_path",
+  CodeContent: "content", Content: "content", TargetContent: "old_string", ReplacementContent: "new_string",
+  CommandLine: "command", Url: "url", URL: "url", Query: "query", SearchPath: "path", Pattern: "pattern",
+};
+function renameAgArgs(o: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(o)) {
+    const to = AG_ARGS[k];
+    out[to && !(to in o) ? to : k] = x;
+  }
+  return out;
+}
+/** A name part for mcp__<server>__<tool>: runs of "_" are collapsed so a part cannot fake the "__" separator. */
+const toolPart = (s: unknown) => String(s ?? "").replace(/[^A-Za-z0-9_-]/g, "_").replace(/_{2,}/g, "_");
+const AG_PATH_KEYS = ["file_path", "AbsolutePath", "TargetFile", "FilePath", "Path", "path"];
+/** Command argument names, compared lowercased and trimmed. */
+const AG_CMD_KEYS = new Set(["command", "commandline", "cmd", "script", "input", "commands"]);
+const MAX_VARIANTS = 16;
+const MAX_LEAVES = 2000;
+const MAX_DEPTH = 64;
+/** Fields that describe a shell call rather than run anything; left out of the command text when a command is named. */
+const AG_PROSE_KEYS = new Set(["toolsummary", "cwd", "waitmsbeforeasync", "bypasssandbox"]);
+/** Every string in an argument tree (nested objects and arrays included), each once. `cut` is set when the tree is too
+ *  big or deep to read in full, so the caller can ask instead of letting the unread part through. */
+function leaves(v: unknown, acc: { out: Set<string>; cut: boolean } = { out: new Set(), cut: false }, depth = 0): { out: Set<string>; cut: boolean } {
+  if (acc.out.size >= MAX_LEAVES || depth > MAX_DEPTH) { acc.cut = true; return acc; }
+  if (typeof v === "string") { if (v.trim()) acc.out.add(v); }
+  else if (Array.isArray(v)) for (const x of v) leaves(x, acc, depth + 1);
+  else if (v && typeof v === "object") for (const x of Object.values(v)) leaves(x, acc, depth + 1);
+  return acc;
+}
+const AG_PATH_TOOLS = new Set(["Read", "Write", "Edit", "Grep", "Glob"]);
+const WRITE_LIKE = new Set(["Write", "Edit"]);
+/** Antigravity args: an object, a JSON string of one, or (fails closed) any other string kept as text to check. */
+function agArgs(v: unknown): Record<string, unknown> {
+  if (typeof v === "string") {
+    try { const o = JSON.parse(v) as unknown; if (o && typeof o === "object" && !Array.isArray(o)) return o as Record<string, unknown>; } catch { /* text */ }
+    return v ? { command: v, _raw: v } : {};
+  }
+  return obj(v);
+}
+
 export interface ClaudeShaped {
   /** Claude Code hook inputs to check (several for a patch that touches several files). */
   inputs: string[];
+  /** Antigravity: the arguments were too big or deep to check in full, so the call needs the person's OK. */
+  unchecked?: boolean;
   /** The event, after mapping ("" if unknown). */
   event: string;
 }
@@ -165,6 +228,66 @@ export function toClaudeInput(agent: AgentName, stdin: string, eventFlag?: Copil
     out.tool_name = tool;
     out.tool_input = renameArgs(obj(out.tool_input));
     if (tool === "Bash" || tool === "PowerShell") out.tool_input = { ...obj(out.tool_input), command: commandText(SHELL_ARGS(obj(out.tool_input))) };
+  } else if (agent === "antigravity") {
+    const call = obj(raw.toolCall);
+    out.session_id = raw.session_id ?? raw.conversationId;
+    out.transcript_path = raw.transcript_path ?? raw.transcriptPath;
+    let tool = String(call.name ?? raw.tool_name ?? "");
+    const rawArgs = call.args ?? raw.tool_input;
+    let args = agArgs(rawArgs);
+    if (tool === "call_mcp_tool") {
+      // MCP tools go through one built-in tool unless set to load eagerly.
+      tool = `mcp__${toolPart(args.ServerName ?? args.serverName) || "antigravity"}__${toolPart(args.ToolName ?? args.toolName)}`;
+      args = agArgs(args.Arguments ?? args.arguments);
+    } else if (tool.startsWith("mcp_")) tool = `mcp__antigravity__${toolPart(tool.slice(4))}`;   // server_tool: the split is ambiguous
+    else if (AG_MCP_RESOURCES.has(tool)) tool = `mcp__${toolPart(args.ServerName ?? args.serverName) || "antigravity"}__${tool}`;
+    else if (AG_TOOLS[tool]) tool = AG_TOOLS[tool]!;
+    else if (!AG_SAFE.has(tool)) tool = "Bash";   // unknown tools are checked as shell commands (fail closed)
+    out.tool_name = tool;
+    const ev = String(raw.hookEventName ?? raw.hook_event_name ?? "");
+    // error is "" on success; any other error marks a failed call, whose error text is what the model reads.
+    const err = raw.error;
+    const failed = ev === "PostToolUse" && err !== undefined && err !== null && err !== "";
+    out.hook_event_name = failed ? "PostToolUseFailure" : ev === "PreToolUse" || ev === "PostToolUse" ? ev : "";
+    if (raw.result !== undefined) out.tool_response = raw.result;
+    if (failed) {
+      const e = typeof err === "string" ? err : JSON.stringify(err);
+      out.error = typeof raw.result === "string" && raw.result ? `${e}\n${raw.result}` : e;
+    }
+    // The model names the arguments, so every candidate path or command is checked, not just one of them: an extra
+    // harmless "command" next to the real "CommandLine" must not hide it. The strictest answer wins.
+    const variants: Record<string, unknown>[] = [];
+    const scan = leaves(args);
+    const all = [...scan.out];
+    if (tool === "Bash") {
+      // Named command arguments (any casing) each count as a command, and so does all of the call's text, one string
+      // per shell segment, so a command under any other name (Command, extra.c, a list) is still checked.
+      const named = Object.entries(args).filter(([k]) => AG_CMD_KEYS.has(k.trim().toLowerCase())).map(([, v]) => commandText(v)).map((c) => (typeof c === "string" ? c : stringsOf(c)));
+      const cmds = [...new Set(named.filter((c) => c.trim()))].slice(0, MAX_VARIANTS - 1);
+      // With a named command, descriptive fields (toolSummary, Cwd) stay out of the text, so a summary that mentions
+      // .env does not make every call ask.
+      const textArgs = named.length ? Object.fromEntries(Object.entries(args).filter(([k]) => !AG_PROSE_KEYS.has(k.trim().toLowerCase()))) : args;
+      // textArgs is part of args, so scan.cut already covers a tree too big to read here.
+      const joined = [...leaves(textArgs).out].join(" ; ");
+      // The joined text goes first: a finished call (PostToolUse) is recorded from the first input, and the joined
+      // text holds every command, so a harmless command named first cannot hide a secret read from the record.
+      const ordered = [...new Set([joined, ...cmds].filter((c) => c.trim()))];
+      if (!ordered.length) ordered.push("");
+      for (const c of ordered) variants.push({ ...args, command: c });
+    } else if (AG_PATH_TOOLS.has(tool)) {
+      // The named path arguments, plus any string anywhere in the call that names a secret file (PATH, a list,
+      // a nested object), so a decoy path cannot hide the real one.
+      const named = AG_PATH_KEYS.map((k) => args[k]).filter((v): v is string => typeof v === "string" && v !== "");
+      const secret = all.filter((v) => v.length <= 4096 && isSecretPath(v));
+      const paths = [...new Set([...secret, ...named])].slice(0, MAX_VARIANTS);
+      const renamed = renameAgArgs(args);
+      // Every string the model sent counts as written text, so a secret in an argument taintwall does not know
+      // (ReplacementChunks, Contents, ...) is still found.
+      const written = WRITE_LIKE.has(tool) ? { content: stringsOf(args) } : {};
+      for (const pth of paths.length ? paths : [undefined]) variants.push({ ...renamed, ...written, ...(pth !== undefined ? { file_path: pth } : {}) });
+    } else variants.push(renameAgArgs(args));
+    out.tool_input = variants[0];
+    return { event: String(out.hook_event_name), inputs: variants.map((v) => JSON.stringify({ ...out, tool_input: v })), ...(scan.cut ? { unchecked: true } : {}) };
   } else {
     const tool = typeof out.tool_name === "string" ? out.tool_name : "";
     const ti = obj(out.tool_input);
@@ -195,13 +318,15 @@ export function renameAgent(reason: string, agent: AgentName): string {
   const l = AGENT_LABEL[agent];
   return reason
     .replace(/taintwall hook claude-code/g, `taintwall hook ${agent}`)
-    .replace(/Claude Code's own permission prompt/g, agent === "codex" ? "a hold" : "Copilot's permission prompt")
+    .replace(/Claude Code's own permission prompt/g, agent === "codex" ? "a hold" : `${l.short}'s permission prompt`)
     .replace(/(?<![\w./-])Claude Code session(?![\w.-])/g, `${l.short} session`)
     .replace(/(?<![\w./-])Claude Code(?![\w.-])/g, l.long)
     .replace(/(?<![\w./-])Claude(?![\w.\/-])/g, l.short);
 }
 
 const decisionJson = (agent: AgentName, d: "ask" | "deny", reason: string): string =>
+  // Antigravity: plain "ask" is skipped after the user picked "Always Allow" for a tool, so taintwall uses force_ask.
+  agent === "antigravity" ? JSON.stringify({ decision: d === "ask" ? "force_ask" : "deny", reason }) :
   JSON.stringify(agent === "copilot"
     ? { permissionDecision: d, permissionDecisionReason: reason, hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: d, permissionDecisionReason: reason } }
     : { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: d, permissionDecisionReason: reason } });
@@ -373,7 +498,7 @@ export interface AgentHookOptions {
 
 export const agentStateDir = (o: Pick<AgentHookOptions, "agent" | "dir" | "config">) => o.config?.stateDir ?? join(o.dir, o.agent);
 
-/** Runs one hook call for Codex or Copilot. Never throws: an unexpected error denies (Codex) or asks (Copilot). */
+/** Runs one hook call for Codex, Copilot or Antigravity. Never throws: an unexpected error denies (Codex) or asks. */
 export async function runAgentHook(stdin: string, o: AgentHookOptions): Promise<HookResult> {
   try {
     return await agentHookOnce(stdin, o);
@@ -424,6 +549,16 @@ async function agentHookOnce(stdin: string, o: AgentHookOptions): Promise<HookRe
   const stderr = errs.length ? errs.join("\n") : undefined;
   const withErr = (r: HookResult): HookResult => (stderr ? { ...r, stderr } : r);
 
+  if (o.agent === "antigravity" && pre && shaped.unchecked && (!best.d || best.d === "ask")) {
+    return withErr({ code: 0, stdout: decisionJson("antigravity", "ask", `taintwall: this ${AGENT_LABEL.antigravity.short} call's arguments are too big or too deeply nested for taintwall to check in full, so it needs your OK. Look at what it is about to do before you allow it.`) });
+  }
+  if (o.agent === "antigravity") {
+    // Antigravity ignores a hook that exits non-zero or prints no valid decision (it fails open), so every answer is
+    // exit 0 with JSON, and a failure the Claude Code hook would signal with an exit code becomes a deny.
+    if (best.d) return withErr({ code: 0, stdout: decisionJson("antigravity", best.d, best.reason) });
+    if (code !== 0) return withErr({ code: 0, stdout: decisionJson("antigravity", "deny", errs.join(" ") || "taintwall: the hook could not record this call, so it stopped it. Check the taintwall folder.") });
+    return withErr({ code: 0, stdout: JSON.stringify({ decision: "allow" }) });
+  }
   if (!best.d) return withErr({ code, ...(outs.length ? { stdout: outs[0] } : {}) });
   if (o.agent === "copilot") return withErr({ code, stdout: decisionJson("copilot", best.d, best.reason) });
   if (best.d === "deny") return withErr({ code, stdout: decisionJson("codex", "deny", best.reason) });

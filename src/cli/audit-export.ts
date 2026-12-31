@@ -1,5 +1,5 @@
 // `taintwall audit export`: one file an auditor can read, from taintwall's audit logs. It reads the hook logs
-// (<dir>/claude-code, <dir>/codex, <dir>/copilot) and any audit.jsonl you name, checks each log's hash chain with its
+// (<dir>/claude-code, <dir>/codex, <dir>/copilot, <dir>/antigravity) and any audit.jsonl you name, checks each log's hash chain with its
 // key, and writes a report: where each log came from and whether its chain is intact, counts by agent and outcome, and
 // every event. Read-only: it never changes a log or creates a key.
 import { existsSync, lstatSync, readFileSync } from "node:fs";
@@ -14,7 +14,7 @@ export type ExportFormat = "md" | "csv" | "json";
 
 export interface AuditSource {
   path: string;
-  /** The agent the log belongs to (claude-code, codex, copilot), or the folder name. */
+  /** The agent the log belongs to (claude-code, codex, copilot, antigravity), or the folder name. */
   agent: string;
   entries: number;
   /** "verified", "no key" (the chain could not be checked), or what is wrong and where. */
@@ -90,7 +90,7 @@ export function readLog(path: string, agent: string): { source: AuditSource; row
 
 /** The hook logs in a taintwall folder. */
 export function defaultLogs(dir: string): { path: string; agent: string }[] {
-  return ["claude-code", "codex", "copilot"].map((agent) => ({ path: join(dir, agent, "audit.jsonl"), agent })).filter((l) => existsSync(l.path));
+  return ["claude-code", "codex", "copilot", "antigravity"].map((agent) => ({ path: join(dir, agent, "audit.jsonl"), agent })).filter((l) => existsSync(l.path));
 }
 
 const iso = (t: number | undefined) => (t ? new Date(t).toISOString().replace(".000Z", "Z") : "");
@@ -174,7 +174,7 @@ export function formatExport(sources: AuditSource[], rows: ExportRow[], format: 
 
 export const AUDIT_HELP = `taintwall audit export [--dir folder] [--file audit.jsonl ...] [--since YYYY-MM-DD] [--format md|csv|json] [--limit n] [--out file] [--force]
 
-One file an auditor can read, from taintwall's audit logs: the Claude Code, Codex and Copilot hook logs in the
+One file an auditor can read, from taintwall's audit logs: the Claude Code, Codex, Copilot and Antigravity hook logs in the
 taintwall folder (default $TAINTWALL_DIR or ~/.taintwall), plus any audit.jsonl named with --file (its key must be in
 the same folder). Each log's hash chain is checked and the result shown. Reasons are redacted. Read-only: it never
 changes a log.

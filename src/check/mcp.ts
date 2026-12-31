@@ -326,6 +326,8 @@ export function configFormat(relPosix: string): ConfigFormat | undefined {
   if (b === "settings.json" && parent === ".vscode") return "vscode-settings";
   if ((b === "settings.json" || b === "settings.local.json") && (parent === ".claude" || parent === ".gemini")) return "mcp-json";
   if (b === "config.toml" && parent === ".codex") return "codex-toml";
+  // Antigravity CLI: a project's .agents/mcp_config.json (mcpServers; remote servers use serverUrl).
+  if (b === "mcp_config.json" && parent === ".agents") return "mcp-json";
   return undefined;
 }
 
@@ -452,6 +454,8 @@ export function userConfigPaths(home: string, appData?: string, copilotHome?: st
     { path: join(home, ".claude", "settings.json"), format: "mcp-json" },
     { path: join(home, ".cursor", "mcp.json"), format: "mcp-json" },
     { path: join(home, ".gemini", "settings.json"), format: "mcp-json" },
+    // Antigravity CLI (and its app and IDE) share ~/.gemini/config/mcp_config.json.
+    { path: join(home, ".gemini", "config", "mcp_config.json"), format: "mcp-json" },
     { path: join(home, ".codex", "config.toml"), format: "codex-toml" },
     // GitHub Copilot CLI: $COPILOT_HOME replaces ~/.copilot as a whole.
     { path: join(copilotHome ? resolve(home, copilotHome) : join(home, ".copilot"), "mcp-config.json"), format: "mcp-json" },

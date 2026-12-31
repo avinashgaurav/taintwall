@@ -11,6 +11,7 @@
 //
 // Fail closed: hook input that cannot be read, a config that cannot be read, and a taint record that is damaged or
 // cannot be read all count as tainted. See docs/claude-code-hook.md.
+import { agHookDeny, isAntigravityHookCall } from "./antigravity-guard.js";
 import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -435,17 +436,17 @@ function hostOf(raw: unknown): string | null {
   try { return new URL(raw).hostname.replace(/[^A-Za-z0-9.:[\]-]/g, "").slice(0, 100) || null; } catch { return null; }
 }
 
-/** Codex and Copilot hook settings: removing taintwall from them switches it off. */
-export const AGENT_SETTINGS = /\.codex[\\/]+(hooks\.json|config\.toml)|\.github[\\/]+hooks[\\/]|\.copilot[\\/]+(hooks|settings\.json|config\.json)|\.github[\\/]+copilot[\\/]+settings\.json/;
+/** Codex, Copilot and Antigravity hook settings: removing taintwall from them switches it off. */
+export const AGENT_SETTINGS = /\.gemini[\\/]+config[\\/]+(hooks\.json|plugins[\\/])|\.agents[\\/]+(hooks\.json|plugins[\\/])|\.codex[\\/]+(hooks\.json|config\.toml)|\.github[\\/]+hooks[\\/]|\.copilot[\\/]+(hooks|settings\.json|config\.json)|\.github[\\/]+copilot[\\/]+settings\.json/;
 
 /** Fixed warnings when a call touches taintwall's own records or an agent's hook settings. */
 function selfWarnings(input: unknown, stateDir: string, dir: string): string[] {
   const text = headTail(toText(input ?? ""), 50_000);
   const out: string[] = [];
   if (/taintwall[\s\S]{0,200}--clear/.test(text)) out.push("This call clears taintwall's taint record. Allow it only if you asked for that yourself.");
-  else if ([resolve(stateDir), resolve(dir), ".taintwall", MARKER, "claude-code.json", join(dir, "codex.json"), join(dir, "copilot.json")].some((s) => text.includes(s))) out.push("This call touches taintwall's own records or config. Allow it only if you asked for that yourself.");
+  else if ([resolve(stateDir), resolve(dir), ".taintwall", MARKER, "claude-code.json", join(dir, "codex.json"), join(dir, "copilot.json"), join(dir, "antigravity.json")].some((s) => text.includes(s))) out.push("This call touches taintwall's own records or config. Allow it only if you asked for that yourself.");
   if (/\.claude[\\/]+settings(\.local)?\.json|\.claude\.json/.test(text)) out.push("This call touches Claude Code settings, which could remove this hook.");
-  if (AGENT_SETTINGS.test(text)) out.push("This call touches a coding agent's hook settings (Codex or Copilot), which could remove this hook.");
+  if (AGENT_SETTINGS.test(text)) out.push("This call touches a coding agent's hook settings (Codex, Copilot or Antigravity), which could remove this hook.");
   return out;
 }
 
@@ -834,12 +835,13 @@ async function hookOnce(stdin: string, o: HookOptions, now: number, stateDir: st
 
 // ---------- the command ----------
 
-export const HOOK_HELP = `taintwall hook claude-code | codex | copilot: guard a coding agent's own tools with taint
+export const HOOK_HELP = `taintwall hook claude-code | codex | copilot | antigravity: guard a coding agent's own tools with taint
 and the secret guard.
 
   taintwall hook claude-code [--config file] [--dir folder]   Run as a Claude Code hook (reads JSON on stdin)
   taintwall hook codex [--config file] [--dir folder]         Run as a Codex CLI hook
   taintwall hook copilot --event pre|post|failure [...]       Run as a Copilot CLI hook
+  taintwall hook antigravity [--config file] [--dir folder]   Run as an Antigravity CLI hook
   taintwall hook codex --pending | --approve <code>           See and let through calls Codex was blocked on
   taintwall hook claude-code --status [--config file] [--dir folder]
   taintwall hook claude-code --clear <session_id> [--config file] [--dir folder]
@@ -871,7 +873,9 @@ Options:
 
 Codex CLI: taintwall hook codex, as a PreToolUse and PostToolUse hook in ~/.codex/hooks.json. State and config:
 <dir>/codex and <dir>/codex.json. Copilot CLI: taintwall hook copilot, as preToolUse and postToolUse hooks in
-.github/hooks/*.json or ~/.copilot/hooks/. State and config: <dir>/copilot and <dir>/copilot.json.
+.github/hooks/*.json or ~/.copilot/hooks/. State and config: <dir>/copilot and <dir>/copilot.json. Antigravity
+CLI: taintwall hook antigravity, as PreToolUse and PostToolUse hooks in ~/.gemini/config/hooks.json or a project's
+.agents/hooks.json. State and config: <dir>/antigravity and <dir>/antigravity.json.
 
 Docs: https://github.com/avinashgaurav/taintwall/blob/main/docs/claude-code-hook.md
       https://github.com/avinashgaurav/taintwall/blob/main/docs/agent-hooks.md`;
@@ -896,9 +900,25 @@ export function readStdin(stream: NodeJS.ReadableStream = process.stdin): Promis
 }
 
 export async function runHookCli(argv: string[], io: HookCliIo, env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  if (!isAntigravityHookCall(argv)) return runHookCliOnce(argv, io, env);
+  let wrote = false;
+  const guarded: HookCliIo = { ...io, raw: (t) => { wrote = true; io.raw(t); } };
+  try {
+    const code = await runHookCliOnce(argv, guarded, env);
+    if (code === 0 && wrote) return 0;
+    if (!wrote) io.raw(agHookDeny());
+    return 0;
+  } catch (e) {
+    try { io.err(`taintwall hook antigravity: ${show((e as Error)?.message ?? String(e), 300)}`); } catch { /* stderr closed */ }
+    if (!wrote) io.raw(agHookDeny());
+    return 0;
+  }
+}
+
+async function runHookCliOnce(argv: string[], io: HookCliIo, env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const [target, ...rest] = argv;
   if (target === "-h" || target === "--help" || target === undefined) { (target ? io.out : io.err)(HOOK_HELP); return target ? 0 : 2; }
-  if (target !== "claude-code" && target !== "codex" && target !== "copilot") { io.err(`taintwall hook: unknown target "${target}". Use claude-code, codex or copilot.\n\n${HOOK_HELP}`); return 2; }
+  if (target !== "claude-code" && target !== "codex" && target !== "copilot" && target !== "antigravity") { io.err(`taintwall hook: unknown target "${target}". Use claude-code, codex, copilot or antigravity.\n\n${HOOK_HELP}`); return 2; }
   let configPath: string | undefined, dirArg: string | undefined, clear: string | undefined, status = false, clearAll = false, approve: string | undefined, pending = false, event: "pre" | "post" | "failure" | undefined;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i]!;
@@ -993,7 +1013,7 @@ export async function runHookCli(argv: string[], io: HookCliIo, env: NodeJS.Proc
         io.out(`${show(s.sessionId, 200)} has read secrets:`);
         for (const src of s.sources.slice(-5)) io.out(`  ${show(`${src.tool} ${src.detail}`, 300)}`);
       }
-      if (!all.length && !markers.length) { if (!secretSessions.length) io.out(`No tainted ${target === "claude-code" ? "Claude Code" : target === "codex" ? "Codex" : "Copilot"} sessions.`); return 0; }
+      if (!all.length && !markers.length) { if (!secretSessions.length) io.out(`No tainted ${target === "claude-code" ? "Claude Code" : { codex: "Codex", copilot: "Copilot", antigravity: "Antigravity" }[target]} sessions.`); return 0; }
       for (const s of all) {
         io.out(`${show(s.sessionId, 200)}`);
         const newest = s.sources.slice(-5);

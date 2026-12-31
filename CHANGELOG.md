@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Antigravity CLI hook.** `taintwall hook antigravity` brings the taint and secret guard to Google Antigravity CLI
+  (the Gemini CLI replacement), and `taintwall init antigravity` prints its `hooks.json` snippet. Tested for real with
+  `agy -p` on Antigravity CLI 1.6.7. It answers with `force_ask` (a plain `ask` is skipped after "Always Allow") and
+  always exits 0 with JSON, since Antigravity lets a call through when a hook fails. Found in testing:
+  `--dangerously-skip-permissions` approves asks, so set `secretReads` and `secretsOut` to `deny` if you use it.
+- **`taintwall check` reads Antigravity's MCP configs:** a project's `.agents/mcp_config.json`, and
+  `~/.gemini/config/mcp_config.json` with `--user-configs`.
+- Docs: Codex hooks are trusted in `/hooks`, per OpenAI's docs.
+
 ## 0.8.0 (2026-12-30)
 
 Secret guard for coding agents, hooks for Codex CLI and Copilot CLI, token checks, `taintwall init` and

@@ -256,7 +256,7 @@ describe("taintwall hook claude-code", () => {
     expect((await hook(dir, "", ["--nope"])).code).toBe(2);
     let err = "";
     expect(await runCli(["hook", "cursor"], { out: () => {}, err: (t) => { err += t; } })).toBe(2);
-    expect(err).toMatch(/Use claude-code, codex or copilot/);
+    expect(err).toMatch(/Use claude-code, codex, copilot or antigravity/);
   });
 
   it("fails closed when a taint record cannot be written: a marker taints every session until --clear-all", async () => {
