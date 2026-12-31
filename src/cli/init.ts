@@ -143,7 +143,7 @@ export function initText(target: InitTarget, o: InitOptions = {}): string {
   else if (!installed) lines.push("The command uses npx, which adds start time to every tool call (the first call downloads it, so it can be slow). Faster: npm install -g taintwall, then run taintwall init again.");
   if (target === "codex") {
     lines.push("Codex hooks cannot ask, so held calls are blocked: run taintwall hook codex --pending, then --approve <code>.");
-    lines.push("Important: Codex skips a hook you have not trusted, without an error. Start codex in your terminal and approve the hook if it asks; then use the check below, since that is the only proof it runs.");
+    lines.push("Important: Codex skips a hook you have not trusted, without an error. Start codex in your terminal and trust the hook in /hooks (Codex warns at startup when one needs review). Trust it again after the hook changes. Then use the check below, since that is the only proof it runs.");
     if (o.project) lines.push("A project's .codex/hooks.json also needs the project trusted: trust the project once (Codex suggests codex exec --trust), or use ~/.codex/hooks.json, which needs no project trust.");
   }
   if (target === "copilot") lines.push(o.project
