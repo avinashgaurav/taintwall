@@ -167,13 +167,18 @@ const AG_PATH_KEYS = ["file_path", "AbsolutePath", "TargetFile", "FilePath", "Pa
 /** Command argument names, compared lowercased and trimmed. */
 const AG_CMD_KEYS = new Set(["command", "commandline", "cmd", "script", "input", "commands"]);
 const MAX_VARIANTS = 16;
-/** Every string in an argument tree (nested objects and arrays included), each once. */
-function leaves(v: unknown, out = new Set<string>(), depth = 0): Set<string> {
-  if (out.size >= 500 || depth > 32) return out;
-  if (typeof v === "string") { if (v.trim()) out.add(v); }
-  else if (Array.isArray(v)) for (const x of v) leaves(x, out, depth + 1);
-  else if (v && typeof v === "object") for (const x of Object.values(v)) leaves(x, out, depth + 1);
-  return out;
+const MAX_LEAVES = 2000;
+const MAX_DEPTH = 64;
+/** Fields that describe a shell call rather than run anything; left out of the command text when a command is named. */
+const AG_PROSE_KEYS = new Set(["toolsummary", "cwd", "waitmsbeforeasync", "bypasssandbox"]);
+/** Every string in an argument tree (nested objects and arrays included), each once. `cut` is set when the tree is too
+ *  big or deep to read in full, so the caller can ask instead of letting the unread part through. */
+function leaves(v: unknown, acc: { out: Set<string>; cut: boolean } = { out: new Set(), cut: false }, depth = 0): { out: Set<string>; cut: boolean } {
+  if (acc.out.size >= MAX_LEAVES || depth > MAX_DEPTH) { acc.cut = true; return acc; }
+  if (typeof v === "string") { if (v.trim()) acc.out.add(v); }
+  else if (Array.isArray(v)) for (const x of v) leaves(x, acc, depth + 1);
+  else if (v && typeof v === "object") for (const x of Object.values(v)) leaves(x, acc, depth + 1);
+  return acc;
 }
 const AG_PATH_TOOLS = new Set(["Read", "Write", "Edit", "Grep", "Glob"]);
 const WRITE_LIKE = new Set(["Write", "Edit"]);
@@ -189,6 +194,8 @@ function agArgs(v: unknown): Record<string, unknown> {
 export interface ClaudeShaped {
   /** Claude Code hook inputs to check (several for a patch that touches several files). */
   inputs: string[];
+  /** Antigravity: the arguments were too big or deep to check in full, so the call needs the person's OK. */
+  unchecked?: boolean;
   /** The event, after mapping ("" if unknown). */
   event: string;
 }
@@ -250,16 +257,22 @@ export function toClaudeInput(agent: AgentName, stdin: string, eventFlag?: Copil
     // The model names the arguments, so every candidate path or command is checked, not just one of them: an extra
     // harmless "command" next to the real "CommandLine" must not hide it. The strictest answer wins.
     const variants: Record<string, unknown>[] = [];
-    const all = [...leaves(args)];
+    const scan = leaves(args);
+    const all = [...scan.out];
     if (tool === "Bash") {
       // Named command arguments (any casing) each count as a command, and so does all of the call's text, one string
       // per shell segment, so a command under any other name (Command, extra.c, a list) is still checked.
       const named = Object.entries(args).filter(([k]) => AG_CMD_KEYS.has(k.trim().toLowerCase())).map(([, v]) => commandText(v)).map((c) => (typeof c === "string" ? c : stringsOf(c)));
       const cmds = [...new Set(named.filter((c) => c.trim()))].slice(0, MAX_VARIANTS - 1);
-      const joined = all.join(" ; ");
-      if (joined && !cmds.includes(joined)) cmds.push(joined);
-      if (!cmds.length) cmds.push("");
-      for (const c of cmds) variants.push({ ...args, command: c });
+      // With a named command, descriptive fields (toolSummary, Cwd) stay out of the text, so a summary that mentions
+      // .env does not make every call ask.
+      const textArgs = named.length ? Object.fromEntries(Object.entries(args).filter(([k]) => !AG_PROSE_KEYS.has(k.trim().toLowerCase()))) : args;
+      const joined = [...leaves(textArgs).out].join(" ; ");
+      // The joined text goes first: a finished call (PostToolUse) is recorded from the first input, and the joined
+      // text holds every command, so a harmless command named first cannot hide a secret read from the record.
+      const ordered = [...new Set([joined, ...cmds].filter((c) => c.trim()))];
+      if (!ordered.length) ordered.push("");
+      for (const c of ordered) variants.push({ ...args, command: c });
     } else if (AG_PATH_TOOLS.has(tool)) {
       // The named path arguments, plus any string anywhere in the call that names a secret file (PATH, a list,
       // a nested object), so a decoy path cannot hide the real one.
@@ -273,7 +286,7 @@ export function toClaudeInput(agent: AgentName, stdin: string, eventFlag?: Copil
       for (const pth of paths.length ? paths : [undefined]) variants.push({ ...renamed, ...written, ...(pth !== undefined ? { file_path: pth } : {}) });
     } else variants.push(renameAgArgs(args));
     out.tool_input = variants[0];
-    return { event: String(out.hook_event_name), inputs: variants.map((v) => JSON.stringify({ ...out, tool_input: v })) };
+    return { event: String(out.hook_event_name), inputs: variants.map((v) => JSON.stringify({ ...out, tool_input: v })), ...(scan.cut ? { unchecked: true } : {}) };
   } else {
     const tool = typeof out.tool_name === "string" ? out.tool_name : "";
     const ti = obj(out.tool_input);
@@ -535,6 +548,9 @@ async function agentHookOnce(stdin: string, o: AgentHookOptions): Promise<HookRe
   const stderr = errs.length ? errs.join("\n") : undefined;
   const withErr = (r: HookResult): HookResult => (stderr ? { ...r, stderr } : r);
 
+  if (o.agent === "antigravity" && pre && shaped.unchecked && (!best.d || best.d === "ask")) {
+    return withErr({ code: 0, stdout: decisionJson("antigravity", "ask", `taintwall: this ${AGENT_LABEL.antigravity.short} call's arguments are too big or too deeply nested for taintwall to check in full, so it needs your OK. Look at what it is about to do before you allow it.`) });
+  }
   if (o.agent === "antigravity") {
     // Antigravity ignores a hook that exits non-zero or prints no valid decision (it fails open), so every answer is
     // exit 0 with JSON, and a failure the Claude Code hook would signal with an exit code becomes a deny.
